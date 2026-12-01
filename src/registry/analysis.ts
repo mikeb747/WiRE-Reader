@@ -8,6 +8,7 @@
 import { normalizeEntryName, normalizeRegistryPath } from './parser';
 import type {
   CalibrationStateSummary,
+  DetectorAreaRecord,
   DetectorReadoutMode,
   DetectorRecord,
   GratingCalibrationTrack,
@@ -512,10 +513,30 @@ export function extractLasers(
   // Build mapping from laserKey -> gratingKey using VirsaHelper if available
   const mappingBase = `${base}\\VirsaHelper\\VirsaHelper_LaserGratingMapping`;
 
+  // Also collect any area-keyed MIF overrides under akdm\MIF\props linked via areakeys\<id>\Laser Name
+  const akdmMifByLaser = new Map<string, number>();
+  const akdmPropsPath = `${base}\\akdm\\MIF\\props`;
+  const akdmPropKeys = readWireCollectionKeys(doc, akdmPropsPath);
+  for (const propKey of akdmPropKeys) {
+    const val = getWireNumber(doc, `${akdmPropsPath}\\${propKey}`);
+    if (val === null) continue;
+    const akLaser =
+      getWireString(doc, `${base}\\areakeys\\${propKey}\\Laser Name`) ??
+      getWireString(doc, `${base}\\CCD\\${propKey}\\Area Key\\Laser Name`);
+    if (akLaser) {
+      const k = akLaser.toLowerCase();
+      // Prefer a calibrated (non-800) MIF override if multiple area keys map to the same laser
+      const existing = akdmMifByLaser.get(k);
+      if (existing === undefined || (existing === 800 && val !== 800)) {
+        akdmMifByLaser.set(k, val);
+      }
+    }
+  }
+
   return laserKeys.map((laserKey) => {
     const lPath = `${collectionPath}\\${laserKey}`;
     const laserName = getWireString(doc, `${lPath}\\LaserName`) ?? '';
-    const wavelengthMatch = /(\d{3})/.exec(laserName);
+    const wavelengthMatch = /(\d{3,4})/.exec(laserName);
     const wavelengthNm = wavelengthMatch ? wavelengthMatch[1] : null;
 
     const rawWavenumber = getWireString(doc, `${lPath}\\LaserWavenumber`);
@@ -523,7 +544,15 @@ export function extractLasers(
     const rawMaxPower = getWireString(doc, `${lPath}\\MaxPower`);
     const maxPower = getWireNumber(doc, `${lPath}\\MaxPower`);
     const ndPercent = getWireNumber(doc, `${lPath}\\NDPercent`);
-    const mif = getWireNumber(doc, `${lPath}\\MIF`);
+    const directMif = getWireNumber(doc, `${lPath}\\MIF`);
+    const akdmMif = akdmMifByLaser.get(laserKey.toLowerCase()) ?? null;
+    // Prefer a calibrated (non-800) akdm\MIF override when Laser Collection\MIF is missing or still 800
+    const mif =
+      directMif !== null && directMif !== 800
+        ? directMif
+        : akdmMif !== null
+          ? akdmMif
+          : directMif;
     const pathId = getWireNumber(doc, `${lPath}\\Path`);
     const laserType = getWireNumber(doc, `${lPath}\\Type`);
     const diverted = getWireBoolean(doc, `${lPath}\\Diverted`);
@@ -600,24 +629,18 @@ export function extractLasers(
   });
 }
 
-export function extractDetectors(
+function isInGaAsName(parts: ReadonlyArray<string | null | undefined>): boolean {
+  const combined = parts.filter(Boolean).join(' ');
+  return /ingaas|in\s*ga\s*as/i.test(combined);
+}
+
+function readReadoutModesForParam(
   doc: ParsedRegistry,
-  options?: SystemQueryOptions,
-): readonly DetectorRecord[] {
-  const systemRoot = resolveSystemRoot(doc, options);
-  if (!systemRoot) {
-    return [];
-  }
-
-  const base = systemRoot.path;
-  const detectorsPath = `${base}\\detectors`;
-  const ccdPath = `${base}\\CCD`;
-  const ccdParamPath = `${ccdPath}\\Params\\0`;
-
-  // Extract readout modes from CCD\Params\0\detMaps
-  const detMapsPath = `${ccdParamPath}\\detMaps`;
+  paramPath: string,
+): DetectorReadoutMode[] {
+  const detMapsPath = `${paramPath}\\detMaps`;
   const mapKeys = readWireCollectionKeys(doc, detMapsPath, (name) => /^\d+$/.test(name));
-  const readoutModes: DetectorReadoutMode[] = mapKeys.map((k) => {
+  return mapKeys.map((k) => {
     const mPath = `${detMapsPath}\\${k}`;
     return {
       index: getWireNumber(doc, `${mPath}\\index`) ?? Number.parseInt(k, 10),
@@ -630,6 +653,113 @@ export function extractDetectors(
       fNumber: getWireString(doc, `${mPath}\\FNum`),
     };
   });
+}
+
+function extractCcdAreas(doc: ParsedRegistry, ccdPath: string): DetectorAreaRecord[] {
+  const areaKeys = readWireCollectionKeys(doc, ccdPath, (name) => /^\d+$/.test(name));
+  const areas: DetectorAreaRecord[] = [];
+
+  for (const areaIdx of areaKeys) {
+    const aPath = `${ccdPath}\\${areaIdx}`;
+    const detId = getWireNumber(doc, `${aPath}\\Area Key\\detID`);
+    const laserKey = getWireString(doc, `${aPath}\\Area Key\\Laser Name`);
+    const gratingName = getWireString(doc, `${aPath}\\Area Key\\Grating Name`);
+    const focusMode = getWireNumber(doc, `${aPath}\\Area Key\\Focus Mode`);
+
+    const subAreasPath = `${aPath}\\Areas`;
+    const subKeys = readWireCollectionKeys(doc, subAreasPath, (name) => /^\d+$/.test(name));
+
+    if (subKeys.length > 0) {
+      for (const subIdx of subKeys) {
+        const sPath = `${subAreasPath}\\${subIdx}`;
+        areas.push({
+          areaIndex: areaIdx,
+          subAreaIndex: subIdx,
+          detId,
+          laserKey,
+          gratingName,
+          focusMode,
+          left: getWireNumber(doc, `${sPath}\\left`),
+          centre: getWireNumber(doc, `${sPath}\\centre`),
+          right: getWireNumber(doc, `${sPath}\\right`),
+          top: getWireNumber(doc, `${sPath}\\top`),
+          bottom: getWireNumber(doc, `${sPath}\\bottom`),
+          xBin: getWireNumber(doc, `${sPath}\\xbin`),
+          yBin: getWireNumber(doc, `${sPath}\\ybin`),
+          sectionPath: sPath,
+        });
+      }
+    } else {
+      // Legacy fallback: direct Area Left / Centre Pixel / Area Right values when sane (< 100000)
+      const left = getWireNumber(doc, `${aPath}\\Area Left`);
+      const centre = getWireNumber(doc, `${aPath}\\Centre Pixel`);
+      const right = getWireNumber(doc, `${aPath}\\Area Right`);
+      const top = getWireNumber(doc, `${aPath}\\Area Top`);
+      const bottom = getWireNumber(doc, `${aPath}\\Area Bottom`);
+      const isSane = (v: number | null) => v !== null && v >= 0 && v < 100_000;
+      if (isSane(left) || isSane(centre) || isSane(right)) {
+        areas.push({
+          areaIndex: areaIdx,
+          subAreaIndex: '0',
+          detId,
+          laserKey,
+          gratingName,
+          focusMode,
+          left: isSane(left) ? left : null,
+          centre: isSane(centre) ? centre : null,
+          right: isSane(right) ? right : null,
+          top: isSane(top) ? top : null,
+          bottom: isSane(bottom) ? bottom : null,
+          xBin: getWireNumber(doc, `${aPath}\\X Binning`),
+          yBin: getWireNumber(doc, `${aPath}\\Y Binning`),
+          sectionPath: aPath,
+        });
+      }
+    }
+  }
+
+  return areas;
+}
+
+export function extractDetectors(
+  doc: ParsedRegistry,
+  options?: SystemQueryOptions,
+): readonly DetectorRecord[] {
+  const systemRoot = resolveSystemRoot(doc, options);
+  if (!systemRoot) {
+    return [];
+  }
+
+  const base = systemRoot.path;
+  const detectorsPath = `${base}\\detectors`;
+  const ccdPath = `${base}\\CCD`;
+  const ccdParamsBase = `${ccdPath}\\Params`;
+
+  // Collect all CCD\Params\<idx> blocks so we can match each detector by ID or index
+  const paramKeys = readWireCollectionKeys(doc, ccdParamsBase, (name) => /^\d+$/.test(name));
+  const paramBlocks = paramKeys.map((k) => {
+    const paramPath = `${ccdParamsBase}\\${k}`;
+    return {
+      key: k,
+      paramPath,
+      id: getWireNumber(doc, `${paramPath}\\ID`),
+      name: getWireString(doc, `${paramPath}\\Name`),
+      opTemp: getWireNumber(doc, `${paramPath}\\OpTemp`),
+      wPix: getWireNumber(doc, `${paramPath}\\wPix`),
+      hPix: getWireNumber(doc, `${paramPath}\\hPix`),
+      pixWmm: getWireNumber(doc, `${paramPath}\\pixWmm`),
+      pixHmm: getWireNumber(doc, `${paramPath}\\pixHmm`),
+      roPos: getWireNumber(doc, `${paramPath}\\roPos`),
+      readDirX2: getWireNumber(doc, `${paramPath}\\readDirX2`),
+      roYAxis: getWireNumber(doc, `${paramPath}\\roYAxis`),
+      readoutModes: readReadoutModesForParam(doc, paramPath),
+    };
+  });
+
+  const allAreas = extractCcdAreas(doc, ccdPath);
+  const topRoPos = getWireNumber(doc, `${ccdPath}\\ReadoutPositiveDirn`);
+  const topReadDirX2 = getWireNumber(doc, `${ccdPath}\\Readout from X2 pixel`);
+  const topRoYAxis = getWireNumber(doc, `${ccdPath}\\ReadoutYAxis`);
 
   const directDetectorNodes = listDirectChildSections(doc, detectorsPath).filter((s) =>
     /^_i\d+$/i.test(s.name),
@@ -640,50 +770,84 @@ export function extractDetectors(
     if (!ccdName) {
       return [];
     }
+    const p0 = paramBlocks[0] ?? null;
     return [
       {
         key: 'CCD',
         sectionPath: ccdPath,
         displayName: ccdName,
         identifier: null,
+        detectorId: p0?.id ?? 1,
+        detectorType: null,
+        subtype: null,
+        isInGaAs: isInGaAsName([ccdName, p0?.name]),
         enabled: true,
-        operatingTemperatureC: getWireNumber(doc, `${ccdPath}\\Operating Temperature`),
-        widthPixels: getWireNumber(doc, `${ccdPath}\\Width in Pixels`),
-        heightPixels: getWireNumber(doc, `${ccdPath}\\Height In Pixels`),
-        pixelWidthMm: getWireNumber(doc, `${ccdPath}\\Pixel Width in mm`),
-        pixelHeightMm: getWireNumber(doc, `${ccdPath}\\Pixel Height in mm`),
-        readoutModes,
+        operatingTemperatureC: p0?.opTemp ?? getWireNumber(doc, `${ccdPath}\\Operating Temperature`),
+        widthPixels: p0?.wPix ?? getWireNumber(doc, `${ccdPath}\\Width in Pixels`),
+        heightPixels: p0?.hPix ?? getWireNumber(doc, `${ccdPath}\\Height In Pixels`),
+        pixelWidthMm: p0?.pixWmm ?? getWireNumber(doc, `${ccdPath}\\Pixel Width in mm`),
+        pixelHeightMm: p0?.pixHmm ?? getWireNumber(doc, `${ccdPath}\\Pixel Height in mm`),
+        readoutPositiveDirn: p0?.roPos ?? topRoPos,
+        readoutFromX2: p0?.readDirX2 ?? topReadDirX2,
+        readoutYAxis: p0?.roYAxis ?? topRoYAxis,
+        readoutModes: p0?.readoutModes ?? [],
+        areas: allAreas,
       },
     ];
   }
 
+  const isSingleDetector = directDetectorNodes.length === 1;
+
   return directDetectorNodes.map((detSection, idx) => {
-    const paramPath = `${ccdPath}\\Params\\${idx}`;
+    const indexMatch = /^_i(\d+)$/i.exec(detSection.name);
+    const numIdx = indexMatch ? indexMatch[1] : String(idx);
+    const mappedDetId = getWireNumber(doc, `${detectorsPath}\\_k${numIdx}`);
+    const matchedParam =
+      (mappedDetId !== null ? paramBlocks.find((p) => p.id === mappedDetId) : undefined) ??
+      paramBlocks[idx] ??
+      null;
+    const detectorId = mappedDetId ?? matchedParam?.id ?? idx + 1;
+    const displayName =
+      getWireString(doc, `${detSection.path}\\DisplayName`) ??
+      matchedParam?.name ??
+      (idx === 0 ? getWireString(doc, `${ccdPath}\\Name`) : null);
+    const identifier = getWireString(doc, `${detSection.path}\\Identifier`);
+    const detectorType = getWireNumber(doc, `${detSection.path}\\DetectorType`);
+    const subtype = getWireString(doc, `${detSection.path}\\Subtype`);
+    const areas = allAreas.filter(
+      (a) => a.detId === detectorId || (isSingleDetector && a.detId === null),
+    );
+
     return {
       key: detSection.name,
       sectionPath: detSection.path,
-      displayName:
-        getWireString(doc, `${detSection.path}\\DisplayName`) ??
-        getWireString(doc, `${paramPath}\\Name`) ??
-        getWireString(doc, `${ccdPath}\\Name`),
-      identifier: getWireString(doc, `${detSection.path}\\Identifier`),
+      displayName,
+      identifier,
+      detectorId,
+      detectorType,
+      subtype,
+      isInGaAs: isInGaAsName([displayName, subtype, identifier, matchedParam?.name]),
       enabled: getWireBoolean(doc, `${detSection.path}\\Enabled`),
       operatingTemperatureC:
-        getWireNumber(doc, `${paramPath}\\OpTemp`) ??
-        getWireNumber(doc, `${ccdPath}\\Operating Temperature`),
+        matchedParam?.opTemp ??
+        (isSingleDetector ? getWireNumber(doc, `${ccdPath}\\Operating Temperature`) : null),
       widthPixels:
-        getWireNumber(doc, `${paramPath}\\wPix`) ??
-        getWireNumber(doc, `${ccdPath}\\Width in Pixels`),
+        matchedParam?.wPix ??
+        (isSingleDetector ? getWireNumber(doc, `${ccdPath}\\Width in Pixels`) : null),
       heightPixels:
-        getWireNumber(doc, `${paramPath}\\hPix`) ??
-        getWireNumber(doc, `${ccdPath}\\Height In Pixels`),
+        matchedParam?.hPix ??
+        (isSingleDetector ? getWireNumber(doc, `${ccdPath}\\Height In Pixels`) : null),
       pixelWidthMm:
-        getWireNumber(doc, `${paramPath}\\pixWmm`) ??
-        getWireNumber(doc, `${ccdPath}\\Pixel Width in mm`),
+        matchedParam?.pixWmm ??
+        (isSingleDetector ? getWireNumber(doc, `${ccdPath}\\Pixel Width in mm`) : null),
       pixelHeightMm:
-        getWireNumber(doc, `${paramPath}\\pixHmm`) ??
-        getWireNumber(doc, `${ccdPath}\\Pixel Height in mm`),
-      readoutModes: idx === 0 ? readoutModes : [],
+        matchedParam?.pixHmm ??
+        (isSingleDetector ? getWireNumber(doc, `${ccdPath}\\Pixel Height in mm`) : null),
+      readoutPositiveDirn: matchedParam?.roPos ?? (isSingleDetector ? topRoPos : null),
+      readoutFromX2: matchedParam?.readDirX2 ?? (isSingleDetector ? topReadDirX2 : null),
+      readoutYAxis: matchedParam?.roYAxis ?? (isSingleDetector ? topRoYAxis : null),
+      readoutModes: matchedParam?.readoutModes ?? [],
+      areas,
     };
   });
 }

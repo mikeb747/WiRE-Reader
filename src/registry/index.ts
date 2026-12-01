@@ -13,6 +13,7 @@ export type {
   ComVariantTypeName,
   DecodedRegistrySource,
   DetectedTextEncoding,
+  DetectorAreaRecord,
   DetectorReadoutMode,
   DetectorRecord,
   DiagnosticCode,

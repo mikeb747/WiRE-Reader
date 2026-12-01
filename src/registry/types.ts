@@ -491,18 +491,52 @@ export interface DetectorReadoutMode {
   readonly fNumber: string | null;
 }
 
+export interface DetectorAreaRecord {
+  /** Parent numeric key under CCD (e.g. "0", "1"). */
+  readonly areaIndex: string;
+  /** Sub-area index under CCD\<areaIndex>\Areas (e.g. "0"). */
+  readonly subAreaIndex: string;
+  /** Detector ID from Area Key\detID (matches detectors\_kN and CCD\Params\N\ID). */
+  readonly detId: number | null;
+  /** Laser key from Area Key\Laser Name (e.g. "laser0"). */
+  readonly laserKey: string | null;
+  /** Grating key from Area Key\Grating Name (e.g. "grating0"). */
+  readonly gratingName: string | null;
+  /** Focus mode from Area Key\Focus Mode. */
+  readonly focusMode: number | null;
+  readonly left: number | null;
+  readonly centre: number | null;
+  readonly right: number | null;
+  readonly top: number | null;
+  readonly bottom: number | null;
+  readonly xBin: number | null;
+  readonly yBin: number | null;
+  readonly sectionPath: string;
+}
+
 export interface DetectorRecord {
   readonly key: string;
   readonly sectionPath: string;
   readonly displayName: string | null;
   readonly identifier: string | null;
+  readonly detectorId: number | null;
+  readonly detectorType: number | null;
+  readonly subtype: string | null;
+  readonly isInGaAs: boolean;
   readonly enabled: boolean | null;
   readonly operatingTemperatureC: number | null;
   readonly widthPixels: number | null;
   readonly heightPixels: number | null;
   readonly pixelWidthMm: number | null;
   readonly pixelHeightMm: number | null;
+  /** ReadoutPositiveDirn / roPos: 1 = positive (normal), 0 = reversed/backwards. */
+  readonly readoutPositiveDirn: number | null;
+  /** Readout from X2 pixel / readDirX2. */
+  readonly readoutFromX2: number | null;
+  /** ReadoutYAxis / roYAxis. */
+  readonly readoutYAxis: number | null;
   readonly readoutModes: readonly DetectorReadoutMode[];
+  readonly areas: readonly DetectorAreaRecord[];
 }
 
 export interface MotorRecord {

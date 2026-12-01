@@ -49,8 +49,10 @@ const MANUAL_SMOOTH_CONFIG: Record<
 
 const CURVE_FIT_METHOD_OPTIONS: Array<{ value: CurveFitMethod; label: string }> = [
   { value: 'auto', label: 'Auto (Adaptive)' },
+  { value: 'renishawWire', label: 'Renishaw WiRE' },
   { value: 'gaussian3', label: '3-pt Gaussian (Sharp)' },
   { value: 'gaussian5', label: '5-pt Gaussian (Medium)' },
+  { value: 'gaussian7', label: '7-pt Gaussian (Wide)' },
   { value: 'lorentzian', label: 'Lorentzian (Broad/Raman)' },
   { value: 'parabolic', label: 'Parabolic (Fast)' },
 ];
@@ -139,6 +141,7 @@ interface ComputedCurveFit {
   fwhmCalibrated: number | null;
   samples: Array<{ pixel: number; x: number; y: number }>;
   windowPoints: Array<{ pixel: number; x: number; y: number }>;
+  wireBaselineSegment?: { x1: number; y1: number; x2: number; y2: number };
   zoomMinX: number;
   zoomMaxX: number;
 }
@@ -185,17 +188,28 @@ function buildComputedCurveFit(
   scaleSpan: number,
   method: CurveFitMethod,
   precomputedFit?: CurveFitResult,
+  regionRange?: [number, number] | null,
 ): ComputedCurveFit | null {
   const n = workingY.length;
   if (n === 0 || peakIdx < 0 || peakIdx >= n) return null;
 
-  const fit = precomputedFit ?? fitPeakCurve(workingY, peakIdx, method);
+  const fit =
+    precomputedFit ??
+    fitPeakCurve(workingY, peakIdx, method, {
+      xValues: xs,
+      regionStart: regionRange ? regionRange[0] : undefined,
+      regionEnd: regionRange ? regionRange[1] : undefined,
+    });
   const toDisplayY = (v: number) => (normalize ? ((v - scaleMin) / scaleSpan) * 100 : v);
-  const xPeakCalibrated = interpolateAxisAtPixel(xs, fit.xPeak);
+  const xPeakCalibrated = fit.wireFit
+    ? fit.wireFit.centre
+    : interpolateAxisAtPixel(xs, fit.xPeak);
   const yPeakDisplay = toDisplayY(fit.yPeak);
 
   let fwhmCalibrated: number | null = null;
-  if (fit.fwhm !== null && n >= 2) {
+  if (fit.wireFit) {
+    fwhmCalibrated = fit.wireFit.width;
+  } else if (fit.fwhm !== null && n >= 2) {
     const lo = Math.max(0, peakIdx - 1);
     const hi = Math.min(n - 1, peakIdx + 1);
     const stepX = Math.abs(xs[hi] - xs[lo]) / Math.max(1, hi - lo);
@@ -211,6 +225,17 @@ function buildComputedCurveFit(
         x: interpolateAxisAtPixel(xs, pt.pixel),
         y: toDisplayY(pt.intensity),
       }));
+
+  let wireBaselineSegment: ComputedCurveFit['wireBaselineSegment'];
+  if (fit.wireFit && !fit.isFallback) {
+    const { regionStart, regionEnd, evaluateBaselineAtX } = fit.wireFit;
+    wireBaselineSegment = {
+      x1: regionStart,
+      y1: toDisplayY(evaluateBaselineAtX(regionStart)),
+      x2: regionEnd,
+      y2: toDisplayY(evaluateBaselineAtX(regionEnd)),
+    };
+  }
 
   const windowPoints: Array<{ pixel: number; x: number; y: number }> = [];
   const winStart = Math.max(0, peakIdx - fit.halfWindow);
@@ -236,6 +261,7 @@ function buildComputedCurveFit(
     fwhmCalibrated,
     samples,
     windowPoints,
+    wireBaselineSegment,
     zoomMinX,
     zoomMaxX,
   };
@@ -344,7 +370,12 @@ function buildTrace(
     }
   }
 
-  const primaryFitRaw = fitPeakCurve(workingY, rawPeakIdx, curveFitMethod);
+  const rawXs = new Float64Array(order.length);
+  for (let i = 0; i < order.length; i++) {
+    rawXs[i] = order[i].x;
+  }
+
+  const primaryFitRaw = fitPeakCurve(workingY, rawPeakIdx, curveFitMethod, { xValues: rawXs });
 
   // Optional 0-100% normalization: when Curve Fit is ON, normalize both discrete data and fitted curve
   // relative to fitted yPeak so the fitted peak crest equals 100%.
@@ -674,20 +705,24 @@ export function SpectrumView({
 
     for (const tr of traces) {
       if (!tr.peakFit) continue;
+      // In Renishaw WiRE mode, zooming into a region behaves like WiRE's Fit Limited Region
+      const shouldRefitZoomedWire =
+        curveFitMethod === 'renishawWire' && zMin !== null && zMax !== null;
       if (
-        zMin === null ||
-        zMax === null ||
-        (tr.peakFit.xPeakCalibrated >= zMin && tr.peakFit.xPeakCalibrated <= zMax)
+        !shouldRefitZoomedWire &&
+        (zMin === null ||
+          zMax === null ||
+          (tr.peakFit.xPeakCalibrated >= zMin && tr.peakFit.xPeakCalibrated <= zMax))
       ) {
         map.set(tr.id, tr.peakFit);
         continue;
       }
-      // Global peak is outside zoom range: fit the highest local maximum within the zoomed window
+      // Fit the highest local maximum within the zoomed window
       let bestIdx = -1;
       let bestVal = -Infinity;
       for (let i = 0; i < tr.xs.length; i++) {
         const x = tr.xs[i];
-        if (x >= zMin && x <= zMax && tr.workingY[i] > bestVal) {
+        if (x >= zMin! && x <= zMax! && tr.workingY[i] > bestVal) {
           bestVal = tr.workingY[i];
           bestIdx = i;
         }
@@ -701,6 +736,8 @@ export function SpectrumView({
           tr.scaleMin,
           tr.scaleSpan,
           curveFitMethod,
+          undefined,
+          shouldRefitZoomedWire ? [zMin!, zMax!] : null,
         );
         if (localFit) map.set(tr.id, localFit);
       } else {
@@ -925,6 +962,7 @@ export function SpectrumView({
         apexY: number;
         color: string;
         showWindowDots: boolean;
+        wireBaselineCoords: { x1: number; y1: number; x2: number; y2: number } | null;
       } | null = null;
 
       if (curveFitEnabled) {
@@ -953,12 +991,36 @@ export function SpectrumView({
             const lastWin = computedFit.windowPoints[computedFit.windowPoints.length - 1];
             const windowScreenSpan =
               firstWin && lastWin ? Math.abs(mapX(lastWin.x) - mapX(firstWin.x)) : 0;
+            const avgPixelSpacing =
+              computedFit.windowPoints.length >= 2
+                ? windowScreenSpan / (computedFit.windowPoints.length - 1)
+                : 0;
+
+            let wireBaselineCoords: { x1: number; y1: number; x2: number; y2: number } | null = null;
+            if (computedFit.wireBaselineSegment && computedFit.fit.wireFit) {
+              const bx1 = Math.max(viewDomain.xMin, computedFit.wireBaselineSegment.x1);
+              const bx2 = Math.min(viewDomain.xMax, computedFit.wireBaselineSegment.x2);
+              if (bx2 > bx1) {
+                const toDisp = (v: number) =>
+                  tr.isNormalized ? ((v - tr.scaleMin) / tr.scaleSpan) * 100 : v;
+                const by1 = toDisp(computedFit.fit.wireFit.evaluateBaselineAtX(bx1));
+                const by2 = toDisp(computedFit.fit.wireFit.evaluateBaselineAtX(bx2));
+                wireBaselineCoords = {
+                  x1: mapX(bx1),
+                  y1: mapY(by1 + yOffset),
+                  x2: mapX(bx2),
+                  y2: mapY(by2 + yOffset),
+                };
+              }
+            }
+
             fitOverlay = {
               fit: computedFit,
               markerX: mapX(computedFit.xPeakCalibrated),
               apexY: mapY(computedFit.yPeakDisplay + yOffset),
               color: fitColor,
-              showWindowDots: windowScreenSpan >= 24,
+              showWindowDots: windowScreenSpan >= 24 && avgPixelSpacing >= 6,
+              wireBaselineCoords,
             };
           }
         }
@@ -1886,9 +1948,9 @@ export function SpectrumView({
         {curveFitEnabled && primaryCurveFit && (
           <div
             data-testid="curve-fit-badge"
-            className="px-3 py-1.5 bg-orange-50/70 border-b border-orange-200/80 flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5 text-xs"
+            className="px-3 py-1.5 bg-orange-50/70 border-b border-orange-200/80 flex items-start justify-between gap-3 text-xs"
           >
-            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono tabular-nums text-slate-800">
+            <div className="flex-1 min-w-0 flex flex-wrap items-center gap-x-4 gap-y-1 font-mono tabular-nums text-slate-800">
               <span
                 data-testid="curve-fit-model-label"
                 className="inline-flex items-center gap-1.5 font-sans font-semibold text-orange-900"
@@ -1939,6 +2001,44 @@ export function SpectrumView({
                   </span>
                 )}
               </span>
+
+              {primaryCurveFit.fit.wireFit && (
+                <>
+                  <span title="Mixed Pseudo-Voigt peak height above the fitted linear baseline">
+                    <span className="text-slate-500 mr-1">Height:</span>
+                    <strong className="font-semibold text-slate-900">
+                      {primaryCurveFit.fit.wireFit.height.toLocaleString(undefined, { maximumFractionDigits: 1 })}
+                    </strong>
+                  </span>
+
+                  <span title="Renishaw WiRE Mixed curve Gaussian percentage (remainder is Lorentzian)">
+                    <span className="text-slate-500 mr-1">% Gaussian:</span>
+                    <strong className="font-semibold text-slate-900" data-testid="wire-pct-gaussian">
+                      {primaryCurveFit.fit.wireFit.percentGaussian.toFixed(1)}%
+                    </strong>
+                  </span>
+
+                  <span title="Analytical integrated area of the fitted Mixed peak above baseline">
+                    <span className="text-slate-500 mr-1">Area:</span>
+                    <strong className="font-semibold text-slate-900" data-testid="wire-area">
+                      {primaryCurveFit.fit.wireFit.area.toLocaleString(undefined, { maximumFractionDigits: 1 })}
+                    </strong>
+                  </span>
+
+                  <span
+                    title={`Floating linear baseline: Offset = ${primaryCurveFit.fit.wireFit.baselineOffset.toFixed(3)}, Slope = ${primaryCurveFit.fit.wireFit.baselineSlope.toFixed(5)} | R² = ${primaryCurveFit.fit.wireFit.rSquared.toFixed(5)} | ChiSq = ${primaryCurveFit.fit.wireFit.chiSq.toExponential(2)}`}
+                    className="text-slate-600"
+                  >
+                    <span className="text-slate-500 mr-1">Baseline:</span>
+                    <span>
+                      {primaryCurveFit.fit.wireFit.baselineSlope >= 0 ? '+' : ''}
+                      {primaryCurveFit.fit.wireFit.baselineSlope.toFixed(4)}x
+                      {primaryCurveFit.fit.wireFit.baselineOffset >= 0 ? ' + ' : ' − '}
+                      {Math.abs(primaryCurveFit.fit.wireFit.baselineOffset).toFixed(1)}
+                    </span>
+                  </span>
+                </>
+              )}
             </div>
 
             {primaryCurveFit.zoomMaxX > primaryCurveFit.zoomMinX && (
@@ -2451,6 +2551,22 @@ export function SpectrumView({
                           strokeDasharray="4 3"
                           pointerEvents="none"
                         />
+
+                        {/* Renishaw WiRE floating linear baseline under the fitted peak */}
+                        {fitOverlay.wireBaselineCoords && (
+                          <line
+                            data-curve-fit-wire-baseline={trace.id}
+                            x1={fitOverlay.wireBaselineCoords.x1}
+                            y1={fitOverlay.wireBaselineCoords.y1}
+                            x2={fitOverlay.wireBaselineCoords.x2}
+                            y2={fitOverlay.wireBaselineCoords.y2}
+                            stroke="#2563EB"
+                            strokeWidth="1.25"
+                            strokeOpacity="0.8"
+                            strokeDasharray="5 3"
+                            pointerEvents="none"
+                          />
+                        )}
 
                         {/* Discrete fit-window pixel sample dots when zoomed close enough to distinguish pixels */}
                         {fitOverlay.showWindowDots &&

@@ -4,6 +4,7 @@ import { BlockMapView } from './components/BlockMapView';
 import { InstrumentView } from './components/InstrumentView';
 import { OfflineIndicator } from './components/PWAInstallButton';
 import { RegistryView } from './components/RegistryView';
+import { ReportView } from './components/ReportView';
 import {
   Sidebar,
   TRACE_COLOR_PALETTE,
@@ -282,6 +283,7 @@ export default function App() {
   const [registryFiles, setRegistryFiles] = useState<LoadedRegistryFile[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [selectedRegistryId, setSelectedRegistryId] = useState<string | null>(null);
+  const [reportRegistryOverrideId, setReportRegistryOverrideId] = useState<string | null>(null);
   const [explorerSelectionKind, setExplorerSelectionKind] = useState<ExplorerSelectionKind>('wdf');
   const [activeTab, setActiveTab] = useState<ActiveTab>('spectrum');
   const [targetUnit, setTargetUnit] = useState<SpectralTargetUnit>('native');
@@ -586,7 +588,7 @@ export default function App() {
       }
       return prev.map((s) => (s.id === id ? { ...s, visible: true } : s));
     });
-    if (activeTab === 'registry') {
+    if (activeTab === 'registry' || activeTab === 'report') {
       setActiveTab('spectrum');
     }
     setErrorMessage(null);
@@ -595,7 +597,12 @@ export default function App() {
   const handleSelectRegistryFile = (id: string) => {
     setSelectedRegistryId(id);
     setExplorerSelectionKind('registry');
-    setActiveTab('registry');
+    const clickedReg = registryFiles.find((r) => r.id === id);
+    if (activeTab === 'report' && clickedReg?.summary.activeSystemRoot) {
+      setReportRegistryOverrideId(id);
+    } else {
+      setActiveTab('registry');
+    }
     setIsFullscreen(false);
     setErrorMessage(null);
   };
@@ -655,6 +662,9 @@ export default function App() {
       if (selectedRegistryId === id) {
         setSelectedRegistryId(remaining[0]?.id ?? null);
       }
+      if (reportRegistryOverrideId === id) {
+        setReportRegistryOverrideId(null);
+      }
       if (remaining.length === 0 && explorerSelectionKind === 'registry' && samples.length > 0) {
         setExplorerSelectionKind('wdf');
       }
@@ -685,6 +695,9 @@ export default function App() {
       const remaining = prev.filter((r) => r.folderName !== folderName);
       if (selectedRegistryId && !remaining.some((r) => r.id === selectedRegistryId)) {
         setSelectedRegistryId(remaining[0]?.id ?? null);
+      }
+      if (reportRegistryOverrideId && !remaining.some((r) => r.id === reportRegistryOverrideId)) {
+        setReportRegistryOverrideId(null);
       }
       return remaining;
     });
@@ -931,6 +944,19 @@ export default function App() {
                 handleSelectSample(id);
                 setActiveTab('spectrum');
               }}
+            />
+          ) : effectiveTab === 'report' ? (
+            <ReportView
+              samples={samples}
+              registryFiles={registryFiles}
+              selectedReportRegistryId={reportRegistryOverrideId}
+              onSelectReportRegistryId={(id) => setReportRegistryOverrideId(id)}
+              onSelectSampleInSpectrum={(id) => {
+                handleSelectSample(id);
+                setActiveTab('spectrum');
+              }}
+              onOpenRegistryFileClick={() => registryFileInputRef.current?.click()}
+              onOpenFolderClick={() => folderInputRef.current?.click()}
             />
           ) : effectiveTab === 'export' ? (
             <TypeScriptExportView onDownloadTsModule={handleDownloadTsModule} />

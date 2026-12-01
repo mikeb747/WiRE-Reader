@@ -1,6 +1,6 @@
 import { PWAInstallButton } from './PWAInstallButton';
 
-export type ActiveTab = 'spectrum' | 'instrument' | 'registry' | 'blocks' | 'export';
+export type ActiveTab = 'spectrum' | 'instrument' | 'registry' | 'report' | 'blocks' | 'export';
 
 interface TopBarProps {
   activeTab: ActiveTab;
@@ -12,6 +12,7 @@ const ALL_NAV_ITEMS: Array<{ id: ActiveTab; label: string; demoOnly?: boolean }>
   { id: 'spectrum', label: 'Spectrum' },
   { id: 'instrument', label: 'Instrument' },
   { id: 'registry', label: 'Registry' },
+  { id: 'report', label: 'Report' },
   { id: 'blocks', label: 'Block Map', demoOnly: true },
   { id: 'export', label: 'TypeScript Export', demoOnly: true },
 ];

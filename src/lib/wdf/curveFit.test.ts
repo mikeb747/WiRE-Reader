@@ -4,6 +4,7 @@ import path from 'node:path';
 import test from 'node:test';
 import {
   estimatePeakWidthAndBaseline,
+  findPixelAtAxisValue,
   fitGaussianPeak,
   fitPeakCurve,
   getSpectrum,
@@ -19,6 +20,10 @@ const SAMPLE_520_PATH = path.resolve(
 const SAMPLE_PCL_PATH = path.resolve(
   process.cwd(),
   'public/assets/aistudio/532nm_1800_17087_abs_cm-1_PCL_e8762f36.txt',
+);
+const SAMPLE_WIRE_CURVE_PATH = path.resolve(
+  process.cwd(),
+  'public/assets/aistudio/curve_data-wdf_b814ee77.txt',
 );
 
 function generateGaussianSpectrum(
@@ -124,6 +129,18 @@ test('All explicit models (gaussian3, gaussian5, lorentzian, parabolic) produce 
   assert.equal(g5Fit.isFallback, false);
   assert.equal(g5Fit.model, 'gaussian5');
   assert.ok(Math.abs(g5Fit.xPeak - 50.34) < 0.01);
+
+  // 7-pt Gaussian (halfWindow = 3, exact 7-point log-parabola)
+  const g7Sigma = 7.5 / (2 * Math.sqrt(2 * Math.LN2));
+  const g7Data = generateGaussianSpectrum(200, 95.38, 11000, g7Sigma, 180);
+  const g7Fit = fitPeakCurve(g7Data, 95, 'gaussian7');
+  assert.equal(g7Fit.isFallback, false);
+  assert.equal(g7Fit.model, 'gaussian7');
+  assert.equal(g7Fit.modelLabel, '7-pt Gaussian');
+  assert.equal(g7Fit.halfWindow, 3);
+  assert.ok(Math.abs(g7Fit.xPeak - 95.38) < 0.01, `Expected g7 xPeak ~95.38, got ${g7Fit.xPeak}`);
+  assert.ok(Math.abs(g7Fit.yPeak - 11180) < 10, `Expected g7 yPeak ~11180, got ${g7Fit.yPeak}`);
+  assert.ok(g7Fit.fwhm !== null && Math.abs(g7Fit.fwhm - 7.5) < 0.05, `Expected g7 fwhm ~7.5, got ${g7Fit.fwhm}`);
 });
 
 test('fitPeakCurve guards against flat, concave-up, excessive shift, and edge boundary cases', () => {
@@ -144,6 +161,16 @@ test('fitPeakCurve guards against flat, concave-up, excessive shift, and edge bo
   const edgeFit = fitPeakCurve(edge, 0, 'gaussian3');
   assert.equal(edgeFit.isFallback, true);
   assert.equal(edgeFit.xPeak, 0);
+
+  const edgeG7 = generateGaussianSpectrum(20, 2, 1000, 2.0, 50);
+  const edgeG7Fit = fitPeakCurve(edgeG7, 2, 'gaussian7');
+  assert.equal(edgeG7Fit.isFallback, true);
+
+  const flatWire = fitPeakCurve(flat, 15, 'renishawWire');
+  assert.equal(flatWire.isFallback, true);
+
+  const valleyWire = fitPeakCurve(valley, 15, 'renishawWire');
+  assert.equal(valleyWire.isFallback, true);
 });
 
 test('samplePeakCurve uses dynamic renderHalfSpan at 0.05-pixel intervals and tapers into baseline', () => {
@@ -161,7 +188,65 @@ test('samplePeakCurve uses dynamic renderHalfSpan at 0.05-pixel intervals and ta
   assert.ok(Math.abs(sampled[sampled.length - 1].intensity - fit.baseline) < 1);
 });
 
-test('fitPeakCurve produces valid fits across all 5 methods on real Renishaw Silicon 520 cm-1 and PCL spectra', () => {
+test('Renishaw WiRE model reproduces attached curve_paramters XML and all 3 spectra in curve_data.wdf', () => {
+  const wdf = parseWdf(fs.readFileSync(SAMPLE_WIRE_CURVE_PATH), { sortXAscending: true });
+  assert.ok(wdf.xAxis);
+  const xs = wdf.xAxis.values;
+  const s0Total = getSpectrum(wdf, 0);
+  const s1Baseline = getSpectrum(wdf, 1);
+  const s2Component = getSpectrum(wdf, 2);
+
+  let peakIdx = 0;
+  for (let i = 1; i < s0Total.length; i++) {
+    if (s0Total[i] > s0Total[peakIdx]) peakIdx = i;
+  }
+
+  // Fit with exact RegionStart/RegionEnd from curve_paramters_d815efa8.xml
+  const limitedFit = fitPeakCurve(s0Total, peakIdx, 'renishawWire', {
+    xValues: xs,
+    regionStart: 11916.2970168484,
+    regionEnd: 11951.2698216056,
+  });
+
+  assert.equal(limitedFit.isFallback, false);
+  assert.equal(limitedFit.model, 'renishawWire');
+  assert.equal(limitedFit.modelLabel, 'Renishaw WiRE');
+  assert.ok(limitedFit.wireFit);
+
+  const wf = limitedFit.wireFit;
+  assert.ok(Math.abs(wf.centre - 11936.5920500084) < 1e-5, `Centre mismatch: ${wf.centre}`);
+  assert.ok(Math.abs(wf.width - 1.58638958598393) < 1e-5, `Width mismatch: ${wf.width}`);
+  assert.ok(Math.abs(wf.height - 23683.503384761) < 0.05, `Height mismatch: ${wf.height}`);
+  assert.ok(Math.abs(wf.percentGaussian - 54.7161543254894) < 1e-3, `% Gaussian mismatch: ${wf.percentGaussian}`);
+  assert.ok(Math.abs(wf.area - 48607.9) < 0.1, `Area mismatch: ${wf.area}`);
+  assert.ok(Math.abs(wf.baselineOffset - -3455.47342924674) < 0.05, `Baseline offset mismatch: ${wf.baselineOffset}`);
+  assert.ok(Math.abs(wf.baselineSlope - 0.288895393547637) < 1e-5, `Baseline slope mismatch: ${wf.baselineSlope}`);
+  assert.ok(wf.rSquared > 0.999999999);
+
+  // Verify point-by-point agreement across the entire 61-point WDF file (total, baseline, and component)
+  for (let i = 0; i < xs.length; i++) {
+    const x = xs[i];
+    const predTotal = wf.evaluateAtX(x);
+    const predBase = wf.evaluateBaselineAtX(x);
+    const predComp = predTotal - predBase;
+    assert.ok(Math.abs(predTotal - s0Total[i]) < 0.01, `S0 mismatch at i=${i}`);
+    assert.ok(Math.abs(predBase - s1Baseline[i]) < 0.01, `S1 mismatch at i=${i}`);
+    assert.ok(Math.abs(predComp - s2Component[i]) < 0.01, `S2 mismatch at i=${i}`);
+  }
+
+  // Verify inverse X->pixel lookup round-trips cleanly
+  const backPx = findPixelAtAxisValue(xs, wf.centre, peakIdx);
+  assert.ok(Math.abs(interpolateAxisAtPixel(xs, backPx) - wf.centre) < 1e-6);
+
+  // Also verify automatic region selection (no explicit regionStart/regionEnd) matches identically
+  const autoRegionFit = fitPeakCurve(s0Total, peakIdx, 'renishawWire', { xValues: xs });
+  assert.equal(autoRegionFit.isFallback, false);
+  assert.ok(autoRegionFit.wireFit);
+  assert.ok(Math.abs(autoRegionFit.wireFit.centre - 11936.5920500084) < 1e-4);
+  assert.ok(Math.abs(autoRegionFit.wireFit.percentGaussian - 54.7161543254894) < 1e-2);
+});
+
+test('fitPeakCurve produces valid fits across all 7 methods on real Renishaw Silicon 520 cm-1 and PCL spectra', () => {
   const siWdf = parseWdf(fs.readFileSync(SAMPLE_520_PATH), { sortXAscending: true });
   assert.ok(siWdf.xAxis);
   const siY = getSpectrum(siWdf, 0);
@@ -171,15 +256,16 @@ test('fitPeakCurve produces valid fits across all 5 methods on real Renishaw Sil
   }
 
   const siRawPeak = siY[siPeakIdx];
-  for (const method of ['auto', 'gaussian3', 'gaussian5', 'lorentzian', 'parabolic'] as const) {
-    const fit = fitPeakCurve(siY, siPeakIdx, method);
+  for (const method of ['auto', 'renishawWire', 'gaussian3', 'gaussian5', 'gaussian7', 'lorentzian', 'parabolic'] as const) {
+    const fit = fitPeakCurve(siY, siPeakIdx, method, { xValues: siWdf.xAxis.values });
     assert.equal(fit.isFallback, false, `Silicon 520 peak should fit cleanly with method=${method}`);
     assert.ok(fit.fwhm !== null && fit.fwhm > 0.5 && fit.fwhm < 15);
+    const minRatio = method === 'gaussian7' ? 0.75 : 0.85;
     assert.ok(
-      fit.yPeak >= siRawPeak * 0.85 && fit.yPeak <= siRawPeak * 1.15,
+      fit.yPeak >= siRawPeak * minRatio && fit.yPeak <= siRawPeak * 1.15,
       `Method ${method} yPeak=${fit.yPeak} should stay close to raw peak ${siRawPeak}`,
     );
-    const calX = interpolateAxisAtPixel(siWdf.xAxis.values, fit.xPeak);
+    const calX = fit.wireFit ? fit.wireFit.centre : interpolateAxisAtPixel(siWdf.xAxis.values, fit.xPeak);
     assert.ok(Math.abs(calX - 520.0) < 0.8, `Method ${method} calibrated peak=${calX}`);
   }
 
@@ -193,4 +279,9 @@ test('fitPeakCurve produces valid fits across all 5 methods on real Renishaw Sil
   const pclAuto = fitPeakCurve(pclY, pclPeakIdx, 'auto');
   assert.equal(pclAuto.isFallback, false);
   assert.equal(pclAuto.model, 'gaussian3', 'Sharp PCL lamp line (< 4 px) should auto-select 3-pt Gaussian');
+
+  const pclWire = fitPeakCurve(pclY, pclPeakIdx, 'renishawWire', { xValues: pclWdf.xAxis.values });
+  assert.equal(pclWire.isFallback, false);
+  assert.ok(pclWire.wireFit);
+  assert.ok(pclWire.wireFit.iterations < 60, `Expected active-set LM to converge quickly on PCL, got ${pclWire.wireFit.iterations} iterations`);
 });
