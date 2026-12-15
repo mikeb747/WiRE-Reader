@@ -84,6 +84,7 @@ export {
   type CalibrationLineEntry,
   type CalibrationLinesFile,
   type CalibrationLinesCandidate,
+  type CalibrationLineDetectionStatus,
   type ProjectedCalibrationLine,
 } from './gratingCal';
 

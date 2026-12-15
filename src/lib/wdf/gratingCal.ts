@@ -792,11 +792,22 @@ export interface CalibrationLinesCandidate {
   linesFile: CalibrationLinesFile;
 }
 
+export type CalibrationLineDetectionStatus = 'found' | 'missing' | 'untracked';
+
 export interface ProjectedCalibrationLine {
   wavenumberCm1: number;
   expectedIntensity: number | null;
   /** Line position projected into the active plot X-axis coordinate system. */
   displayX: number;
+  /**
+   * Calibration detection status for the active motor step when matched against `CalInfo.txt`:
+   * - `'found'`: recorded in `CalInfo.txt` Error data at this grating step
+   * - `'missing'`: expected in this calibration sweep step but not detected in `CalInfo.txt`
+   * - `'untracked'`: no `CalInfo.txt` sweep step applies (fallback dark green reference line)
+   */
+  detectionStatus: CalibrationLineDetectionStatus;
+  /** Matched `CalInfo.txt` error table row when `detectionStatus === 'found'`. */
+  matchedErrorRow: GratingCalErrorRow | null;
 }
 
 /**
@@ -977,15 +988,98 @@ export function solvePixelForAbsWavenumber(
 }
 
 /**
+ * Tolerance (in cm^-1) when matching `.lns` wavenumbers (up to 6 decimal places) against
+ * `CalInfo.txt` Error data `Line` entries (rounded to 2 decimal places).
+ */
+const CAL_LINE_MATCH_TOLERANCE_CM1 = 0.05;
+
+function resolveTrackedCalibrationStep(
+  calInfo: GratingCalInfo,
+  motorStep: number,
+  centerWavenumberCm1?: number | null,
+): { tracked: boolean; stepRows: GratingCalErrorRow[] } {
+  if (calInfo.errorRows.length === 0) {
+    return { tracked: false, stepRows: [] };
+  }
+
+  // 1. Direct match against a recorded motor step in CalInfo.txt Error data (within ±2.5 steps)
+  if (calInfo.uniqueSteps.length > 0 && Number.isFinite(motorStep)) {
+    let nearestStep = calInfo.uniqueSteps[0];
+    let nearestDist = Math.abs(nearestStep - motorStep);
+    for (let i = 1; i < calInfo.uniqueSteps.length; i++) {
+      const d = Math.abs(calInfo.uniqueSteps[i] - motorStep);
+      if (d < nearestDist) {
+        nearestDist = d;
+        nearestStep = calInfo.uniqueSteps[i];
+      }
+    }
+    if (nearestDist <= 2.5) {
+      return {
+        tracked: true,
+        stepRows: calInfo.errorRows.filter((r) => r.step === nearestStep),
+      };
+    }
+  }
+
+  // 2. Check if this scan's centre wavenumber lies on the CalInfo sweep grid
+  //    (covers sweep steps where 0 peaks were detected, so Error data omitted that step)
+  if (
+    typeof centerWavenumberCm1 === 'number' &&
+    Number.isFinite(centerWavenumberCm1) &&
+    calInfo.wavenumberStart !== null &&
+    calInfo.wavenumberEnd !== null &&
+    calInfo.wavenumberStep !== null &&
+    calInfo.wavenumberStep > 0
+  ) {
+    const sweepLo = Math.min(calInfo.wavenumberStart, calInfo.wavenumberEnd) - 1;
+    const sweepHi = Math.max(calInfo.wavenumberStart, calInfo.wavenumberEnd) + 1;
+    if (centerWavenumberCm1 >= sweepLo && centerWavenumberCm1 <= sweepHi) {
+      const stepIdx = Math.round((centerWavenumberCm1 - calInfo.wavenumberStart) / calInfo.wavenumberStep);
+      const gridWn = calInfo.wavenumberStart + stepIdx * calInfo.wavenumberStep;
+      if (Math.abs(centerWavenumberCm1 - gridWn) <= 1.0) {
+        return { tracked: true, stepRows: [] };
+      }
+    }
+  }
+
+  return { tracked: false, stepRows: [] };
+}
+
+function findMatchingCalInfoRow(
+  stepRows: GratingCalErrorRow[],
+  wavenumberCm1: number,
+): GratingCalErrorRow | null {
+  let best: GratingCalErrorRow | null = null;
+  let bestDiff = CAL_LINE_MATCH_TOLERANCE_CM1;
+  for (const row of stepRows) {
+    const diff = Math.abs(row.lineCm1 - wavenumberCm1);
+    if (diff <= bestDiff) {
+      bestDiff = diff;
+      best = row;
+    }
+  }
+  return best;
+}
+
+/**
  * Project expected peak lines from a `.lns` file into the active spectrum plot X-axis
  * coordinates, returning only lines that fall within `[xRange.min, xRange.max]`.
+ *
+ * When a `CalInfo.txt` file and active grating step are supplied and correspond to a
+ * calibration sweep step, each line is also classified as `'found'` (present in `CalInfo`
+ * `Error data` for that step) or `'missing'` (absent for that step).
  */
 export function projectCalibrationLinesForDisplay(
   linesFile: CalibrationLinesFile,
   targetUnit: SpectralTargetUnit,
   xRange: { min: number; max: number },
   options?: {
-    gratingCal?: { calInfo: GratingCalInfo; motorStep: number } | null;
+    gratingCal?: {
+      calInfo: GratingCalInfo;
+      motorStep: number;
+      stepSource?: SpectrumGratingPosition['stepSource'];
+      centerWavenumberCm1?: number | null;
+    } | null;
     laserWavenumberCm1?: number;
   },
 ): ProjectedCalibrationLine[] {
@@ -993,6 +1087,14 @@ export function projectCalibrationLinesForDisplay(
   const hi = Math.max(xRange.min, xRange.max);
   const gratingCal = options?.gratingCal ?? null;
   const laserWn = options?.laserWavenumberCm1 ?? 0;
+
+  const stepTracking = gratingCal
+    ? resolveTrackedCalibrationStep(
+        gratingCal.calInfo,
+        gratingCal.motorStep,
+        gratingCal.centerWavenumberCm1,
+      )
+    : { tracked: false, stepRows: [] as GratingCalErrorRow[] };
 
   const projected: ProjectedCalibrationLine[] = [];
 
@@ -1021,10 +1123,19 @@ export function projectCalibrationLinesForDisplay(
     }
 
     if (Number.isFinite(displayX) && displayX >= lo && displayX <= hi) {
+      let detectionStatus: CalibrationLineDetectionStatus = 'untracked';
+      let matchedErrorRow: GratingCalErrorRow | null = null;
+      if (stepTracking.tracked) {
+        matchedErrorRow = findMatchingCalInfoRow(stepTracking.stepRows, wn);
+        detectionStatus = matchedErrorRow ? 'found' : 'missing';
+      }
+
       projected.push({
         wavenumberCm1: wn,
         expectedIntensity: entry.expectedIntensity,
         displayX,
+        detectionStatus,
+        matchedErrorRow,
       });
     }
   }

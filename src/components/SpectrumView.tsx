@@ -1033,7 +1033,10 @@ export function SpectrumView({
       yMin = traces[0].minY;
       yMax = traces[0].maxY;
     }
-    const yPad = (yMax - yMin) * 0.08 || 1;
+    const hasCalLinesBand = Boolean(!isMultiOverlay && isActivePixelAxis && showCalLines && activeCalLinesFile);
+    const ySpan = yMax - yMin;
+    const yPad = ySpan * 0.08 || 1;
+    const yTopPad = hasCalLinesBand ? Math.max(ySpan * 0.22, yPad) : yPad;
     return {
       traceYOffsets: offsets,
       traceBaselineGuides: baselineGuides,
@@ -1041,13 +1044,16 @@ export function SpectrumView({
         xMin,
         xMax: xMax === xMin ? xMin + 1 : xMax,
         yMin: yMin - yPad * 0.35,
-        yMax: yMax + yPad,
+        yMax: yMax + yTopPad,
       },
     };
   }, [
     traces,
     zoomRange,
     isMultiOverlay,
+    isActivePixelAxis,
+    showCalLines,
+    activeCalLinesFile,
     isAutoOffsetActive,
     baselineEnabled,
     smoothEnabled,
@@ -1063,7 +1069,12 @@ export function SpectrumView({
     if (isMultiOverlay || !isActivePixelAxis || !showCalLines || !activeCalLinesFile) return [];
     const gratingCal =
       canConvertPixelAxis && activeCalInfoFile && activeGratingPosition?.motorStep !== null
-        ? { calInfo: activeCalInfoFile.calInfo, motorStep: activeGratingPosition!.motorStep! }
+        ? {
+            calInfo: activeCalInfoFile.calInfo,
+            motorStep: activeGratingPosition!.motorStep!,
+            stepSource: activeGratingPosition!.stepSource,
+            centerWavenumberCm1: activeGratingPosition!.centerWavenumberCm1,
+          }
         : null;
     return projectCalibrationLinesForDisplay(
       activeCalLinesFile.linesFile,
@@ -1087,6 +1098,20 @@ export function SpectrumView({
     viewDomain.xMax,
     wdf.header.laserWavenumber,
   ]);
+
+  const calLineDetectionSummary = useMemo(() => {
+    let found = 0;
+    let missing = 0;
+    for (const line of projectedCalLines) {
+      if (line.detectionStatus === 'found') found += 1;
+      else if (line.detectionStatus === 'missing') missing += 1;
+    }
+    return {
+      found,
+      missing,
+      tracked: found + missing > 0,
+    };
+  }, [projectedCalLines]);
 
   const xTicks = useMemo(() => niceTicks(viewDomain.xMin, viewDomain.xMax, 7), [viewDomain.xMin, viewDomain.xMax]);
   const yTicks = useMemo(() => niceTicks(viewDomain.yMin, viewDomain.yMax, 6), [viewDomain.yMin, viewDomain.yMax]);
@@ -2278,18 +2303,20 @@ export function SpectrumView({
                 }`}
               >
                 <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 min-w-0">
-                  <label className="inline-flex items-center gap-1.5 font-semibold text-emerald-900 cursor-pointer select-none whitespace-nowrap">
+                  <label className="inline-flex items-center gap-1.5 font-semibold text-slate-800 cursor-pointer select-none whitespace-nowrap">
                     <input
                       type="checkbox"
                       data-testid="toggle-lns-lines"
                       checked={showCalLines}
                       onChange={(e) => setShowCalLines(e.target.checked)}
-                      className="accent-emerald-700 rounded-xs cursor-pointer"
+                      className="accent-blue-600 rounded-xs cursor-pointer"
                     />
-                    <span
-                      className="inline-block w-4 border-t-2 border-dotted border-green-800"
-                      aria-hidden="true"
-                    />
+                    {!calLineDetectionSummary.tracked && (
+                      <span
+                        className="inline-block w-4 border-t-2 border-dotted border-green-800"
+                        aria-hidden="true"
+                      />
+                    )}
                     <span>Expected Peaks (.lns)</span>
                   </label>
 
@@ -2316,7 +2343,7 @@ export function SpectrumView({
                     <span
                       data-testid="active-lns-name"
                       title={activeCalLinesFile.fileName}
-                      className="max-w-[220px] truncate font-mono text-[11px] font-medium px-1.5 py-0.5 rounded bg-white border border-emerald-300 text-emerald-900"
+                      className="max-w-[220px] truncate font-mono text-[11px] font-medium px-1.5 py-0.5 rounded bg-white border border-slate-300 text-slate-800"
                     >
                       {activeCalLinesFile.fileName}
                     </span>
@@ -2327,18 +2354,42 @@ export function SpectrumView({
                       Load a matching *_CalInfo.txt to project .lns lines onto pixels
                     </span>
                   ) : (
-                    <span
-                      data-testid="lns-in-view-count"
-                      className={`font-mono text-[11px] tabular-nums whitespace-nowrap ${
-                        projectedCalLines.length > 0 ? 'text-emerald-800 font-medium' : 'text-slate-600'
-                      }`}
-                    >
-                      {showCalLines
-                        ? `${projectedCalLines.length} / ${activeCalLinesFile.linesFile.lines.length} in scan`
-                        : `${activeCalLinesFile.linesFile.lines.length} lines (hidden)`}{' '}
-                      · {activeCalLinesFile.linesFile.minWavenumberCm1.toFixed(0)}–
-                      {activeCalLinesFile.linesFile.maxWavenumberCm1.toFixed(0)} cm⁻¹
-                    </span>
+                    <>
+                      <span
+                        data-testid="lns-in-view-count"
+                        className={`font-mono text-[11px] tabular-nums whitespace-nowrap ${
+                          projectedCalLines.length > 0 ? 'text-slate-700 font-medium' : 'text-slate-600'
+                        }`}
+                      >
+                        {showCalLines
+                          ? `${projectedCalLines.length} / ${activeCalLinesFile.linesFile.lines.length} in scan`
+                          : `${activeCalLinesFile.linesFile.lines.length} lines (hidden)`}{' '}
+                        · {activeCalLinesFile.linesFile.minWavenumberCm1.toFixed(0)}–
+                        {activeCalLinesFile.linesFile.maxWavenumberCm1.toFixed(0)} cm⁻¹
+                      </span>
+
+                      {showCalLines && calLineDetectionSummary.tracked && (
+                        <span
+                          data-testid="lns-detection-summary"
+                          className="inline-flex items-center gap-2.5 font-mono text-[11px] tabular-nums whitespace-nowrap"
+                        >
+                          <span className="inline-flex items-center gap-1 font-semibold text-blue-700">
+                            <span
+                              className="inline-block w-3.5 border-t-2 border-dotted border-blue-600"
+                              aria-hidden="true"
+                            />
+                            <span>{calLineDetectionSummary.found} Found</span>
+                          </span>
+                          <span className="inline-flex items-center gap-1 font-semibold text-red-700">
+                            <span
+                              className="inline-block w-3.5 border-t-2 border-dotted border-red-600"
+                              aria-hidden="true"
+                            />
+                            <span>{calLineDetectionSummary.missing} Missing</span>
+                          </span>
+                        </span>
+                      )}
+                    </>
                   )}
                 </div>
 
@@ -2860,7 +2911,12 @@ export function SpectrumView({
                             ? boxX - 6
                             : boxX + boxW / 2;
                         const anchor = fitsRight ? 'start' : fitsLeft ? 'end' : 'middle';
-                        const labelY = fitsRight || fitsLeft ? margin.top + 14 : margin.top + plotH - 6;
+                        const labelY =
+                          projectedCalLines.length > 0
+                            ? margin.top + plotH - 8
+                            : fitsRight || fitsLeft
+                              ? margin.top + 14
+                              : margin.top + plotH - 6;
                         return (
                           <text
                             x={labelX}
@@ -2882,39 +2938,79 @@ export function SpectrumView({
                   );
                 })()}
 
-                {/* Expected Calibration Peak Lines (.lns) — dark green dotted vertical reference lines */}
+                {/* Expected Calibration Peak Lines (.lns) — Blue (Found), Red (Missing), or Dark Green (Untracked) dotted vertical lines */}
                 {projectedCalLines.length > 0 && (() => {
-                  const rowLastRight = [-Infinity, -Infinity];
+                  const rowLastRight = [-Infinity, -Infinity, -Infinity];
                   const items = projectedCalLines
                     .map((line) => ({ line, px: mapX(line.displayX) }))
                     .sort((a, b) => a.px - b.px);
+                  const rowPitch = calLineDetectionSummary.tracked ? 23 : 12;
 
                   return (
                     <g data-testid="lns-expected-lines-layer">
                       {items.map(({ line, px }, idx) => {
+                        const isFound = line.detectionStatus === 'found';
+                        const isMissing = line.detectionStatus === 'missing';
+                        const strokeColor = isFound
+                          ? '#2563EB'
+                          : isMissing
+                            ? '#DC2626'
+                            : '#166534';
+                        const textColor = isFound
+                          ? '#1D4ED8'
+                          : isMissing
+                            ? '#B91C1C'
+                            : '#14532D';
+                        const statusText = isFound ? 'Found' : isMissing ? 'Missing' : null;
+
                         const labelText = line.wavenumberCm1.toFixed(1);
-                        const halfW = Math.max(22, labelText.length * 3.1);
+                        const widestChars = Math.max(labelText.length, statusText ? statusText.length : 0);
+                        const halfW = Math.max(24, widestChars * 3.2);
                         const labelX = Math.min(
-                          Math.max(px, margin.left + halfW),
-                          margin.left + plotW - halfW,
+                          Math.max(px, margin.left + halfW + 2),
+                          margin.left + plotW - halfW - 2,
                         );
-                        let rowIdx = 0;
-                        if (labelX - halfW < rowLastRight[0] + 4) {
-                          rowIdx = labelX - halfW >= rowLastRight[1] + 4 ? 1 : -1;
+
+                        let rowIdx = -1;
+                        for (let r = 0; r < rowLastRight.length; r++) {
+                          if (labelX - halfW >= rowLastRight[r] + 4) {
+                            rowIdx = r;
+                            rowLastRight[r] = labelX + halfW;
+                            break;
+                          }
                         }
-                        if (rowIdx >= 0) {
-                          rowLastRight[rowIdx] = labelX + halfW;
+
+                        const labelY = margin.top + 11 + (rowIdx >= 0 ? rowIdx * rowPitch : 0);
+                        const stepNum =
+                          line.matchedErrorRow?.step ??
+                          (activeGratingPosition?.motorStep !== null && activeGratingPosition?.motorStep !== undefined
+                            ? Math.round(activeGratingPosition.motorStep)
+                            : null);
+
+                        let tooltipText: string;
+                        if (isFound && line.matchedErrorRow) {
+                          const errSign = line.matchedErrorRow.errorCm1 >= 0 ? '+' : '';
+                          tooltipText = `Found at step ${line.matchedErrorRow.step}: ${line.wavenumberCm1.toFixed(2)} cm⁻¹ (Pixel ${line.matchedErrorRow.pixel.toFixed(2)}, Error ${errSign}${line.matchedErrorRow.errorCm1.toFixed(3)} cm⁻¹)`;
+                        } else if (isMissing) {
+                          tooltipText =
+                            stepNum !== null
+                              ? `Missing in CalInfo at step ${stepNum}: expected ${line.wavenumberCm1.toFixed(2)} cm⁻¹`
+                              : `Missing in CalInfo: expected ${line.wavenumberCm1.toFixed(2)} cm⁻¹`;
+                          if (line.expectedIntensity !== null) {
+                            tooltipText += ` (Expected intensity: ${line.expectedIntensity.toLocaleString()})`;
+                          }
+                        } else {
+                          tooltipText =
+                            line.expectedIntensity !== null
+                              ? `Expected .lns peak: ${line.wavenumberCm1.toFixed(2)} cm⁻¹ (Expected intensity: ${line.expectedIntensity.toLocaleString()})`
+                              : `Expected .lns peak: ${line.wavenumberCm1.toFixed(2)} cm⁻¹`;
                         }
-                        const labelY = margin.top + (rowIdx === 1 ? 23 : 11);
-                        const tooltipText =
-                          line.expectedIntensity !== null
-                            ? `Expected .lns peak: ${line.wavenumberCm1.toFixed(2)} cm⁻¹ (Expected intensity: ${line.expectedIntensity.toLocaleString()})`
-                            : `Expected .lns peak: ${line.wavenumberCm1.toFixed(2)} cm⁻¹`;
 
                         return (
                           <g
                             key={`lns-${line.wavenumberCm1}-${idx}`}
                             data-lns-line={line.wavenumberCm1.toFixed(2)}
+                            data-lns-status={line.detectionStatus}
                           >
                             <title>{tooltipText}</title>
                             <line
@@ -2922,10 +3018,10 @@ export function SpectrumView({
                               y1={margin.top}
                               x2={px}
                               y2={margin.top + plotH}
-                              stroke="#166534"
-                              strokeWidth="1.5"
+                              stroke={strokeColor}
+                              strokeWidth={isFound || isMissing ? '1.6' : '1.5'}
                               strokeDasharray="2 3"
-                              strokeOpacity="0.9"
+                              strokeOpacity="0.92"
                             />
                             {rowIdx >= 0 && (
                               <text
@@ -2935,12 +3031,19 @@ export function SpectrumView({
                                 fontSize="9.5"
                                 fontFamily="IBM Plex Mono, monospace"
                                 fontWeight="600"
-                                fill="#14532D"
+                                fill={textColor}
                                 stroke="#FFFFFF"
                                 strokeWidth="3"
                                 paintOrder="stroke"
                               >
-                                {labelText}
+                                <tspan x={labelX} dy="0">
+                                  {labelText}
+                                </tspan>
+                                {statusText && (
+                                  <tspan x={labelX} dy="10" fontSize="8.8" fontWeight="700">
+                                    {statusText}
+                                  </tspan>
+                                )}
                               </text>
                             )}
                           </g>

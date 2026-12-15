@@ -24,6 +24,8 @@ import {
 } from './index.ts';
 
 const CAL_INFO_PATH = path.resolve('public/assets/aistudio/405nm_2400_CalInfo_e6fd5b43.txt');
+const CAL_INFO_532_PATH = path.resolve('public/assets/aistudio/532nm_2400_CalInfo_31c177af.txt');
+const CAL_INFO_785_PATH = path.resolve('public/assets/aistudio/785nm_1500_CalInfo_3e704db2.txt');
 const GRATING_CAL_WDF_PATH = path.resolve(
   'public/assets/aistudio/405nm_2400_GratingCalData_b178f2fe.txt',
 );
@@ -274,5 +276,180 @@ test('solvePixelForAbsWavenumber and projectCalibrationLinesForDisplay accuratel
     { id: 'lns-405', fileName: 'Virsa_405_2400_Xenon_20647-24516-3.lns', folderName: null, linesFile: xenonLns },
   ]);
   assert.equal(bestId, 'lns-405');
+});
+
+test('projectCalibrationLinesForDisplay classifies Found, Missing, and Untracked lines across 405nm, 532nm, and 785nm CalInfo steps', () => {
+  const cal405 = parseGratingCalInfo(fs.readFileSync(CAL_INFO_PATH, 'utf8'), '405nm_2400_CalInfo.txt');
+  const wdfBuf = fs.readFileSync(GRATING_CAL_WDF_PATH);
+  const wdf = parseWdf(
+    wdfBuf.buffer.slice(wdfBuf.byteOffset, wdfBuf.byteOffset + wdfBuf.byteLength),
+  );
+
+  const uniqueLines405 = Array.from(new Set(cal405.errorRows.map((r) => r.lineCm1))).sort((a, b) => a - b);
+  const xenonLns = parseCalibrationLines(
+    uniqueLines405.map((wn) => `${wn.toFixed(2)}\t10000`).join('\n'),
+    'Virsa_405_2400_Xenon_20647-24516-3.lns',
+  );
+
+  // 1. Spectrum 0 (reference peak at 21407.66 cm^-1, not a calibration sweep step) -> all lines stay 'untracked'
+  const pos0 = resolveSpectrumGratingPosition(wdf, 0, cal405);
+  assert.equal(pos0.stepSource, 'solvedFromCenterWn');
+  const abs0 = convertPixelsWithGratingCal(wdf.xAxis!.values, pos0.motorStep!, cal405, 'wavenumber');
+  const proj0 = projectCalibrationLinesForDisplay(
+    xenonLns,
+    'wavenumber',
+    { min: Math.min(abs0.values[0], abs0.values[abs0.values.length - 1]), max: Math.max(abs0.values[0], abs0.values[abs0.values.length - 1]) },
+    {
+      gratingCal: {
+        calInfo: cal405,
+        motorStep: pos0.motorStep!,
+        stepSource: pos0.stepSource,
+        centerWavenumberCm1: pos0.centerWavenumberCm1,
+      },
+    },
+  );
+  assert.ok(proj0.length >= 6);
+  assert.ok(proj0.every((p) => p.detectionStatus === 'untracked' && p.matchedErrorRow === null));
+
+  // 2. Step -46155 vs next step -45917: 22481.38 cm^-1 is Found at -46155 and Missing at -45917
+  const stepIdx46155 = cal405.uniqueSteps.indexOf(-46155);
+  const stepIdx45917 = cal405.uniqueSteps.indexOf(-45917);
+  assert.ok(stepIdx46155 >= 0 && stepIdx45917 >= 0);
+
+  const specIdx46155 = stepIdx46155 + 1; // index 0 is reference spectrum
+  const specIdx45917 = stepIdx45917 + 1;
+
+  const posFoundStep = resolveSpectrumGratingPosition(wdf, specIdx46155, cal405);
+  assert.equal(posFoundStep.motorStep, -46155);
+  const absFound = convertPixelsWithGratingCal(wdf.xAxis!.values, posFoundStep.motorStep!, cal405, 'wavenumber');
+  const projFoundStep = projectCalibrationLinesForDisplay(
+    xenonLns,
+    'wavenumber',
+    { min: Math.min(absFound.values[0], absFound.values[absFound.values.length - 1]), max: Math.max(absFound.values[0], absFound.values[absFound.values.length - 1]) },
+    {
+      gratingCal: {
+        calInfo: cal405,
+        motorStep: posFoundStep.motorStep!,
+        stepSource: posFoundStep.stepSource,
+        centerWavenumberCm1: posFoundStep.centerWavenumberCm1,
+      },
+    },
+  );
+  const line22481Found = projFoundStep.find((p) => Math.abs(p.wavenumberCm1 - 22481.38) < 0.05);
+  assert.ok(line22481Found);
+  assert.equal(line22481Found.detectionStatus, 'found');
+  assert.ok(line22481Found.matchedErrorRow && Math.abs(line22481Found.matchedErrorRow.pixel - 674.75) < 0.1);
+
+  const posMissingStep = resolveSpectrumGratingPosition(wdf, specIdx45917, cal405);
+  assert.equal(posMissingStep.motorStep, -45917);
+  const absMissing = convertPixelsWithGratingCal(wdf.xAxis!.values, posMissingStep.motorStep!, cal405, 'wavenumber');
+  const projMissingWn = projectCalibrationLinesForDisplay(
+    xenonLns,
+    'wavenumber',
+    { min: Math.min(absMissing.values[0], absMissing.values[absMissing.values.length - 1]), max: Math.max(absMissing.values[0], absMissing.values[absMissing.values.length - 1]) },
+    {
+      gratingCal: {
+        calInfo: cal405,
+        motorStep: posMissingStep.motorStep!,
+        stepSource: posMissingStep.stepSource,
+        centerWavenumberCm1: posMissingStep.centerWavenumberCm1,
+      },
+    },
+  );
+  const line22481Missing = projMissingWn.find((p) => Math.abs(p.wavenumberCm1 - 22481.38) < 0.05);
+  const line22217Found = projMissingWn.find((p) => Math.abs(p.wavenumberCm1 - 22217.39) < 0.05);
+  assert.ok(line22481Missing && line22217Found);
+  assert.equal(line22481Missing.detectionStatus, 'missing');
+  assert.equal(line22481Missing.matchedErrorRow, null);
+  assert.equal(line22217Found.detectionStatus, 'found');
+  assert.ok(line22217Found.matchedErrorRow !== null);
+
+  // Same classification holds in native CCD pixel coordinates
+  const projMissingPx = projectCalibrationLinesForDisplay(
+    xenonLns,
+    'native',
+    { min: 2, max: 1040 },
+    {
+      gratingCal: {
+        calInfo: cal405,
+        motorStep: posMissingStep.motorStep!,
+        stepSource: posMissingStep.stepSource,
+        centerWavenumberCm1: posMissingStep.centerWavenumberCm1,
+      },
+    },
+  );
+  assert.equal(
+    projMissingPx.find((p) => Math.abs(p.wavenumberCm1 - 22481.38) < 0.05)?.detectionStatus,
+    'missing',
+  );
+  assert.equal(
+    projMissingPx.find((p) => Math.abs(p.wavenumberCm1 - 22217.39) < 0.05)?.detectionStatus,
+    'found',
+  );
+
+  // 3. Sweep-grid step with 0 recorded error rows (e.g. 26575 cm^-1) marks any in-view lines as 'missing'
+  const emptySweepStep = solveMotorStepForCenterWavenumber(26575, cal405);
+  const synthLns = parseCalibrationLines('26575.00\t1000\n26600.00\t500\n', 'synth.lns');
+  const projEmptySweep = projectCalibrationLinesForDisplay(
+    synthLns,
+    'wavenumber',
+    { min: 25800, max: 27300 },
+    {
+      gratingCal: {
+        calInfo: cal405,
+        motorStep: emptySweepStep,
+        stepSource: 'solvedFromCenterWn',
+        centerWavenumberCm1: 26575,
+      },
+    },
+  );
+  assert.equal(projEmptySweep.length, 2);
+  assert.ok(projEmptySweep.every((p) => p.detectionStatus === 'missing'));
+
+  // 4. Real 532nm_2400_CalInfo + Virsa_532nm_2400.lns: faint line 18403.84 Found at -58754, Missing at -58549
+  const cal532 = parseGratingCalInfo(fs.readFileSync(CAL_INFO_532_PATH, 'utf8'), '532nm_2400_CalInfo.txt');
+  const lns532 = parseCalibrationLines(fs.readFileSync(LNS_532_PATH, 'utf8'), 'Virsa_532nm_2400.lns');
+  assert.ok(cal532.errorRows.length > 100);
+  assert.ok(cal532.fitVerificationRmsDiff !== null && cal532.fitVerificationRmsDiff < 0.05);
+
+  const proj532Found = projectCalibrationLinesForDisplay(
+    lns532,
+    'native',
+    { min: 1, max: 1040 },
+    { gratingCal: { calInfo: cal532, motorStep: -58754 } },
+  );
+  const proj532Missing = projectCalibrationLinesForDisplay(
+    lns532,
+    'native',
+    { min: 1, max: 1040 },
+    { gratingCal: { calInfo: cal532, motorStep: -58549 } },
+  );
+  assert.equal(
+    proj532Found.find((p) => Math.abs(p.wavenumberCm1 - 18403.84) < 0.05)?.detectionStatus,
+    'found',
+  );
+  assert.equal(
+    proj532Missing.find((p) => Math.abs(p.wavenumberCm1 - 18403.84) < 0.05)?.detectionStatus,
+    'missing',
+  );
+
+  // 5. Real 785nm_1500_CalInfo + Virsa_785nm_1500.lns: 6-decimal .lns wavenumbers match 2-decimal CalInfo entries
+  const cal785 = parseGratingCalInfo(fs.readFileSync(CAL_INFO_785_PATH, 'utf8'), '785nm_1500_CalInfo.txt');
+  const lns785 = parseCalibrationLines(fs.readFileSync(LNS_785_PATH, 'utf8'), 'Virsa_785nm_1500.lns');
+  assert.ok(cal785.errorRows.length > 100);
+  assert.ok(cal785.fitVerificationRmsDiff !== null && cal785.fitVerificationRmsDiff < 0.05);
+
+  const firstStep785 = cal785.uniqueSteps[0];
+  const proj785First = projectCalibrationLinesForDisplay(
+    lns785,
+    'native',
+    { min: 1, max: 1040 },
+    { gratingCal: { calInfo: cal785, motorStep: firstStep785 } },
+  );
+  assert.ok(proj785First.some((p) => p.detectionStatus === 'found'));
+  const lowLine785 = proj785First.find((p) => Math.abs(p.wavenumberCm1 - 9467.538503) < 0.01);
+  if (lowLine785 && cal785.errorRows.some((r) => r.step === firstStep785 && Math.abs(r.lineCm1 - 9467.54) < 0.01)) {
+    assert.equal(lowLine785.detectionStatus, 'found');
+  }
 });
 
