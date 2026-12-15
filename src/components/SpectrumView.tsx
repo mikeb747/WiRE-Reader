@@ -29,6 +29,8 @@ import {
   isPixelAxisWdf,
   isSpatialMap2D,
   matchCalInfoToWdf,
+  matchLinesFileToWdf,
+  projectCalibrationLinesForDisplay,
   resolveSpectrumGratingPosition,
   samplePeakCurve,
   smoothSpectrumSavitzkyGolay,
@@ -39,6 +41,7 @@ import {
   type CurveFitMethod,
   type CurveFitResult,
   type GratingCalInfo,
+  type ProjectedCalibrationLine,
   type SpectralTargetUnit,
   type WdfFile,
   type WdfPeak,
@@ -47,7 +50,7 @@ import { stripWdfExtension } from '../lib/format';
 import { DataArithmeticModal } from './DataArithmeticModal';
 import { ScanMapChart, type ActiveIntegrationWindow } from './ScanMapChart';
 import { SpatialMapOverlay } from './SpatialMapOverlay';
-import type { LoadedCalInfoFile, LoadedSample } from './Sidebar';
+import type { LoadedCalInfoFile, LoadedCalibrationLinesFile, LoadedSample } from './Sidebar';
 import { TraceColorPicker } from './TraceColorPicker';
 
 export type BaselineStrength = 'auto' | 'gentle' | 'standard' | 'aggressive';
@@ -70,8 +73,8 @@ const MANUAL_SMOOTH_CONFIG: Record<
 };
 
 const CURVE_FIT_METHOD_OPTIONS: Array<{ value: CurveFitMethod; label: string }> = [
-  { value: 'auto', label: 'Auto (Adaptive)' },
   { value: 'renishawWire', label: 'Renishaw WiRE' },
+  { value: 'auto', label: 'Auto (Adaptive)' },
   { value: 'gaussian3', label: '3-pt Gaussian (Sharp)' },
   { value: 'gaussian5', label: '5-pt Gaussian (Medium)' },
   { value: 'gaussian7', label: '7-pt Gaussian (Wide)' },
@@ -86,6 +89,8 @@ interface SpectrumViewProps {
   fileName: string;
   calInfoFiles?: LoadedCalInfoFile[];
   onOpenCalInfoClick?: () => void;
+  calLinesFiles?: LoadedCalibrationLinesFile[];
+  onOpenCalLinesClick?: () => void;
   targetUnit: SpectralTargetUnit;
   onChangeTargetUnit: (unit: SpectralTargetUnit) => void;
   baselineEnabled: boolean;
@@ -592,6 +597,8 @@ export function SpectrumView({
   fileName,
   calInfoFiles = [],
   onOpenCalInfoClick,
+  calLinesFiles = [],
+  onOpenCalLinesClick,
   targetUnit,
   onChangeTargetUnit,
   baselineEnabled,
@@ -611,9 +618,11 @@ export function SpectrumView({
 }: SpectrumViewProps) {
   const [spectrumIndex, setSpectrumIndex] = useState(0);
   const [calInfoOverrideBySample, setCalInfoOverrideBySample] = useState<Record<string, string>>({});
+  const [calLinesOverrideBySample, setCalLinesOverrideBySample] = useState<Record<string, string>>({});
+  const [showCalLines, setShowCalLines] = useState(true);
   const [showPeaks, setShowPeaks] = useState(true);
   const [curveFitEnabled, setCurveFitEnabled] = useState(true);
-  const [curveFitMethod, setCurveFitMethod] = useState<CurveFitMethod>('auto');
+  const [curveFitMethod, setCurveFitMethod] = useState<CurveFitMethod>('renishawWire');
   const [sortAscending, setSortAscending] = useState(true);
   const [showFittedBaseline, setShowFittedBaseline] = useState(false);
   const [normalizeOverlay, setNormalizeOverlay] = useState(false);
@@ -729,6 +738,31 @@ export function SpectrumView({
       activeGratingPosition?.isCalibratable &&
       activeGratingPosition.motorStep !== null,
   );
+
+  const activeCalLinesFile = useMemo<LoadedCalibrationLinesFile | null>(() => {
+    if (calLinesFiles.length === 0) return null;
+    const overrideId = calLinesOverrideBySample[activeSampleId];
+    if (overrideId) {
+      const found = calLinesFiles.find((l) => l.id === overrideId);
+      if (found) return found;
+    }
+    const matchedId = matchLinesFileToWdf(
+      wdf,
+      fileName,
+      activeSampleObj?.folderName ?? null,
+      activeCalInfoFile?.calInfo ?? null,
+      calLinesFiles,
+    );
+    return calLinesFiles.find((l) => l.id === matchedId) ?? calLinesFiles[0] ?? null;
+  }, [
+    calLinesFiles,
+    calLinesOverrideBySample,
+    activeSampleId,
+    wdf,
+    fileName,
+    activeSampleObj,
+    activeCalInfoFile,
+  ]);
 
   const activePixelNativeLabel = useMemo(() => {
     const wxdaLabel =
@@ -1024,6 +1058,35 @@ export function SpectrumView({
 
   const getTraceYOffset = (traceId: string) =>
     isAutoOffsetActive ? (traceYOffsets.get(traceId) ?? 0) : 0;
+
+  const projectedCalLines = useMemo<ProjectedCalibrationLine[]>(() => {
+    if (isMultiOverlay || !isActivePixelAxis || !showCalLines || !activeCalLinesFile) return [];
+    const gratingCal =
+      canConvertPixelAxis && activeCalInfoFile && activeGratingPosition?.motorStep !== null
+        ? { calInfo: activeCalInfoFile.calInfo, motorStep: activeGratingPosition!.motorStep! }
+        : null;
+    return projectCalibrationLinesForDisplay(
+      activeCalLinesFile.linesFile,
+      effectiveUnit,
+      { min: viewDomain.xMin, max: viewDomain.xMax },
+      {
+        gratingCal,
+        laserWavenumberCm1: wdf.header.laserWavenumber,
+      },
+    );
+  }, [
+    isMultiOverlay,
+    isActivePixelAxis,
+    showCalLines,
+    activeCalLinesFile,
+    canConvertPixelAxis,
+    activeCalInfoFile,
+    activeGratingPosition,
+    effectiveUnit,
+    viewDomain.xMin,
+    viewDomain.xMax,
+    wdf.header.laserWavenumber,
+  ]);
 
   const xTicks = useMemo(() => niceTicks(viewDomain.xMin, viewDomain.xMax, 7), [viewDomain.xMin, viewDomain.xMax]);
   const yTicks = useMemo(() => niceTicks(viewDomain.yMin, viewDomain.yMax, 6), [viewDomain.yMin, viewDomain.yMax]);
@@ -2088,110 +2151,210 @@ export function SpectrumView({
         {!isMultiOverlay && isActivePixelAxis && (
           <div
             data-testid="grating-cal-bar"
-            className={`px-3 py-1.5 rounded border flex flex-wrap items-center justify-between gap-2 text-xs ${
+            className={`px-3 py-1.5 rounded border text-xs ${
               activeCalInfoFile
                 ? 'bg-indigo-50/60 border-indigo-200 text-slate-800'
                 : 'bg-amber-50/70 border-amber-200 text-amber-950'
             }`}
           >
-            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 min-w-0">
-              <span className="inline-flex items-center gap-1.5 font-semibold text-slate-900 whitespace-nowrap">
-                <Ruler
-                  className={`w-3.5 h-3.5 shrink-0 ${
-                    activeCalInfoFile ? 'text-indigo-600' : 'text-amber-600'
-                  }`}
-                  aria-hidden="true"
-                />
-                <span>Grating X-Calibration</span>
-              </span>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 min-w-0">
+                <span className="inline-flex items-center gap-1.5 font-semibold text-slate-900 whitespace-nowrap">
+                  <Ruler
+                    className={`w-3.5 h-3.5 shrink-0 ${
+                      activeCalInfoFile ? 'text-indigo-600' : 'text-amber-600'
+                    }`}
+                    aria-hidden="true"
+                  />
+                  <span>Grating X-Calibration</span>
+                </span>
 
-              {activeCalInfoFile ? (
-                <>
-                  {calInfoFiles.length > 1 ? (
+                {activeCalInfoFile ? (
+                  <>
+                    {calInfoFiles.length > 1 ? (
+                      <select
+                        aria-label="Select CalInfo calibration file"
+                        value={activeCalInfoFile.id}
+                        onChange={(e) =>
+                          setCalInfoOverrideBySample((prev) => ({
+                            ...prev,
+                            [activeSampleId]: e.target.value,
+                          }))
+                        }
+                        className="max-w-[210px] px-2 py-0.5 rounded border border-indigo-200 bg-white text-xs font-mono text-slate-800 focus:outline-none focus:border-indigo-500 cursor-pointer"
+                      >
+                        {calInfoFiles.map((c) => (
+                          <option key={c.id} value={c.id}>
+                            {c.fileName}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <span
+                        data-testid="active-calinfo-name"
+                        title={activeCalInfoFile.fileName}
+                        className="max-w-[200px] truncate font-mono text-[11px] font-medium px-1.5 py-0.5 rounded bg-white border border-indigo-200 text-indigo-900"
+                      >
+                        {activeCalInfoFile.fileName}
+                      </span>
+                    )}
+
+                    <span className="font-mono text-[11px] tabular-nums text-slate-600 whitespace-nowrap">
+                      {activeCalInfoFile.calInfo.grooveDensity} l/mm · F={activeCalInfoFile.calInfo.focalLengthMm} mm
+                      {activeCalInfoFile.calInfo.rmsDeviation !== null
+                        ? ` · RMS ${activeCalInfoFile.calInfo.rmsDeviation.toFixed(4)} cm⁻¹`
+                        : ''}
+                    </span>
+
+                    {activeGratingPosition?.isCalibratable && activeGratingPosition.centerWavenumberCm1 !== null ? (
+                      <span
+                        data-testid="active-calinfo-position"
+                        className="font-mono text-[11px] tabular-nums text-indigo-900 font-medium whitespace-nowrap"
+                      >
+                        Centre: {activeGratingPosition.centerWavenumberCm1.toLocaleString(undefined, { maximumFractionDigits: 2 })} cm⁻¹ · Step:{' '}
+                        {Math.round(activeGratingPosition.motorStep!).toLocaleString()}
+                      </span>
+                    ) : (
+                      <span className="font-mono text-[11px] text-amber-800">
+                        Spectrum #{spectrumIndex + 1} has no grating centre wavenumber (0 cm⁻¹) — showing native pixels
+                      </span>
+                    )}
+                  </>
+                ) : (
+                  <span className="text-xs text-amber-900">
+                    X-axis is uncalibrated ({activePixelNativeLabel}). Load a matching{' '}
+                    <span className="font-mono">*_CalInfo.txt</span> file to convert to{' '}
+                    <span className="font-mono font-semibold">Abs. cm⁻¹</span>.
+                  </span>
+                )}
+              </div>
+
+              <div className="flex items-center gap-1.5 shrink-0">
+                {canConvertPixelAxis && effectiveUnit === 'native' && (
+                  <button
+                    type="button"
+                    data-testid="switch-to-abs-wn-btn"
+                    onClick={() => onChangeTargetUnit('wavenumber')}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-medium cursor-pointer whitespace-nowrap transition-colors"
+                  >
+                    Convert to Abs. cm⁻¹
+                  </button>
+                )}
+                {onOpenCalInfoClick && (
+                  <button
+                    type="button"
+                    data-testid="load-calinfo-btn"
+                    onClick={onOpenCalInfoClick}
+                    className={`inline-flex items-center gap-1 px-2.5 py-1 rounded border text-[11px] font-medium cursor-pointer whitespace-nowrap transition-colors ${
+                      activeCalInfoFile
+                        ? 'border-indigo-200 bg-white hover:bg-indigo-50 text-indigo-800'
+                        : 'border-amber-300 bg-white hover:bg-amber-100/70 text-amber-950'
+                    }`}
+                  >
+                    <Upload className="w-3 h-3" aria-hidden="true" />
+                    <span>{activeCalInfoFile ? 'Load CalInfo' : 'Load CalInfo (.txt)'}</span>
+                  </button>
+                )}
+                {!activeCalLinesFile && onOpenCalLinesClick && (
+                  <button
+                    type="button"
+                    data-testid="load-lns-btn"
+                    onClick={onOpenCalLinesClick}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-emerald-300 bg-white hover:bg-emerald-50 text-emerald-900 text-[11px] font-medium cursor-pointer whitespace-nowrap transition-colors"
+                    title="Load a Renishaw .lns file to overlay expected emission peak positions as dark green dotted lines"
+                  >
+                    <Crosshair className="w-3 h-3 text-emerald-700" aria-hidden="true" />
+                    <span>Load .lns</span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {activeCalLinesFile && (
+              <div
+                data-testid="cal-lines-row"
+                className={`mt-1.5 pt-1.5 border-t flex flex-wrap items-center justify-between gap-2 ${
+                  activeCalInfoFile ? 'border-indigo-200/70' : 'border-amber-200/80'
+                }`}
+              >
+                <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 min-w-0">
+                  <label className="inline-flex items-center gap-1.5 font-semibold text-emerald-900 cursor-pointer select-none whitespace-nowrap">
+                    <input
+                      type="checkbox"
+                      data-testid="toggle-lns-lines"
+                      checked={showCalLines}
+                      onChange={(e) => setShowCalLines(e.target.checked)}
+                      className="accent-emerald-700 rounded-xs cursor-pointer"
+                    />
+                    <span
+                      className="inline-block w-4 border-t-2 border-dotted border-green-800"
+                      aria-hidden="true"
+                    />
+                    <span>Expected Peaks (.lns)</span>
+                  </label>
+
+                  {calLinesFiles.length > 1 ? (
                     <select
-                      aria-label="Select CalInfo calibration file"
-                      value={activeCalInfoFile.id}
+                      aria-label="Select calibration lines (.lns) file"
+                      data-testid="select-lns-file"
+                      value={activeCalLinesFile.id}
                       onChange={(e) =>
-                        setCalInfoOverrideBySample((prev) => ({
+                        setCalLinesOverrideBySample((prev) => ({
                           ...prev,
                           [activeSampleId]: e.target.value,
                         }))
                       }
-                      className="max-w-[210px] px-2 py-0.5 rounded border border-indigo-200 bg-white text-xs font-mono text-slate-800 focus:outline-none focus:border-indigo-500 cursor-pointer"
+                      className="max-w-[230px] px-2 py-0.5 rounded border border-emerald-300 bg-white text-xs font-mono text-emerald-950 focus:outline-none focus:border-emerald-600 cursor-pointer"
                     >
-                      {calInfoFiles.map((c) => (
-                        <option key={c.id} value={c.id}>
-                          {c.fileName}
+                      {calLinesFiles.map((l) => (
+                        <option key={l.id} value={l.id}>
+                          {l.fileName}
                         </option>
                       ))}
                     </select>
                   ) : (
                     <span
-                      data-testid="active-calinfo-name"
-                      title={activeCalInfoFile.fileName}
-                      className="max-w-[200px] truncate font-mono text-[11px] font-medium px-1.5 py-0.5 rounded bg-white border border-indigo-200 text-indigo-900"
+                      data-testid="active-lns-name"
+                      title={activeCalLinesFile.fileName}
+                      className="max-w-[220px] truncate font-mono text-[11px] font-medium px-1.5 py-0.5 rounded bg-white border border-emerald-300 text-emerald-900"
                     >
-                      {activeCalInfoFile.fileName}
+                      {activeCalLinesFile.fileName}
                     </span>
                   )}
 
-                  <span className="font-mono text-[11px] tabular-nums text-slate-600 whitespace-nowrap">
-                    {activeCalInfoFile.calInfo.grooveDensity} l/mm · F={activeCalInfoFile.calInfo.focalLengthMm} mm
-                    {activeCalInfoFile.calInfo.rmsDeviation !== null
-                      ? ` · RMS ${activeCalInfoFile.calInfo.rmsDeviation.toFixed(4)} cm⁻¹`
-                      : ''}
-                  </span>
-
-                  {activeGratingPosition?.isCalibratable && activeGratingPosition.centerWavenumberCm1 !== null ? (
-                    <span
-                      data-testid="active-calinfo-position"
-                      className="font-mono text-[11px] tabular-nums text-indigo-900 font-medium whitespace-nowrap"
-                    >
-                      Centre: {activeGratingPosition.centerWavenumberCm1.toLocaleString(undefined, { maximumFractionDigits: 2 })} cm⁻¹ · Step:{' '}
-                      {Math.round(activeGratingPosition.motorStep!).toLocaleString()}
+                  {effectiveUnit === 'native' && !canConvertPixelAxis ? (
+                    <span className="font-mono text-[11px] text-amber-800">
+                      Load a matching *_CalInfo.txt to project .lns lines onto pixels
                     </span>
                   ) : (
-                    <span className="font-mono text-[11px] text-amber-800">
-                      Spectrum #{spectrumIndex + 1} has no grating centre wavenumber (0 cm⁻¹) — showing native pixels
+                    <span
+                      data-testid="lns-in-view-count"
+                      className={`font-mono text-[11px] tabular-nums whitespace-nowrap ${
+                        projectedCalLines.length > 0 ? 'text-emerald-800 font-medium' : 'text-slate-600'
+                      }`}
+                    >
+                      {showCalLines
+                        ? `${projectedCalLines.length} / ${activeCalLinesFile.linesFile.lines.length} in scan`
+                        : `${activeCalLinesFile.linesFile.lines.length} lines (hidden)`}{' '}
+                      · {activeCalLinesFile.linesFile.minWavenumberCm1.toFixed(0)}–
+                      {activeCalLinesFile.linesFile.maxWavenumberCm1.toFixed(0)} cm⁻¹
                     </span>
                   )}
-                </>
-              ) : (
-                <span className="text-xs text-amber-900">
-                  X-axis is uncalibrated ({activePixelNativeLabel}). Load a matching{' '}
-                  <span className="font-mono">*_CalInfo.txt</span> file to convert to{' '}
-                  <span className="font-mono font-semibold">Abs. cm⁻¹</span>.
-                </span>
-              )}
-            </div>
+                </div>
 
-            <div className="flex items-center gap-1.5 shrink-0">
-              {canConvertPixelAxis && effectiveUnit === 'native' && (
-                <button
-                  type="button"
-                  data-testid="switch-to-abs-wn-btn"
-                  onClick={() => onChangeTargetUnit('wavenumber')}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-medium cursor-pointer whitespace-nowrap transition-colors"
-                >
-                  Convert to Abs. cm⁻¹
-                </button>
-              )}
-              {onOpenCalInfoClick && (
-                <button
-                  type="button"
-                  data-testid="load-calinfo-btn"
-                  onClick={onOpenCalInfoClick}
-                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded border text-[11px] font-medium cursor-pointer whitespace-nowrap transition-colors ${
-                    activeCalInfoFile
-                      ? 'border-indigo-200 bg-white hover:bg-indigo-50 text-indigo-800'
-                      : 'border-amber-300 bg-white hover:bg-amber-100/70 text-amber-950'
-                  }`}
-                >
-                  <Upload className="w-3 h-3" aria-hidden="true" />
-                  <span>{activeCalInfoFile ? 'Load CalInfo' : 'Load CalInfo (.txt)'}</span>
-                </button>
-              )}
-            </div>
+                {onOpenCalLinesClick && (
+                  <button
+                    type="button"
+                    data-testid="load-lns-btn"
+                    onClick={onOpenCalLinesClick}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-emerald-300 bg-white hover:bg-emerald-50 text-emerald-900 text-[11px] font-medium cursor-pointer whitespace-nowrap transition-colors shrink-0"
+                  >
+                    <Upload className="w-3 h-3 text-emerald-700" aria-hidden="true" />
+                    <span>Load .lns</span>
+                  </button>
+                )}
+              </div>
+            )}
           </div>
         )}
       </div>
@@ -2715,6 +2878,74 @@ export function SpectrumView({
                           </text>
                         );
                       })()}
+                    </g>
+                  );
+                })()}
+
+                {/* Expected Calibration Peak Lines (.lns) — dark green dotted vertical reference lines */}
+                {projectedCalLines.length > 0 && (() => {
+                  const rowLastRight = [-Infinity, -Infinity];
+                  const items = projectedCalLines
+                    .map((line) => ({ line, px: mapX(line.displayX) }))
+                    .sort((a, b) => a.px - b.px);
+
+                  return (
+                    <g data-testid="lns-expected-lines-layer">
+                      {items.map(({ line, px }, idx) => {
+                        const labelText = line.wavenumberCm1.toFixed(1);
+                        const halfW = Math.max(22, labelText.length * 3.1);
+                        const labelX = Math.min(
+                          Math.max(px, margin.left + halfW),
+                          margin.left + plotW - halfW,
+                        );
+                        let rowIdx = 0;
+                        if (labelX - halfW < rowLastRight[0] + 4) {
+                          rowIdx = labelX - halfW >= rowLastRight[1] + 4 ? 1 : -1;
+                        }
+                        if (rowIdx >= 0) {
+                          rowLastRight[rowIdx] = labelX + halfW;
+                        }
+                        const labelY = margin.top + (rowIdx === 1 ? 23 : 11);
+                        const tooltipText =
+                          line.expectedIntensity !== null
+                            ? `Expected .lns peak: ${line.wavenumberCm1.toFixed(2)} cm⁻¹ (Expected intensity: ${line.expectedIntensity.toLocaleString()})`
+                            : `Expected .lns peak: ${line.wavenumberCm1.toFixed(2)} cm⁻¹`;
+
+                        return (
+                          <g
+                            key={`lns-${line.wavenumberCm1}-${idx}`}
+                            data-lns-line={line.wavenumberCm1.toFixed(2)}
+                          >
+                            <title>{tooltipText}</title>
+                            <line
+                              x1={px}
+                              y1={margin.top}
+                              x2={px}
+                              y2={margin.top + plotH}
+                              stroke="#166534"
+                              strokeWidth="1.5"
+                              strokeDasharray="2 3"
+                              strokeOpacity="0.9"
+                            />
+                            {rowIdx >= 0 && (
+                              <text
+                                x={labelX}
+                                y={labelY}
+                                textAnchor="middle"
+                                fontSize="9.5"
+                                fontFamily="IBM Plex Mono, monospace"
+                                fontWeight="600"
+                                fill="#14532D"
+                                stroke="#FFFFFF"
+                                strokeWidth="3"
+                                paintOrder="stroke"
+                              >
+                                {labelText}
+                              </text>
+                            )}
+                          </g>
+                        );
+                      })}
                     </g>
                   );
                 })()}

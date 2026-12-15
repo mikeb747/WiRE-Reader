@@ -67,14 +67,25 @@ export {
   parseGratingCalInfo,
   computeAbsWavenumberAtPixel,
   solveMotorStepForCenterWavenumber,
+  solvePixelForAbsWavenumber,
   isPixelAxisWdf,
   resolveSpectrumGratingPosition,
   convertPixelsWithGratingCal,
   matchCalInfoToWdf,
+  isCalibrationLinesText,
+  hasCalibrationLinesSignature,
+  parseCalibrationLines,
+  projectCalibrationLinesForDisplay,
+  matchLinesFileToWdf,
   type GratingCalErrorRow,
   type GratingCalInfo,
   type SpectrumGratingPosition,
   type GratingCalCandidate,
+  type CalibrationLineEntry,
+  type CalibrationLinesFile,
+  type CalibrationLinesCandidate,
+  type ProjectedCalibrationLine,
 } from './gratingCal';
+
 
 

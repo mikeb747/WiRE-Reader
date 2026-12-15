@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import {
   ChevronDown,
   ChevronRight,
+  Crosshair,
   Eye,
   EyeOff,
   FileCode2,
@@ -16,7 +17,7 @@ import {
 } from 'lucide-react';
 import { stripWdfExtension } from '../lib/format';
 import { findMostRecentRrgIds } from '../lib/registryBackup';
-import type { GratingCalInfo, WdfFile } from '../lib/wdf';
+import type { CalibrationLinesFile, GratingCalInfo, WdfFile } from '../lib/wdf';
 import type { ParsedRegistry, RegistryAnalysisSummary } from '../registry';
 import { TRACE_COLOR_PALETTE, TraceColorPicker } from './TraceColorPicker';
 
@@ -51,12 +52,21 @@ export interface LoadedCalInfoFile {
   calInfo: GratingCalInfo;
 }
 
+export interface LoadedCalibrationLinesFile {
+  id: string;
+  fileName: string;
+  folderName: string | null;
+  sourceLabel: string;
+  linesFile: CalibrationLinesFile;
+}
+
 export type ExplorerSelectionKind = 'wdf' | 'registry';
 
 interface SidebarProps {
   samples: LoadedSample[];
   registryFiles: LoadedRegistryFile[];
   calInfoFiles?: LoadedCalInfoFile[];
+  calLinesFiles?: LoadedCalibrationLinesFile[];
   selectedId: string | null;
   selectedRegistryId: string | null;
   activeSelectionKind: ExplorerSelectionKind;
@@ -69,6 +79,7 @@ interface SidebarProps {
   onUnloadSamples: (ids: string[]) => void;
   onUnloadRegistryFile: (id: string) => void;
   onUnloadCalInfoFile?: (id: string) => void;
+  onUnloadCalLinesFile?: (id: string) => void;
   onUnloadFolder: (folderName: string) => void;
   onSetAllVisible: (visible: boolean) => void;
   onChangeSampleColor: (id: string, color: string) => void;
@@ -81,6 +92,7 @@ type PendingUnload =
   | { type: 'file'; id: string; label: string }
   | { type: 'registry'; id: string; label: string }
   | { type: 'calInfo'; id: string; label: string }
+  | { type: 'calLines'; id: string; label: string }
   | { type: 'folder'; folderName: string; fileCount: number }
   | { type: 'batch'; ids: string[] };
 
@@ -147,6 +159,7 @@ export function Sidebar({
   samples,
   registryFiles,
   calInfoFiles = [],
+  calLinesFiles = [],
   selectedId,
   selectedRegistryId,
   activeSelectionKind,
@@ -159,6 +172,7 @@ export function Sidebar({
   onUnloadSamples,
   onUnloadRegistryFile,
   onUnloadCalInfoFile,
+  onUnloadCalLinesFile,
   onUnloadFolder,
   onSetAllVisible,
   onChangeSampleColor,
@@ -184,7 +198,8 @@ export function Sidebar({
   const summary = active?.wdf.summary ?? null;
   const visibleCount = samples.filter((s) => s.visible).length;
   const allVisible = samples.length > 0 && visibleCount === samples.length;
-  const totalLoadedCount = samples.length + registryFiles.length + calInfoFiles.length;
+  const totalLoadedCount =
+    samples.length + registryFiles.length + calInfoFiles.length + calLinesFiles.length;
 
   // Prune any unloaded sample IDs from multi-selection automatically
   const activeMultiSelectedIds = useMemo(() => {
@@ -210,14 +225,20 @@ export function Sidebar({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [pendingUnload, isMultiSelectActive]);
 
-  // Separate ungrouped files from folder-grouped files while preserving order (supports .wdf, .reg/.rrg, and CalInfo.txt)
-  const { ungroupedSamples, ungroupedRegistries, ungroupedCalInfos, folderGroups } = useMemo(() => {
+  // Separate ungrouped files from folder-grouped files while preserving order (supports .wdf, .reg/.rrg, CalInfo.txt, and .lns)
+  const { ungroupedSamples, ungroupedRegistries, ungroupedCalInfos, ungroupedCalLines, folderGroups } = useMemo(() => {
     const ungroupedWdf: LoadedSample[] = [];
     const ungroupedReg: LoadedRegistryFile[] = [];
     const ungroupedCal: LoadedCalInfoFile[] = [];
+    const ungroupedLns: LoadedCalibrationLinesFile[] = [];
     const map = new Map<
       string,
-      { samples: LoadedSample[]; registries: LoadedRegistryFile[]; calInfos: LoadedCalInfoFile[] }
+      {
+        samples: LoadedSample[];
+        registries: LoadedRegistryFile[];
+        calInfos: LoadedCalInfoFile[];
+        calLines: LoadedCalibrationLinesFile[];
+      }
     >();
 
     for (const sample of samples) {
@@ -228,7 +249,7 @@ export function Sidebar({
         if (entry) {
           entry.samples.push(sample);
         } else {
-          map.set(sample.folderName, { samples: [sample], registries: [], calInfos: [] });
+          map.set(sample.folderName, { samples: [sample], registries: [], calInfos: [], calLines: [] });
         }
       }
     }
@@ -241,7 +262,7 @@ export function Sidebar({
         if (entry) {
           entry.registries.push(reg);
         } else {
-          map.set(reg.folderName, { samples: [], registries: [reg], calInfos: [] });
+          map.set(reg.folderName, { samples: [], registries: [reg], calInfos: [], calLines: [] });
         }
       }
     }
@@ -254,7 +275,20 @@ export function Sidebar({
         if (entry) {
           entry.calInfos.push(cal);
         } else {
-          map.set(cal.folderName, { samples: [], registries: [], calInfos: [cal] });
+          map.set(cal.folderName, { samples: [], registries: [], calInfos: [cal], calLines: [] });
+        }
+      }
+    }
+
+    for (const lns of calLinesFiles) {
+      if (!lns.folderName) {
+        ungroupedLns.push(lns);
+      } else {
+        const entry = map.get(lns.folderName);
+        if (entry) {
+          entry.calLines.push(lns);
+        } else {
+          map.set(lns.folderName, { samples: [], registries: [], calInfos: [], calLines: [lns] });
         }
       }
     }
@@ -263,14 +297,16 @@ export function Sidebar({
       ungroupedSamples: ungroupedWdf,
       ungroupedRegistries: ungroupedReg,
       ungroupedCalInfos: ungroupedCal,
+      ungroupedCalLines: ungroupedLns,
       folderGroups: Array.from(map.entries()).map(([folderName, group]) => ({
         folderName,
         items: group.samples,
         registries: group.registries,
         calInfos: group.calInfos,
+        calLines: group.calLines,
       })),
     };
-  }, [samples, registryFiles, calInfoFiles]);
+  }, [samples, registryFiles, calInfoFiles, calLinesFiles]);
 
   // Identify the most recent dated .rrg backup (<Serial>_YYYYMMDD_sys.rrg / _use.rrg) per folder
   const mostRecentRrgMap = useMemo(() => findMostRecentRrgIds(registryFiles), [registryFiles]);
@@ -353,6 +389,8 @@ export function Sidebar({
       onUnloadRegistryFile(pendingUnload.id);
     } else if (pendingUnload.type === 'calInfo') {
       onUnloadCalInfoFile?.(pendingUnload.id);
+    } else if (pendingUnload.type === 'calLines') {
+      onUnloadCalLinesFile?.(pendingUnload.id);
     } else if (pendingUnload.type === 'batch') {
       onUnloadSamples(pendingUnload.ids);
       setMultiSelectedIds([]);
@@ -745,6 +783,48 @@ export function Sidebar({
     );
   };
 
+  const renderCalLinesRow = (lns: LoadedCalibrationLinesFile) => {
+    const lf = lns.linesFile;
+    const tooltip = `${lns.fileName} · ${lf.lines.length} expected peaks (${lf.minWavenumberCm1.toFixed(1)}–${lf.maxWavenumberCm1.toFixed(1)} cm⁻¹)`;
+
+    return (
+      <div
+        key={lns.id}
+        data-explorer-callines-id={lns.id}
+        className="w-full text-left px-2 py-1 rounded border bg-emerald-50/50 border-emerald-200/80 text-slate-800 select-none"
+      >
+        <div className="flex items-center justify-between gap-1.5">
+          <div className="flex items-center gap-2 min-w-0 flex-1">
+            <Crosshair className="w-3.5 h-3.5 text-emerald-700 shrink-0" aria-hidden="true" />
+            <span className="text-xs leading-5 font-medium text-slate-800 truncate" title={tooltip}>
+              {lns.fileName}
+            </span>
+          </div>
+
+          <div className="flex items-center gap-1 shrink-0">
+            <span className="font-mono text-[10px] font-medium border px-1 rounded-xs text-emerald-800 border-emerald-300 bg-white">
+              LNS
+            </span>
+            {onUnloadCalLinesFile && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setPendingUnload({ type: 'calLines', id: lns.id, label: lns.fileName });
+                }}
+                aria-label={`Unload ${lns.fileName}`}
+                title={`Unload ${lns.fileName}`}
+                className="p-0.5 rounded text-slate-400 hover:text-red-600 hover:bg-red-50 transition-colors cursor-pointer shrink-0"
+              >
+                <X className="w-3.5 h-3.5" aria-hidden="true" />
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  };
+
   return (
     <div
       className={`relative flex shrink-0 w-full lg:w-[var(--sidebar-w)] ${
@@ -756,14 +836,25 @@ export function Sidebar({
         {/* Explorer Section */}
         <section className="pt-3 px-3 pb-0 border-b border-slate-200">
           <div className="flex items-center justify-between gap-2 mb-2">
-            <div className="flex items-baseline gap-2 min-w-0">
-              <h2 className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 whitespace-nowrap">
+            <div className="flex items-baseline gap-2 min-w-0 flex-1 overflow-hidden">
+              <h2 className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 whitespace-nowrap shrink-0">
                 Explorer
               </h2>
-              <span className="text-[11px] font-mono tabular-nums text-slate-500 whitespace-nowrap">
+              <span
+                className="text-[11px] font-mono tabular-nums text-slate-500 truncate min-w-0"
+                title={[
+                  samples.length > 0 ? `${visibleCount}/${samples.length} shown` : '0 spectra',
+                  registryFiles.length > 0 ? `${registryFiles.length} reg` : null,
+                  calInfoFiles.length > 0 ? `${calInfoFiles.length} cal` : null,
+                  calLinesFiles.length > 0 ? `${calLinesFiles.length} lns` : null,
+                ]
+                  .filter(Boolean)
+                  .join(' · ')}
+              >
                 {samples.length > 0 ? `${visibleCount}/${samples.length} shown` : '0 spectra'}
                 {registryFiles.length > 0 ? ` · ${registryFiles.length} reg` : ''}
                 {calInfoFiles.length > 0 ? ` · ${calInfoFiles.length} cal` : ''}
+                {calLinesFiles.length > 0 ? ` · ${calLinesFiles.length} lns` : ''}
               </span>
             </div>
 
@@ -771,7 +862,7 @@ export function Sidebar({
               <button
                 type="button"
                 onClick={() => onSetAllVisible(!allVisible)}
-                className="text-[11px] font-medium text-blue-600 hover:text-blue-700 cursor-pointer whitespace-nowrap"
+                className="text-[11px] font-medium text-blue-600 hover:text-blue-700 cursor-pointer whitespace-nowrap shrink-0"
               >
                 {allVisible ? 'Isolate Active' : 'Show All'}
               </button>
@@ -863,17 +954,22 @@ export function Sidebar({
                 {/* Standalone Grating Calibration Files (*_CalInfo.txt) */}
                 {ungroupedCalInfos.map((cal) => renderCalInfoRow(cal))}
 
+                {/* Standalone Calibration Line Reference Files (.lns) */}
+                {ungroupedCalLines.map((lns) => renderCalLinesRow(lns))}
+
                 {/* Folder-Grouped Files (collapsed by default) */}
-                {folderGroups.map(({ folderName, items, registries, calInfos }) => {
+                {folderGroups.map(({ folderName, items, registries, calInfos, calLines }) => {
                   const isExpanded = Boolean(expandedFolders[folderName]);
                   const visibleInFolder = items.filter((item) => item.visible).length;
                   const allInFolderVisible = items.length > 0 && visibleInFolder === items.length;
                   const someInFolderVisible = visibleInFolder > 0 && !allInFolderVisible;
-                  const totalInFolder = items.length + registries.length + calInfos.length;
+                  const totalInFolder =
+                    items.length + registries.length + calInfos.length + calLines.length;
                   const countParts: string[] = [];
                   if (items.length > 0) countParts.push(`${visibleInFolder}/${items.length}`);
                   if (registries.length > 0) countParts.push(`${registries.length} reg`);
                   if (calInfos.length > 0) countParts.push(`${calInfos.length} cal`);
+                  if (calLines.length > 0) countParts.push(`${calLines.length} lns`);
 
                   return (
                     <div
@@ -953,6 +1049,7 @@ export function Sidebar({
                           {items.map((sample) => renderSampleRow(sample))}
                           {registries.map((reg) => renderRegistryRow(reg))}
                           {calInfos.map((cal) => renderCalInfoRow(cal))}
+                          {calLines.map((lns) => renderCalLinesRow(lns))}
                         </div>
                       )}
                     </div>
@@ -1187,7 +1284,9 @@ export function Sidebar({
                       ? 'Unload Registry File'
                       : pendingUnload.type === 'calInfo'
                         ? 'Unload Calibration File'
-                        : 'Unload File'}
+                        : pendingUnload.type === 'calLines'
+                          ? 'Unload Lines File'
+                          : 'Unload File'}
               </h3>
               <button
                 type="button"

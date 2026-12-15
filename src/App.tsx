@@ -10,6 +10,7 @@ import {
   TRACE_COLOR_PALETTE,
   type ExplorerSelectionKind,
   type LoadedCalInfoFile,
+  type LoadedCalibrationLinesFile,
   type LoadedRegistryFile,
   type LoadedSample,
 } from './components/Sidebar';
@@ -18,8 +19,11 @@ import { TopBar, type ActiveTab } from './components/TopBar';
 import { TypeScriptExportView } from './components/TypeScriptExportView';
 import { stripWdfExtension } from './lib/format';
 import {
+  hasCalibrationLinesSignature,
   hasGratingCalInfoSignature,
+  isCalibrationLinesText,
   isGratingCalInfoText,
+  parseCalibrationLines,
   parseGratingCalInfo,
   parseWdf,
   type SpectralTargetUnit,
@@ -85,6 +89,7 @@ interface IngestionProgress {
   spectraCount: number;
   registryCount: number;
   calInfoCount: number;
+  calLinesCount: number;
   skippedCount: number;
 }
 
@@ -291,6 +296,7 @@ export default function App() {
   const [samples, setSamples] = useState<LoadedSample[]>([]);
   const [registryFiles, setRegistryFiles] = useState<LoadedRegistryFile[]>([]);
   const [calInfoFiles, setCalInfoFiles] = useState<LoadedCalInfoFile[]>([]);
+  const [calLinesFiles, setCalLinesFiles] = useState<LoadedCalibrationLinesFile[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [selectedRegistryId, setSelectedRegistryId] = useState<string | null>(null);
   const [reportRegistryOverrideId, setReportRegistryOverrideId] = useState<string | null>(null);
@@ -309,6 +315,7 @@ export default function App() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const registryFileInputRef = useRef<HTMLInputElement | null>(null);
   const calInfoFileInputRef = useRef<HTMLInputElement | null>(null);
+  const calLinesFileInputRef = useRef<HTMLInputElement | null>(null);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
   const nextColorIndexRef = useRef<number>(0);
 
@@ -402,6 +409,7 @@ export default function App() {
       const newlyLoaded: LoadedSample[] = [];
       const newlyLoadedRegistries: LoadedRegistryFile[] = [];
       const newlyLoadedCalInfos: LoadedCalInfoFile[] = [];
+      const newlyLoadedCalLines: LoadedCalibrationLinesFile[] = [];
       const errors: string[] = [];
       let skippedCount = 0;
 
@@ -421,6 +429,7 @@ export default function App() {
         spectraCount: 0,
         registryCount: 0,
         calInfoCount: 0,
+        calLinesCount: 0,
         skippedCount: 0,
       });
       // Allow browser to paint the loading overlay immediately before heavy parsing begins
@@ -442,16 +451,19 @@ export default function App() {
               let isWdf = false;
               let isReg = forceRegistryMode || isRegistryFileName(file.name);
               let isCalInfo = false;
+              let isCalLines = false;
 
-              // In folder batches, sniff only the first 256 bytes first so unrelated large files
+              // In folder batches, sniff only the first 512 bytes first so unrelated large files
               // (PDFs, images, archives, logs) are skipped rapidly without reading full buffers.
               if (isDirectoryBatch && !isReg && !file.name.toLowerCase().endsWith('.wdf')) {
-                const headBuf = await file.slice(0, 256).arrayBuffer();
+                const headBuf = await file.slice(0, 512).arrayBuffer();
                 const headBytes = new Uint8Array(headBuf);
                 isWdf = hasWdf1Magic(headBytes);
                 isReg = !isWdf && hasRegistryHeaderSignature(headBytes);
                 isCalInfo = !isWdf && !isReg && hasGratingCalInfoSignature(headBytes);
-                if (!isWdf && !isReg && !isCalInfo) {
+                isCalLines =
+                  !isWdf && !isReg && !isCalInfo && hasCalibrationLinesSignature(headBytes, file.name);
+                if (!isWdf && !isReg && !isCalInfo && !isCalLines) {
                   skippedCount += 1;
                 } else {
                   bytes = new Uint8Array(await file.arrayBuffer());
@@ -462,9 +474,16 @@ export default function App() {
                 isWdf = hasWdf1Magic(bytes);
                 isReg = isReg || (!isWdf && hasRegistryHeaderSignature(bytes));
                 isCalInfo = !isWdf && !isReg && hasGratingCalInfoSignature(bytes);
-                if (!isWdf && !isReg && !isCalInfo && /\.txt$/i.test(file.name)) {
+                if (!isWdf && !isReg && !isCalInfo && /\.(txt|lns)$/i.test(file.name)) {
                   const previewText = utf8Decoder.decode(bytes.subarray(0, Math.min(bytes.byteLength, 4096)));
                   isCalInfo = isGratingCalInfoText(previewText);
+                }
+                if (!isWdf && !isReg && !isCalInfo) {
+                  isCalLines = hasCalibrationLinesSignature(bytes, file.name);
+                  if (!isCalLines && /\.(lns|txt)$/i.test(file.name)) {
+                    const fullPreview = utf8Decoder.decode(bytes);
+                    isCalLines = isCalibrationLinesText(fullPreview, file.name);
+                  }
                 }
               }
 
@@ -481,6 +500,19 @@ export default function App() {
                     folderName: resolvedFolder,
                     sourceLabel: isDirectoryBatch ? 'Folder import' : 'Uploaded CalInfo',
                     calInfo,
+                  });
+                } else if (isCalLines && !isWdf && !isReg) {
+                  const text = utf8Decoder.decode(bytes);
+                  const linesFile = parseCalibrationLines(text, file.name);
+                  const resolvedFolder = isDirectoryBatch
+                    ? folderName || 'Imported Folder'
+                    : null;
+                  newlyLoadedCalLines.push({
+                    id: `lns-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+                    fileName: file.name,
+                    folderName: resolvedFolder,
+                    sourceLabel: isDirectoryBatch ? 'Folder import' : 'Uploaded Lines (.lns)',
+                    linesFile,
                   });
                 } else if (isReg && !isWdf) {
                   const { parsed, summary } = parseRegistryBytes(bytes, file.name);
@@ -537,6 +569,7 @@ export default function App() {
               spectraCount: newlyLoaded.length,
               registryCount: newlyLoadedRegistries.length,
               calInfoCount: newlyLoadedCalInfos.length,
+              calLinesCount: newlyLoadedCalLines.length,
               skippedCount,
             });
             await yieldToPaint();
@@ -552,6 +585,7 @@ export default function App() {
           spectraCount: newlyLoaded.length,
           registryCount: newlyLoadedRegistries.length,
           calInfoCount: newlyLoadedCalInfos.length,
+          calLinesCount: newlyLoadedCalLines.length,
           skippedCount,
         });
 
@@ -581,6 +615,12 @@ export default function App() {
           );
         }
 
+        if (newlyLoadedCalLines.length > 0) {
+          setCalLinesFiles((prev) =>
+            isDirectoryBatch ? [...prev, ...newlyLoadedCalLines] : [...newlyLoadedCalLines, ...prev],
+          );
+        }
+
         if (newlyLoadedRegistries.length > 0) {
           setRegistryFiles((prev) =>
             isDirectoryBatch ? [...prev, ...newlyLoadedRegistries] : [...newlyLoadedRegistries, ...prev],
@@ -588,7 +628,12 @@ export default function App() {
           setSelectedRegistryId((prevSelected) =>
             !isDirectoryBatch || !prevSelected ? newlyLoadedRegistries[0].id : prevSelected,
           );
-          if (!isDirectoryBatch && newlyLoaded.length === 0 && newlyLoadedCalInfos.length === 0) {
+          if (
+            !isDirectoryBatch &&
+            newlyLoaded.length === 0 &&
+            newlyLoadedCalInfos.length === 0 &&
+            newlyLoadedCalLines.length === 0
+          ) {
             setSelectedRegistryId(newlyLoadedRegistries[0].id);
             setExplorerSelectionKind('registry');
             setActiveTab('registry');
@@ -600,11 +645,12 @@ export default function App() {
           newlyLoaded.length === 0 &&
           newlyLoadedRegistries.length === 0 &&
           newlyLoadedCalInfos.length === 0 &&
+          newlyLoadedCalLines.length === 0 &&
           isDirectoryBatch &&
           errors.length === 0
         ) {
           setErrorMessage(
-            'No valid Renishaw .wdf spectra, CalInfo (.txt), or registry (.reg, .rrg) files were found in the selected folder.',
+            'No valid Renishaw .wdf spectra, CalInfo (.txt), .lns line lists, or registry (.reg, .rrg) files were found in the selected folder.',
           );
         }
 
@@ -724,6 +770,10 @@ export default function App() {
     setCalInfoFiles((prev) => prev.filter((c) => c.id !== id));
   };
 
+  const handleUnloadCalLinesFile = (id: string) => {
+    setCalLinesFiles((prev) => prev.filter((c) => c.id !== id));
+  };
+
   const handleSetSamplesVisible = (ids: string[], visible: boolean) => {
     if (ids.length === 0) return;
     const idSet = new Set(ids);
@@ -754,6 +804,7 @@ export default function App() {
       return remaining;
     });
     setCalInfoFiles((prev) => prev.filter((c) => c.folderName !== folderName));
+    setCalLinesFiles((prev) => prev.filter((c) => c.folderName !== folderName));
   };
 
   const handleSetAllVisible = (visible: boolean) => {
@@ -855,6 +906,7 @@ export default function App() {
           spectraCount: 0,
           registryCount: 0,
           calInfoCount: 0,
+          calLinesCount: 0,
           skippedCount: 0,
         });
         void (async () => {
@@ -870,12 +922,12 @@ export default function App() {
         })();
       }}
     >
-      {/* Standard Multi-File Picker (.wdf spectra and .reg / .rrg registry exports) */}
+      {/* Standard Multi-File Picker (.wdf spectra, .lns line lists, CalInfo.txt, and .reg / .rrg registry exports) */}
       <input
         ref={fileInputRef}
         type="file"
         multiple
-        accept=".wdf,.reg,.rrg,.txt,*/*"
+        accept=".wdf,.reg,.rrg,.txt,.lns,*/*"
         className="hidden"
         aria-label="Upload Renishaw WDF or Registry file"
         onChange={(e) => {
@@ -912,6 +964,23 @@ export default function App() {
         accept=".txt,*/*"
         className="hidden"
         aria-label="Upload Renishaw Grating CalInfo file"
+        onChange={(e) => {
+          const files = e.target.files
+            ? Array.from(e.target.files).map((file) => ({ file, folderName: null }))
+            : [];
+          void ingestFiles(files, false);
+          e.target.value = '';
+        }}
+      />
+
+      {/* Dedicated Calibration Lines File Picker (.lns / .txt) */}
+      <input
+        ref={calLinesFileInputRef}
+        type="file"
+        multiple
+        accept=".lns,.txt,*/*"
+        className="hidden"
+        aria-label="Upload Renishaw calibration lines (.lns) file"
         onChange={(e) => {
           const files = e.target.files
             ? Array.from(e.target.files).map((file) => ({ file, folderName: null }))
@@ -975,6 +1044,7 @@ export default function App() {
             samples={samples}
             registryFiles={registryFiles}
             calInfoFiles={calInfoFiles}
+            calLinesFiles={calLinesFiles}
             selectedId={activeSample?.id ?? null}
             selectedRegistryId={activeRegistryFile?.id ?? null}
             activeSelectionKind={explorerSelectionKind}
@@ -987,6 +1057,7 @@ export default function App() {
             onUnloadSamples={handleUnloadSamples}
             onUnloadRegistryFile={handleUnloadRegistryFile}
             onUnloadCalInfoFile={handleUnloadCalInfoFile}
+            onUnloadCalLinesFile={handleUnloadCalLinesFile}
             onUnloadFolder={handleUnloadFolder}
             onSetAllVisible={handleSetAllVisible}
             onChangeSampleColor={handleChangeSampleColor}
@@ -1074,6 +1145,8 @@ export default function App() {
               fileName={activeSample.fileName}
               calInfoFiles={calInfoFiles}
               onOpenCalInfoClick={() => calInfoFileInputRef.current?.click()}
+              calLinesFiles={calLinesFiles}
+              onOpenCalLinesClick={() => calLinesFileInputRef.current?.click()}
               targetUnit={targetUnit}
               onChangeTargetUnit={setTargetUnit}
               baselineEnabled={baselineEnabled}
@@ -1182,6 +1255,14 @@ export default function App() {
                       CalInfo:{' '}
                       <span className="font-semibold text-slate-800">
                         {ingestionProgress.calInfoCount}
+                      </span>
+                    </span>
+                  )}
+                  {ingestionProgress.calLinesCount > 0 && (
+                    <span>
+                      Lines (.lns):{' '}
+                      <span className="font-semibold text-slate-800">
+                        {ingestionProgress.calLinesCount}
                       </span>
                     </span>
                   )}

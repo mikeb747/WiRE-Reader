@@ -765,3 +765,387 @@ export function matchCalInfoToWdf(
 
   return bestScore > 0 ? bestId : calCandidates[0].id;
 }
+
+/* -------------------------------------------------------------------------- */
+/* Renishaw Calibration Lines (.lns) Support                                  */
+/* -------------------------------------------------------------------------- */
+
+export interface CalibrationLineEntry {
+  /** Expected emission lamp peak position in Absolute Wavenumber (cm^-1). */
+  wavenumberCm1: number;
+  /** Optional expected relative peak intensity from column 2 of the .lns file. */
+  expectedIntensity: number | null;
+}
+
+export interface CalibrationLinesFile {
+  sourceName: string;
+  /** Sorted ascending by wavenumberCm1. */
+  lines: CalibrationLineEntry[];
+  minWavenumberCm1: number;
+  maxWavenumberCm1: number;
+}
+
+export interface CalibrationLinesCandidate {
+  id: string;
+  fileName: string;
+  folderName: string | null;
+  linesFile: CalibrationLinesFile;
+}
+
+export interface ProjectedCalibrationLine {
+  wavenumberCm1: number;
+  expectedIntensity: number | null;
+  /** Line position projected into the active plot X-axis coordinate system. */
+  displayX: number;
+}
+
+/**
+ * Parse a single non-comment `.lns` line: `<absWavenumberCm1> [<expectedIntensity>]`.
+ */
+function parseLnsRow(trimmed: string): CalibrationLineEntry | null {
+  const parts = trimmed.split(/[\t,\s]+/).filter(Boolean);
+  if (parts.length < 1 || parts.length > 2) return null;
+  const wn = Number(parts[0]);
+  if (!Number.isFinite(wn) || wn < 1000 || wn > 50000) return null;
+  let intensity: number | null = null;
+  if (parts.length === 2) {
+    const rawInt = Number(parts[1]);
+    if (!Number.isFinite(rawInt) || rawInt < 0) return null;
+    intensity = rawInt;
+  }
+  return { wavenumberCm1: wn, expectedIntensity: intensity };
+}
+
+/**
+ * Detect whether decoded text is a Renishaw WiRE calibration lines (`.lns`) file.
+ * `.lns` files list expected emission lamp peak positions as whitespace/tab-separated
+ * `<Abs. cm^-1> <expected intensity>` rows (e.g. Neon, Xenon, Argon, Mercury).
+ */
+export function isCalibrationLinesText(text: string, fileName?: string): boolean {
+  if (!text || isGratingCalInfoText(text)) return false;
+  const cleaned = text.replace(/^\uFEFF/, '');
+  if (/^\s*(Windows Registry Editor|REGEDIT4|WDF1)/i.test(cleaned)) return false;
+
+  const lines = cleaned.split(/\r?\n/);
+  let validRows = 0;
+  let invalidRows = 0;
+
+  for (const raw of lines) {
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.startsWith('//') || trimmed.startsWith('#') || trimmed.startsWith(';')) {
+      continue;
+    }
+    const row = parseLnsRow(trimmed);
+    if (row) {
+      validRows += 1;
+    } else {
+      invalidRows += 1;
+      if (invalidRows > 0) return false;
+    }
+  }
+
+  const isLnsExt = Boolean(fileName && /\.lns$/i.test(fileName));
+  return isLnsExt ? validRows >= 1 : validRows >= 2;
+}
+
+/**
+ * Fast header sniff on raw bytes so folder imports recognize `.lns` files (including
+ * `.lns` renamed to `.txt`) without decoding large binary files.
+ */
+export function hasCalibrationLinesSignature(bytes: Uint8Array, fileName?: string): boolean {
+  if (bytes.byteLength < 5) return false;
+  if (hasGratingCalInfoSignature(bytes)) return false;
+
+  const inspectLen = Math.min(bytes.byteLength, 512);
+  const start =
+    bytes.byteLength >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf ? 3 : 0;
+  let ascii = '';
+  for (let i = start; i < inspectLen; i++) {
+    const b = bytes[i];
+    if (b === 0) return false;
+    ascii += String.fromCharCode(b);
+  }
+  if (/^\s*(Windows Registry Editor|REGEDIT4|WDF1|<\?xml|<)/i.test(ascii)) return false;
+
+  const rawLines = ascii.split(/\r?\n/);
+  // If we truncated mid-file, drop the last partial line before validating
+  const completeLines = bytes.byteLength > inspectLen ? rawLines.slice(0, -1) : rawLines;
+  let validRows = 0;
+  for (const raw of completeLines) {
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.startsWith('//') || trimmed.startsWith('#') || trimmed.startsWith(';')) {
+      continue;
+    }
+    if (!parseLnsRow(trimmed)) return false;
+    validRows += 1;
+  }
+
+  const isLnsExt = Boolean(fileName && /\.lns$/i.test(fileName));
+  return isLnsExt ? validRows >= 1 : validRows >= 2;
+}
+
+/**
+ * Parse a Renishaw calibration lines (`.lns`) text file into sorted expected peak entries.
+ */
+export function parseCalibrationLines(text: string, sourceName = 'lines.lns'): CalibrationLinesFile {
+  const rawLines = text.replace(/^\uFEFF/, '').split(/\r?\n/);
+  const entries: CalibrationLineEntry[] = [];
+
+  for (const raw of rawLines) {
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.startsWith('//') || trimmed.startsWith('#') || trimmed.startsWith(';')) {
+      continue;
+    }
+    const row = parseLnsRow(trimmed);
+    if (!row) {
+      throw new Error(`Invalid calibration line entry in "${sourceName}": "${trimmed}"`);
+    }
+    entries.push(row);
+  }
+
+  if (entries.length === 0) {
+    throw new Error(`Calibration lines file "${sourceName}" contains no valid wavenumber entries.`);
+  }
+
+  entries.sort((a, b) => a.wavenumberCm1 - b.wavenumberCm1);
+
+  return {
+    sourceName,
+    lines: entries,
+    minWavenumberCm1: entries[0].wavenumberCm1,
+    maxWavenumberCm1: entries[entries.length - 1].wavenumberCm1,
+  };
+}
+
+/**
+ * Invert the Renishaw Czerny-Turner grating equation at a fixed grating `motorStep`
+ * to compute the exact CCD pixel position corresponding to a given `absWavenumberCm1`.
+ */
+export function solvePixelForAbsWavenumber(
+  absWavenumberCm1: number,
+  motorStep: number,
+  cal: Pick<
+    GratingCalInfo,
+    | 'grooveDensity'
+    | 'spectralOrder'
+    | 'zeroOffsetDeg'
+    | 'motorStepSizeStepsPerDeg'
+    | 'includedAngleDeg'
+    | 'focalLengthMm'
+    | 'focalLengthCorrection'
+    | 'lensCorrection'
+    | 'inferredCentrePixel'
+    | 'inferredPixelWidthMm'
+  >,
+  overrides?: { centrePixel?: number; pixelWidthMm?: number },
+): number {
+  if (!Number.isFinite(absWavenumberCm1) || absWavenumberCm1 <= 0) return NaN;
+
+  const zeroRad = cal.zeroOffsetDeg * DEG_TO_RAD;
+  const stepRad = DEG_TO_RAD / cal.motorStepSizeStepsPerDeg;
+  const phiRad = cal.includedAngleDeg * DEG_TO_RAD;
+  const theta = motorStep * stepRad - zeroRad;
+
+  const sinSum = (10 * cal.grooveDensity * cal.spectralOrder) / absWavenumberCm1;
+  const sinExit = sinSum - Math.sin(theta + phiRad / 2);
+  if (!Number.isFinite(sinExit) || Math.abs(sinExit) >= 0.999999) return NaN;
+
+  const beta = Math.asin(sinExit) - (theta - phiRad / 2);
+  if (!Number.isFinite(beta) || Math.abs(beta) >= Math.PI / 2 - 1e-4) return NaN;
+
+  const fEff = cal.focalLengthMm + cal.focalLengthCorrection * motorStep;
+  const centre = overrides?.centrePixel ?? cal.inferredCentrePixel;
+  const pitch = overrides?.pixelWidthMm ?? cal.inferredPixelWidthMm;
+  if (!Number.isFinite(fEff) || Math.abs(fEff) < 1e-6 || !Number.isFinite(pitch) || pitch <= 0) {
+    return NaN;
+  }
+
+  const targetPCorr = (-fEff * Math.tan(beta)) / pitch;
+  const c = cal.lensCorrection;
+  let dp = Math.abs(c[1]) > 1e-6 ? (targetPCorr - c[0]) / c[1] : targetPCorr - c[0];
+
+  for (let iter = 0; iter < 12; iter++) {
+    const err = evalLensPoly(dp, c) - targetPCorr;
+    if (Math.abs(err) < 1e-10) break;
+    const deriv =
+      c[1] + dp * (2 * c[2] + dp * (3 * c[3] + dp * (4 * c[4] + dp * 5 * c[5])));
+    if (!Number.isFinite(deriv) || Math.abs(deriv) < 1e-12) break;
+    dp -= err / deriv;
+  }
+
+  return centre + dp;
+}
+
+/**
+ * Project expected peak lines from a `.lns` file into the active spectrum plot X-axis
+ * coordinates, returning only lines that fall within `[xRange.min, xRange.max]`.
+ */
+export function projectCalibrationLinesForDisplay(
+  linesFile: CalibrationLinesFile,
+  targetUnit: SpectralTargetUnit,
+  xRange: { min: number; max: number },
+  options?: {
+    gratingCal?: { calInfo: GratingCalInfo; motorStep: number } | null;
+    laserWavenumberCm1?: number;
+  },
+): ProjectedCalibrationLine[] {
+  const lo = Math.min(xRange.min, xRange.max);
+  const hi = Math.max(xRange.min, xRange.max);
+  const gratingCal = options?.gratingCal ?? null;
+  const laserWn = options?.laserWavenumberCm1 ?? 0;
+
+  const projected: ProjectedCalibrationLine[] = [];
+
+  for (const entry of linesFile.lines) {
+    const wn = entry.wavenumberCm1;
+    let displayX = NaN;
+
+    switch (targetUnit) {
+      case 'wavenumber':
+        displayX = wn;
+        break;
+      case 'nanometre':
+        displayX = wn > 0 ? 1e7 / wn : NaN;
+        break;
+      case 'electronVolt':
+        displayX = wn * HC_EV_CM;
+        break;
+      case 'ramanShift':
+        displayX = laserWn > 0 ? laserWn - wn : wn;
+        break;
+      case 'native':
+        if (gratingCal) {
+          displayX = solvePixelForAbsWavenumber(wn, gratingCal.motorStep, gratingCal.calInfo);
+        }
+        break;
+    }
+
+    if (Number.isFinite(displayX) && displayX >= lo && displayX <= hi) {
+      projected.push({
+        wavenumberCm1: wn,
+        expectedIntensity: entry.expectedIntensity,
+        displayX,
+      });
+    }
+  }
+
+  return projected;
+}
+
+function extractBaseName(pathOrName: string): string {
+  const parts = pathOrName.replace(/\\/g, '/').split('/');
+  return (parts[parts.length - 1] ?? pathOrName)
+    .replace(/\.(lns|txt)$/i, '')
+    .replace(/_[0-9a-f]{8}$/i, '')
+    .toLowerCase();
+}
+
+function extractWavelengthToken(text: string | null | undefined): string | null {
+  if (!text) return null;
+  const m = text.match(/(?:^|[^0-9])(325|405|457|488|514|532|633|785|830|1064)(?:\s*nm|[^0-9]|$)/i);
+  return m ? m[1] : null;
+}
+
+function extractGratingToken(text: string | null | undefined): string | null {
+  if (!text) return null;
+  const m = text.match(/(?:^|[^0-9])(300|600|830|1200|1500|1800|2400|3000|3600)(?:\s*l\/mm|[^0-9]|$)/i);
+  return m ? m[1] : null;
+}
+
+/**
+ * Automatically choose the best matching loaded `.lns` file for a `GratingCalData` WDF sample.
+ */
+export function matchLinesFileToWdf(
+  wdf: WdfFile,
+  sampleFileName: string,
+  sampleFolderName: string | null,
+  calInfo: GratingCalInfo | null,
+  candidates: CalibrationLinesCandidate[],
+): string | null {
+  if (candidates.length === 0) return null;
+
+  const wxda = wdf.propertySets['WXDA'];
+  const wdfLinesBase =
+    typeof wxda?.['LinesFile'] === 'string' && wxda['LinesFile'].trim()
+      ? extractBaseName(wxda['LinesFile'])
+      : null;
+  const calLinesBase = calInfo?.linesFile ? extractBaseName(calInfo.linesFile) : null;
+
+  const wdfLaserToken =
+    extractWavelengthToken(typeof wxda?.['LaserName'] === 'string' ? wxda['LaserName'] : null) ??
+    extractWavelengthToken(calInfo?.laserName) ??
+    extractWavelengthToken(sampleFileName);
+
+  const wdfGratingToken =
+    (calInfo?.grooveDensity ? String(calInfo.grooveDensity) : null) ??
+    extractGratingToken(typeof wxda?.['GratingName'] === 'string' ? wxda['GratingName'] : null) ??
+    extractGratingToken(sampleFileName);
+
+  // Determine the WDF's overall wavenumber sweep range (with ±1000 cm^-1 CCD half-window padding)
+  let sweepMin: number | null = calInfo?.wavenumberStart ?? null;
+  let sweepMax: number | null = calInfo?.wavenumberEnd ?? null;
+  const centerOrigin = wdf.origins.find((o) => /^CenterWaveNo/i.test(o.label));
+  if (centerOrigin) {
+    let minC = Infinity;
+    let maxC = -Infinity;
+    for (const v of centerOrigin.values) {
+      if (typeof v === 'number' && Number.isFinite(v) && v > 0) {
+        if (v < minC) minC = v;
+        if (v > maxC) maxC = v;
+      }
+    }
+    if (Number.isFinite(minC) && Number.isFinite(maxC)) {
+      sweepMin = sweepMin !== null ? Math.min(sweepMin, minC) : minC;
+      sweepMax = sweepMax !== null ? Math.max(sweepMax, maxC) : maxC;
+    }
+  }
+
+  let bestId: string | null = null;
+  let bestScore = -1;
+
+  for (const cand of candidates) {
+    let score = 0;
+    const candBase = extractBaseName(cand.fileName);
+
+    if (calLinesBase && candBase === calLinesBase) score += 100;
+    if (wdfLinesBase && candBase === wdfLinesBase) score += 100;
+
+    const candLaser = extractWavelengthToken(cand.fileName);
+    if (wdfLaserToken && candLaser && wdfLaserToken === candLaser) {
+      score += 45;
+    }
+    const candGrating = extractGratingToken(cand.fileName);
+    if (wdfGratingToken && candGrating && wdfGratingToken === candGrating) {
+      score += 30;
+    }
+
+    if (sweepMin !== null && sweepMax !== null) {
+      const padMin = sweepMin - 1200;
+      const padMax = sweepMax + 1200;
+      let overlapping = 0;
+      for (const line of cand.linesFile.lines) {
+        if (line.wavenumberCm1 >= padMin && line.wavenumberCm1 <= padMax) {
+          overlapping += 1;
+        }
+      }
+      if (overlapping > 0) {
+        score += 40 + Math.min(25, overlapping * 3);
+      }
+    }
+
+    if (sampleFolderName && cand.folderName && sampleFolderName === cand.folderName) {
+      score += 15;
+    }
+    if (candidates.length === 1) {
+      score += 5;
+    }
+
+    if (score > bestScore) {
+      bestScore = score;
+      bestId = cand.id;
+    }
+  }
+
+  return bestScore > 0 ? bestId : candidates[0].id;
+}
+

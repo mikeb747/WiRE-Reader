@@ -7,20 +7,28 @@ import {
   convertPixelsWithGratingCal,
   detectPeaks,
   getSpectrum,
+  hasCalibrationLinesSignature,
   hasGratingCalInfoSignature,
+  isCalibrationLinesText,
   isGratingCalInfoText,
   isPixelAxisWdf,
   matchCalInfoToWdf,
+  matchLinesFileToWdf,
+  parseCalibrationLines,
   parseGratingCalInfo,
   parseWdf,
+  projectCalibrationLinesForDisplay,
   resolveSpectrumGratingPosition,
   solveMotorStepForCenterWavenumber,
+  solvePixelForAbsWavenumber,
 } from './index.ts';
 
 const CAL_INFO_PATH = path.resolve('public/assets/aistudio/405nm_2400_CalInfo_e6fd5b43.txt');
 const GRATING_CAL_WDF_PATH = path.resolve(
   'public/assets/aistudio/405nm_2400_GratingCalData_b178f2fe.txt',
 );
+const LNS_532_PATH = path.resolve('public/assets/aistudio/Virsa_532nm_2400_624d841b.txt');
+const LNS_785_PATH = path.resolve('public/assets/aistudio/Virsa_785nm_1500_02e1f898.txt');
 
 test('parseGratingCalInfo parses 405nm_2400_CalInfo.txt metadata, optical parameters, and 486 error rows', () => {
   const rawBytes = fs.readFileSync(CAL_INFO_PATH);
@@ -160,3 +168,111 @@ test('converts real 405nm_2400_GratingCalData WDF spectra from Arbitrary pixels 
     );
   }
 });
+
+test('parseCalibrationLines detects and parses real Renishaw .lns files (532nm & 785nm) and rejects non-lns files', () => {
+  const bytes532 = fs.readFileSync(LNS_532_PATH);
+  const text532 = bytes532.toString('utf8');
+  assert.equal(hasCalibrationLinesSignature(new Uint8Array(bytes532), 'Virsa_532nm_2400.txt'), true);
+  assert.equal(isCalibrationLinesText(text532, 'Virsa_532nm_2400.txt'), true);
+  assert.equal(isGratingCalInfoText(text532), false);
+
+  const lns532 = parseCalibrationLines(text532, 'Virsa_532nm_2400.lns');
+  assert.equal(lns532.lines.length, 16);
+  assert.equal(lns532.minWavenumberCm1, 14887.5);
+  assert.equal(lns532.maxWavenumberCm1, 18874.37);
+  assert.equal(lns532.lines[0].expectedIntensity, 12158);
+  assert.equal(lns532.lines[8].wavenumberCm1, 17086.75);
+  assert.equal(lns532.lines[8].expectedIntensity, 110408);
+
+  // 785nm file is stored descending in the source file; parser normalizes ascending
+  const bytes785 = fs.readFileSync(LNS_785_PATH);
+  const text785 = bytes785.toString('utf8');
+  assert.equal(hasCalibrationLinesSignature(new Uint8Array(bytes785), 'Virsa_785nm_1500.txt'), true);
+  assert.equal(isCalibrationLinesText(text785, 'Virsa_785nm_1500.txt'), true);
+
+  const lns785 = parseCalibrationLines(text785, 'Virsa_785nm_1500.lns');
+  assert.equal(lns785.lines.length, 17);
+  assert.equal(lns785.minWavenumberCm1, 9467.538503);
+  assert.equal(lns785.maxWavenumberCm1, 13097.39618);
+  assert.equal(lns785.lines[lns785.lines.length - 1].expectedIntensity, 50710);
+
+  // Reject CalInfo.txt, WDF binary, and Windows Registry files
+  const calBytes = fs.readFileSync(CAL_INFO_PATH);
+  assert.equal(hasCalibrationLinesSignature(new Uint8Array(calBytes), '405nm_2400_CalInfo.txt'), false);
+  assert.equal(isCalibrationLinesText(calBytes.toString('utf8')), false);
+
+  const wdfBytes = fs.readFileSync(GRATING_CAL_WDF_PATH);
+  assert.equal(hasCalibrationLinesSignature(new Uint8Array(wdfBytes.subarray(0, 512))), false);
+  assert.equal(isCalibrationLinesText('Windows Registry Editor Version 5.00\r\n[HKEY_LOCAL_MACHINE]\r\n'), false);
+});
+
+test('solvePixelForAbsWavenumber and projectCalibrationLinesForDisplay accurately map .lns peaks onto GratingCalData scans', () => {
+  const cal = parseGratingCalInfo(fs.readFileSync(CAL_INFO_PATH, 'utf8'), '405nm_2400_CalInfo.txt');
+  const wdfBuf = fs.readFileSync(GRATING_CAL_WDF_PATH);
+  const wdf = parseWdf(
+    wdfBuf.buffer.slice(wdfBuf.byteOffset, wdfBuf.byteOffset + wdfBuf.byteLength),
+  );
+
+  // Round-trip accuracy of solvePixelForAbsWavenumber across every CalInfo error row (< 1e-6 px)
+  for (const row of cal.errorRows) {
+    const wn = computeAbsWavenumberAtPixel(row.pixel, row.step, cal);
+    const recoveredPixel = solvePixelForAbsWavenumber(wn, row.step, cal);
+    assert.ok(
+      Math.abs(recoveredPixel - row.pixel) < 1e-6,
+      `Round-trip pixel mismatch at step=${row.step}, pixel=${row.pixel}: got ${recoveredPixel}`,
+    );
+  }
+
+  // Build a Xenon .lns file from the unique calibration lines in 405nm_2400_CalInfo
+  const uniqueLines = Array.from(new Set(cal.errorRows.map((r) => r.lineCm1))).sort((a, b) => a - b);
+  const xenonLnsText = uniqueLines.map((wn) => `${wn.toFixed(2)}\t10000`).join('\n');
+  const xenonLns = parseCalibrationLines(xenonLnsText, 'Virsa_405_2400_Xenon_20647-24516-3.lns');
+
+  // Spectrum 0 (Centre = 21407.65678 cm^-1)
+  const pos0 = resolveSpectrumGratingPosition(wdf, 0, cal);
+  assert.ok(pos0.isCalibratable && pos0.motorStep !== null);
+  const absAxis0 = convertPixelsWithGratingCal(wdf.xAxis!.values, pos0.motorStep!, cal, 'wavenumber');
+  const xMin0 = Math.min(absAxis0.values[0], absAxis0.values[absAxis0.values.length - 1]);
+  const xMax0 = Math.max(absAxis0.values[0], absAxis0.values[absAxis0.values.length - 1]);
+
+  // Project into Abs. cm^-1
+  const projectedWn = projectCalibrationLinesForDisplay(xenonLns, 'wavenumber', { min: xMin0, max: xMax0 });
+  assert.ok(projectedWn.length >= 6, `Expected >= 6 Xenon lines in Spectrum 0, got ${projectedWn.length}`);
+  assert.ok(
+    projectedWn.some((p) => Math.abs(p.wavenumberCm1 - 21407.66) < 0.05),
+    'Expected 21407.66 cm^-1 line in Spectrum 0',
+  );
+
+  // Project the exact same lines into native CCD pixel coordinates via CalInfo inverse solver
+  const projectedPx = projectCalibrationLinesForDisplay(
+    xenonLns,
+    'native',
+    { min: 2, max: 1040 },
+    { gratingCal: { calInfo: cal, motorStep: pos0.motorStep! } },
+  );
+  assert.equal(projectedPx.length, projectedWn.length);
+  const centreLinePx = projectedPx.find((p) => Math.abs(p.wavenumberCm1 - 21407.66) < 0.05);
+  assert.ok(centreLinePx);
+  assert.ok(
+    Math.abs(centreLinePx.displayX - 517) < 0.1,
+    `Expected 21407.66 cm^-1 to project to centre pixel ~517, got ${centreLinePx.displayX}`,
+  );
+
+  // Project into Wavelength (nm)
+  const projectedNm = projectCalibrationLinesForDisplay(xenonLns, 'nanometre', {
+    min: 1e7 / xMax0,
+    max: 1e7 / xMin0,
+  });
+  assert.equal(projectedNm.length, projectedWn.length);
+
+  // Auto-matching prefers the exact CalInfo.linesFile match over 532nm & 785nm .lns files
+  const lns532 = parseCalibrationLines(fs.readFileSync(LNS_532_PATH, 'utf8'), 'Virsa_532nm_2400.lns');
+  const lns785 = parseCalibrationLines(fs.readFileSync(LNS_785_PATH, 'utf8'), 'Virsa_785nm_1500.lns');
+  const bestId = matchLinesFileToWdf(wdf, '405nm_2400_GratingCalData.txt', null, cal, [
+    { id: 'lns-532', fileName: 'Virsa_532nm_2400.txt', folderName: null, linesFile: lns532 },
+    { id: 'lns-785', fileName: 'Virsa_785nm_1500.txt', folderName: null, linesFile: lns785 },
+    { id: 'lns-405', fileName: 'Virsa_405_2400_Xenon_20647-24516-3.lns', folderName: null, linesFile: xenonLns },
+  ]);
+  assert.equal(bestId, 'lns-405');
+});
+
