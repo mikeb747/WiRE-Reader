@@ -206,7 +206,9 @@ function readOriginBlock(
     const slotsToAdvance = Math.min(totalSlots, remainingSlots);
     const slotsToRead = Math.min(validCount || slotsToAdvance, slotsToAdvance);
 
-    const isFileTime = dataType === WdfDataType.Time || units === WdfDataUnits.FileTime;
+    const isFileTime =
+      units === WdfDataUnits.FileTime ||
+      (dataType === WdfDataType.Time && units === WdfDataUnits.Arbitrary);
     const isInt64 =
       dataType === WdfDataType.Checksum ||
       dataType === WdfDataType.Flags ||

@@ -61,4 +61,20 @@ export {
   type MapColormapId,
   type MapColormapDef,
 } from './spatialMap';
+export {
+  isGratingCalInfoText,
+  hasGratingCalInfoSignature,
+  parseGratingCalInfo,
+  computeAbsWavenumberAtPixel,
+  solveMotorStepForCenterWavenumber,
+  isPixelAxisWdf,
+  resolveSpectrumGratingPosition,
+  convertPixelsWithGratingCal,
+  matchCalInfoToWdf,
+  type GratingCalErrorRow,
+  type GratingCalInfo,
+  type SpectrumGratingPosition,
+  type GratingCalCandidate,
+} from './gratingCal';
+
 

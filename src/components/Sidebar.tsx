@@ -9,13 +9,14 @@ import {
   FolderOpen,
   GripHorizontal,
   GripVertical,
+  Ruler,
   Trash2,
   Upload,
   X,
 } from 'lucide-react';
 import { stripWdfExtension } from '../lib/format';
 import { findMostRecentRrgIds } from '../lib/registryBackup';
-import type { WdfFile } from '../lib/wdf';
+import type { GratingCalInfo, WdfFile } from '../lib/wdf';
 import type { ParsedRegistry, RegistryAnalysisSummary } from '../registry';
 import { TRACE_COLOR_PALETTE, TraceColorPicker } from './TraceColorPicker';
 
@@ -42,11 +43,20 @@ export interface LoadedRegistryFile {
   summary: RegistryAnalysisSummary;
 }
 
+export interface LoadedCalInfoFile {
+  id: string;
+  fileName: string;
+  folderName: string | null;
+  sourceLabel: string;
+  calInfo: GratingCalInfo;
+}
+
 export type ExplorerSelectionKind = 'wdf' | 'registry';
 
 interface SidebarProps {
   samples: LoadedSample[];
   registryFiles: LoadedRegistryFile[];
+  calInfoFiles?: LoadedCalInfoFile[];
   selectedId: string | null;
   selectedRegistryId: string | null;
   activeSelectionKind: ExplorerSelectionKind;
@@ -58,6 +68,7 @@ interface SidebarProps {
   onUnloadSample: (id: string) => void;
   onUnloadSamples: (ids: string[]) => void;
   onUnloadRegistryFile: (id: string) => void;
+  onUnloadCalInfoFile?: (id: string) => void;
   onUnloadFolder: (folderName: string) => void;
   onSetAllVisible: (visible: boolean) => void;
   onChangeSampleColor: (id: string, color: string) => void;
@@ -69,6 +80,7 @@ interface SidebarProps {
 type PendingUnload =
   | { type: 'file'; id: string; label: string }
   | { type: 'registry'; id: string; label: string }
+  | { type: 'calInfo'; id: string; label: string }
   | { type: 'folder'; folderName: string; fileCount: number }
   | { type: 'batch'; ids: string[] };
 
@@ -134,6 +146,7 @@ function FolderCheckbox({ checked, indeterminate, folderName, onChange }: Folder
 export function Sidebar({
   samples,
   registryFiles,
+  calInfoFiles = [],
   selectedId,
   selectedRegistryId,
   activeSelectionKind,
@@ -145,6 +158,7 @@ export function Sidebar({
   onUnloadSample,
   onUnloadSamples,
   onUnloadRegistryFile,
+  onUnloadCalInfoFile,
   onUnloadFolder,
   onSetAllVisible,
   onChangeSampleColor,
@@ -170,7 +184,7 @@ export function Sidebar({
   const summary = active?.wdf.summary ?? null;
   const visibleCount = samples.filter((s) => s.visible).length;
   const allVisible = samples.length > 0 && visibleCount === samples.length;
-  const totalLoadedCount = samples.length + registryFiles.length;
+  const totalLoadedCount = samples.length + registryFiles.length + calInfoFiles.length;
 
   // Prune any unloaded sample IDs from multi-selection automatically
   const activeMultiSelectedIds = useMemo(() => {
@@ -196,13 +210,14 @@ export function Sidebar({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [pendingUnload, isMultiSelectActive]);
 
-  // Separate ungrouped files from folder-grouped files while preserving order (supports both .wdf and .reg/.rrg)
-  const { ungroupedSamples, ungroupedRegistries, folderGroups } = useMemo(() => {
+  // Separate ungrouped files from folder-grouped files while preserving order (supports .wdf, .reg/.rrg, and CalInfo.txt)
+  const { ungroupedSamples, ungroupedRegistries, ungroupedCalInfos, folderGroups } = useMemo(() => {
     const ungroupedWdf: LoadedSample[] = [];
     const ungroupedReg: LoadedRegistryFile[] = [];
+    const ungroupedCal: LoadedCalInfoFile[] = [];
     const map = new Map<
       string,
-      { samples: LoadedSample[]; registries: LoadedRegistryFile[] }
+      { samples: LoadedSample[]; registries: LoadedRegistryFile[]; calInfos: LoadedCalInfoFile[] }
     >();
 
     for (const sample of samples) {
@@ -213,7 +228,7 @@ export function Sidebar({
         if (entry) {
           entry.samples.push(sample);
         } else {
-          map.set(sample.folderName, { samples: [sample], registries: [] });
+          map.set(sample.folderName, { samples: [sample], registries: [], calInfos: [] });
         }
       }
     }
@@ -226,7 +241,20 @@ export function Sidebar({
         if (entry) {
           entry.registries.push(reg);
         } else {
-          map.set(reg.folderName, { samples: [], registries: [reg] });
+          map.set(reg.folderName, { samples: [], registries: [reg], calInfos: [] });
+        }
+      }
+    }
+
+    for (const cal of calInfoFiles) {
+      if (!cal.folderName) {
+        ungroupedCal.push(cal);
+      } else {
+        const entry = map.get(cal.folderName);
+        if (entry) {
+          entry.calInfos.push(cal);
+        } else {
+          map.set(cal.folderName, { samples: [], registries: [], calInfos: [cal] });
         }
       }
     }
@@ -234,13 +262,15 @@ export function Sidebar({
     return {
       ungroupedSamples: ungroupedWdf,
       ungroupedRegistries: ungroupedReg,
+      ungroupedCalInfos: ungroupedCal,
       folderGroups: Array.from(map.entries()).map(([folderName, group]) => ({
         folderName,
         items: group.samples,
         registries: group.registries,
+        calInfos: group.calInfos,
       })),
     };
-  }, [samples, registryFiles]);
+  }, [samples, registryFiles, calInfoFiles]);
 
   // Identify the most recent dated .rrg backup (<Serial>_YYYYMMDD_sys.rrg / _use.rrg) per folder
   const mostRecentRrgMap = useMemo(() => findMostRecentRrgIds(registryFiles), [registryFiles]);
@@ -321,6 +351,8 @@ export function Sidebar({
       setMultiSelectedIds((prev) => prev.filter((id) => id !== pendingUnload.id));
     } else if (pendingUnload.type === 'registry') {
       onUnloadRegistryFile(pendingUnload.id);
+    } else if (pendingUnload.type === 'calInfo') {
+      onUnloadCalInfoFile?.(pendingUnload.id);
     } else if (pendingUnload.type === 'batch') {
       onUnloadSamples(pendingUnload.ids);
       setMultiSelectedIds([]);
@@ -664,6 +696,55 @@ export function Sidebar({
     );
   };
 
+  const renderCalInfoRow = (cal: LoadedCalInfoFile) => {
+    const info = cal.calInfo;
+    const tooltip = [
+      cal.fileName,
+      info.laserName ? `Laser: ${info.laserName}` : null,
+      info.gratingName ? `Grating: ${info.gratingName}` : `${info.grooveDensity} l/mm`,
+      info.rmsDeviation !== null ? `RMS: ${info.rmsDeviation} cm⁻¹` : null,
+    ]
+      .filter(Boolean)
+      .join(' · ');
+
+    return (
+      <div
+        key={cal.id}
+        data-explorer-calinfo-id={cal.id}
+        className="w-full text-left px-2 py-1 rounded border bg-indigo-50/50 border-indigo-200/80 text-slate-800 select-none"
+      >
+        <div className="flex items-center justify-between gap-1.5">
+          <div className="flex items-center gap-2 min-w-0 flex-1">
+            <Ruler className="w-3.5 h-3.5 text-indigo-600 shrink-0" aria-hidden="true" />
+            <span className="text-xs leading-5 font-medium text-slate-800 truncate" title={tooltip}>
+              {cal.fileName}
+            </span>
+          </div>
+
+          <div className="flex items-center gap-1 shrink-0">
+            <span className="font-mono text-[10px] font-medium border px-1 rounded-xs text-indigo-700 border-indigo-200 bg-white">
+              CAL
+            </span>
+            {onUnloadCalInfoFile && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setPendingUnload({ type: 'calInfo', id: cal.id, label: cal.fileName });
+                }}
+                aria-label={`Unload ${cal.fileName}`}
+                title={`Unload ${cal.fileName}`}
+                className="p-0.5 rounded text-slate-400 hover:text-red-600 hover:bg-red-50 transition-colors cursor-pointer shrink-0"
+              >
+                <X className="w-3.5 h-3.5" aria-hidden="true" />
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  };
+
   return (
     <div
       className={`relative flex shrink-0 w-full lg:w-[var(--sidebar-w)] ${
@@ -682,6 +763,7 @@ export function Sidebar({
               <span className="text-[11px] font-mono tabular-nums text-slate-500 whitespace-nowrap">
                 {samples.length > 0 ? `${visibleCount}/${samples.length} shown` : '0 spectra'}
                 {registryFiles.length > 0 ? ` · ${registryFiles.length} reg` : ''}
+                {calInfoFiles.length > 0 ? ` · ${calInfoFiles.length} cal` : ''}
               </span>
             </div>
 
@@ -778,13 +860,20 @@ export function Sidebar({
                 {/* Standalone / Demo Registry Files (.reg / .rrg) */}
                 {ungroupedRegistries.map((reg) => renderRegistryRow(reg))}
 
+                {/* Standalone Grating Calibration Files (*_CalInfo.txt) */}
+                {ungroupedCalInfos.map((cal) => renderCalInfoRow(cal))}
+
                 {/* Folder-Grouped Files (collapsed by default) */}
-                {folderGroups.map(({ folderName, items, registries }) => {
+                {folderGroups.map(({ folderName, items, registries, calInfos }) => {
                   const isExpanded = Boolean(expandedFolders[folderName]);
                   const visibleInFolder = items.filter((item) => item.visible).length;
                   const allInFolderVisible = items.length > 0 && visibleInFolder === items.length;
                   const someInFolderVisible = visibleInFolder > 0 && !allInFolderVisible;
-                  const totalInFolder = items.length + registries.length;
+                  const totalInFolder = items.length + registries.length + calInfos.length;
+                  const countParts: string[] = [];
+                  if (items.length > 0) countParts.push(`${visibleInFolder}/${items.length}`);
+                  if (registries.length > 0) countParts.push(`${registries.length} reg`);
+                  if (calInfos.length > 0) countParts.push(`${calInfos.length} cal`);
 
                   return (
                     <div
@@ -838,11 +927,7 @@ export function Sidebar({
 
                         <div className="flex items-center gap-1 shrink-0">
                           <span className="text-[11px] font-mono tabular-nums text-slate-500 whitespace-nowrap">
-                            {items.length > 0 && registries.length > 0
-                              ? `${visibleInFolder}/${items.length} · ${registries.length} reg`
-                              : items.length > 0
-                                ? `${visibleInFolder}/${items.length}`
-                                : `${registries.length} reg`}
+                            {countParts.join(' · ')}
                           </span>
                           <button
                             type="button"
@@ -867,6 +952,7 @@ export function Sidebar({
                         <div className="px-1.5 py-1 space-y-1 bg-white border-t border-slate-200/80">
                           {items.map((sample) => renderSampleRow(sample))}
                           {registries.map((reg) => renderRegistryRow(reg))}
+                          {calInfos.map((cal) => renderCalInfoRow(cal))}
                         </div>
                       )}
                     </div>
@@ -1099,7 +1185,9 @@ export function Sidebar({
                     ? 'Unload Selected Files'
                     : pendingUnload.type === 'registry'
                       ? 'Unload Registry File'
-                      : 'Unload File'}
+                      : pendingUnload.type === 'calInfo'
+                        ? 'Unload Calibration File'
+                        : 'Unload File'}
               </h3>
               <button
                 type="button"
