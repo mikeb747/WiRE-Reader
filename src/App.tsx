@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AlertCircle, FolderOpen, Loader2, Upload, X } from 'lucide-react';
 import { BlockMapView } from './components/BlockMapView';
+import { CalInfoScatterPlot } from './components/CalInfoScatterPlot';
 import { InstrumentView } from './components/InstrumentView';
 import { OfflineIndicator } from './components/PWAInstallButton';
 import { RegistryView } from './components/RegistryView';
@@ -19,10 +20,12 @@ import { TopBar, type ActiveTab } from './components/TopBar';
 import { TypeScriptExportView } from './components/TypeScriptExportView';
 import { stripWdfExtension } from './lib/format';
 import {
+  decodeCalInfoTextBytes,
   hasCalibrationLinesSignature,
   hasGratingCalInfoSignature,
   isCalibrationLinesText,
   isGratingCalInfoText,
+  isPixelAxisWdf,
   parseCalibrationLines,
   parseGratingCalInfo,
   parseWdf,
@@ -299,6 +302,7 @@ export default function App() {
   const [calLinesFiles, setCalLinesFiles] = useState<LoadedCalibrationLinesFile[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [selectedRegistryId, setSelectedRegistryId] = useState<string | null>(null);
+  const [selectedCalInfoId, setSelectedCalInfoId] = useState<string | null>(null);
   const [reportRegistryOverrideId, setReportRegistryOverrideId] = useState<string | null>(null);
   const [explorerSelectionKind, setExplorerSelectionKind] = useState<ExplorerSelectionKind>('wdf');
   const [activeTab, setActiveTab] = useState<ActiveTab>('spectrum');
@@ -460,7 +464,7 @@ export default function App() {
                 const headBytes = new Uint8Array(headBuf);
                 isWdf = hasWdf1Magic(headBytes);
                 isReg = !isWdf && hasRegistryHeaderSignature(headBytes);
-                isCalInfo = !isWdf && !isReg && hasGratingCalInfoSignature(headBytes);
+                isCalInfo = !isWdf && !isReg && hasGratingCalInfoSignature(headBytes, file.name);
                 isCalLines =
                   !isWdf && !isReg && !isCalInfo && hasCalibrationLinesSignature(headBytes, file.name);
                 if (!isWdf && !isReg && !isCalInfo && !isCalLines) {
@@ -473,10 +477,12 @@ export default function App() {
                 bytes = new Uint8Array(await file.arrayBuffer());
                 isWdf = hasWdf1Magic(bytes);
                 isReg = isReg || (!isWdf && hasRegistryHeaderSignature(bytes));
-                isCalInfo = !isWdf && !isReg && hasGratingCalInfoSignature(bytes);
-                if (!isWdf && !isReg && !isCalInfo && /\.(txt|lns)$/i.test(file.name)) {
-                  const previewText = utf8Decoder.decode(bytes.subarray(0, Math.min(bytes.byteLength, 4096)));
-                  isCalInfo = isGratingCalInfoText(previewText);
+                isCalInfo = !isWdf && !isReg && hasGratingCalInfoSignature(bytes, file.name);
+                if (!isWdf && !isReg && !isCalInfo && /\.txt$/i.test(file.name)) {
+                  const previewText = decodeCalInfoTextBytes(
+                    bytes.subarray(0, Math.min(bytes.byteLength, 4096)),
+                  );
+                  isCalInfo = isGratingCalInfoText(previewText, file.name);
                 }
                 if (!isWdf && !isReg && !isCalInfo) {
                   isCalLines = hasCalibrationLinesSignature(bytes, file.name);
@@ -489,7 +495,7 @@ export default function App() {
 
               if (bytes) {
                 if (isCalInfo && !isWdf && !isReg) {
-                  const text = utf8Decoder.decode(bytes);
+                  const text = decodeCalInfoTextBytes(bytes);
                   const calInfo = parseGratingCalInfo(text, file.name);
                   const resolvedFolder = isDirectoryBatch
                     ? folderName || 'Imported Folder'
@@ -613,6 +619,25 @@ export default function App() {
           setCalInfoFiles((prev) =>
             isDirectoryBatch ? [...prev, ...newlyLoadedCalInfos] : [...newlyLoadedCalInfos, ...prev],
           );
+          setSelectedCalInfoId((prevSelected) =>
+            !isDirectoryBatch || !prevSelected ? newlyLoadedCalInfos[0].id : prevSelected,
+          );
+          const currentActiveSample =
+            samples.find((s) => s.id === selectedId) ?? samples[0] ?? null;
+          const activeIsPixelAxis =
+            currentActiveSample !== null && isPixelAxisWdf(currentActiveSample.wdf);
+          if (
+            !isDirectoryBatch &&
+            newlyLoaded.length === 0 &&
+            newlyLoadedRegistries.length === 0 &&
+            newlyLoadedCalLines.length === 0 &&
+            !activeIsPixelAxis
+          ) {
+            setSelectedCalInfoId(newlyLoadedCalInfos[0].id);
+            setExplorerSelectionKind('calInfo');
+            setActiveTab('spectrum');
+            setIsFullscreen(false);
+          }
         }
 
         if (newlyLoadedCalLines.length > 0) {
@@ -665,12 +690,14 @@ export default function App() {
         setIngestionProgress(null);
       }
     },
-    [allocateColor],
+    [allocateColor, samples, selectedId],
   );
 
   const activeSample = samples.find((s) => s.id === selectedId) ?? samples[0] ?? null;
   const activeRegistryFile =
     registryFiles.find((r) => r.id === selectedRegistryId) ?? registryFiles[0] ?? null;
+  const activeCalInfoFile =
+    calInfoFiles.find((c) => c.id === selectedCalInfoId) ?? calInfoFiles[0] ?? null;
 
   const handleSelectSample = (id: string) => {
     setSelectedId(id);
@@ -697,6 +724,14 @@ export default function App() {
     } else {
       setActiveTab('registry');
     }
+    setIsFullscreen(false);
+    setErrorMessage(null);
+  };
+
+  const handleSelectCalInfoFile = (id: string) => {
+    setSelectedCalInfoId(id);
+    setExplorerSelectionKind('calInfo');
+    setActiveTab('spectrum');
     setIsFullscreen(false);
     setErrorMessage(null);
   };
@@ -767,7 +802,16 @@ export default function App() {
   };
 
   const handleUnloadCalInfoFile = (id: string) => {
-    setCalInfoFiles((prev) => prev.filter((c) => c.id !== id));
+    setCalInfoFiles((prev) => {
+      const remaining = prev.filter((c) => c.id !== id);
+      if (selectedCalInfoId === id) {
+        setSelectedCalInfoId(remaining[0]?.id ?? null);
+      }
+      if (remaining.length === 0 && explorerSelectionKind === 'calInfo' && samples.length > 0) {
+        setExplorerSelectionKind('wdf');
+      }
+      return remaining;
+    });
   };
 
   const handleUnloadCalLinesFile = (id: string) => {
@@ -803,7 +847,16 @@ export default function App() {
       }
       return remaining;
     });
-    setCalInfoFiles((prev) => prev.filter((c) => c.folderName !== folderName));
+    setCalInfoFiles((prev) => {
+      const remaining = prev.filter((c) => c.folderName !== folderName);
+      if (selectedCalInfoId && !remaining.some((c) => c.id === selectedCalInfoId)) {
+        setSelectedCalInfoId(remaining[0]?.id ?? null);
+      }
+      if (remaining.length === 0 && explorerSelectionKind === 'calInfo') {
+        setExplorerSelectionKind('wdf');
+      }
+      return remaining;
+    });
     setCalLinesFiles((prev) => prev.filter((c) => c.folderName !== folderName));
   };
 
@@ -1047,9 +1100,11 @@ export default function App() {
             calLinesFiles={calLinesFiles}
             selectedId={activeSample?.id ?? null}
             selectedRegistryId={activeRegistryFile?.id ?? null}
+            selectedCalInfoId={activeCalInfoFile?.id ?? null}
             activeSelectionKind={explorerSelectionKind}
             onSelectSample={handleSelectSample}
             onSelectRegistryFile={handleSelectRegistryFile}
+            onSelectCalInfoFile={handleSelectCalInfoFile}
             onToggleSampleVisible={handleToggleSampleVisible}
             onToggleFolderVisible={handleToggleFolderVisible}
             onSetSamplesVisible={handleSetSamplesVisible}
@@ -1104,6 +1159,15 @@ export default function App() {
             />
           ) : effectiveTab === 'export' ? (
             <TypeScriptExportView onDownloadTsModule={handleDownloadTsModule} />
+          ) : effectiveTab === 'spectrum' &&
+            activeCalInfoFile &&
+            (explorerSelectionKind === 'calInfo' || !activeSample) ? (
+            <CalInfoScatterPlot
+              standalone
+              calInfo={activeCalInfoFile.calInfo}
+              fileName={activeCalInfoFile.fileName}
+              onBackToSpectrum={activeSample ? () => setExplorerSelectionKind('wdf') : undefined}
+            />
           ) : !activeSample ? (
             <div className="p-8 max-w-xl mx-auto mt-8">
               <div className="bg-white border border-slate-200 rounded p-8 text-center space-y-4">

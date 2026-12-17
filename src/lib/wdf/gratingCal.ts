@@ -62,14 +62,60 @@ export interface GratingCalCandidate {
 }
 
 /**
- * Detect whether decoded text is a Renishaw WiRE `*_CalInfo.txt` grating calibration file.
+ * Decode raw bytes of a text file (UTF-8, UTF-8 BOM, UTF-16LE BOM, UTF-16BE BOM)
+ * into a JS string with any leading BOM stripped.
  */
-export function isGratingCalInfoText(text: string): boolean {
+export function decodeCalInfoTextBytes(bytes: Uint8Array): string {
+  if (bytes.byteLength >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
+    return new TextDecoder('utf-16le').decode(bytes.subarray(2)).replace(/^\uFEFF/, '');
+  }
+  if (bytes.byteLength >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
+    // Swap bytes to decode UTF-16BE portably across all JS runtimes
+    const len = bytes.byteLength - 2;
+    const swapped = new Uint8Array(len);
+    for (let i = 0; i + 1 < len; i += 2) {
+      swapped[i] = bytes[2 + i + 1];
+      swapped[i + 1] = bytes[2 + i];
+    }
+    return new TextDecoder('utf-16le').decode(swapped).replace(/^\uFEFF/, '');
+  }
+  const slice =
+    bytes.byteLength >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf
+      ? bytes.subarray(3)
+      : bytes;
+  return new TextDecoder('utf-8').decode(slice).replace(/^\uFEFF/, '');
+}
+
+const CAL_INFO_FIRST_LINE_RE = /^\/\/\s*calibration\s+associated\s+information\b/i;
+const CAL_INFO_PARAMS_LINE_RE = /^\/\/\s*resulting\s+calibration\s+parameters\b/i;
+
+function getFirstNonEmptyLine(text: string): string {
+  const cleaned = text.replace(/^\uFEFF/, '');
+  const lines = cleaned.split(/\r?\n/);
+  for (let i = 0; i < Math.min(lines.length, 10); i++) {
+    const trimmed = lines[i].trim();
+    if (trimmed.length > 0) return trimmed;
+  }
+  return '';
+}
+
+/**
+ * Detect whether decoded text is a Renishaw WiRE grating calibration info (`.txt`) file
+ * purely from its content, regardless of filename.
+ */
+export function isGratingCalInfoText(text: string, fileName?: string): boolean {
+  if (fileName && !/\.txt$/i.test(fileName)) return false;
   const head = text.slice(0, 4096);
-  if (/\/\/\s*Resulting calibration parameters/i.test(head)) return true;
+  const firstLine = getFirstNonEmptyLine(head);
+  if (CAL_INFO_FIRST_LINE_RE.test(firstLine)) {
+    return true;
+  }
+  if (/\/\/\s*Resulting\s+calibration\s+parameters/i.test(head)) return true;
   if (
-    /\/\/\s*Calibration associated information/i.test(head) &&
-    (/\/\/\s*Zero offset/i.test(head) || /\/\/\s*Grating groove density/i.test(head))
+    /\/\/\s*Calibration\s+associated\s+information/i.test(head) &&
+    (/\/\/\s*Zero\s+offset/i.test(head) ||
+      /\/\/\s*Grating\s+groove\s+density/i.test(head) ||
+      /\/\/\s*Error\s+data/i.test(head))
   ) {
     return true;
   }
@@ -77,24 +123,47 @@ export function isGratingCalInfoText(text: string): boolean {
 }
 
 /**
- * Fast header signature check on raw bytes so folder imports recognize `*_CalInfo.txt`
+ * Fast header signature check on raw bytes so single-file and folder imports recognize
+ * any Renishaw grating calibration `.txt` file strictly from its content (even when renamed),
  * without decoding large unrelated binary files.
  */
-export function hasGratingCalInfoSignature(bytes: Uint8Array): boolean {
-  if (bytes.byteLength < 32) return false;
-  // Reject WDF1 or common binary files containing NUL bytes in the first 256 bytes
-  const inspectLen = Math.min(bytes.byteLength, 256);
-  const start =
-    bytes.byteLength >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf ? 3 : 0;
-  let ascii = '';
-  for (let i = start; i < inspectLen; i++) {
-    const b = bytes[i];
-    if (b === 0) return false;
-    ascii += String.fromCharCode(b);
+export function hasGratingCalInfoSignature(bytes: Uint8Array, fileName?: string): boolean {
+  if (fileName && !/\.txt$/i.test(fileName)) return false;
+  if (bytes.byteLength < 28) return false;
+
+  const inspectLen = Math.min(bytes.byteLength, 512);
+  const headSlice = bytes.subarray(0, inspectLen);
+  const isUtf16Le = headSlice.byteLength >= 2 && headSlice[0] === 0xff && headSlice[1] === 0xfe;
+  const isUtf16Be = headSlice.byteLength >= 2 && headSlice[0] === 0xfe && headSlice[1] === 0xff;
+
+  let headText = '';
+  if (isUtf16Le || isUtf16Be) {
+    // Ensure even byte length when slicing UTF-16 preview
+    const evenLen = headSlice.byteLength - (headSlice.byteLength % 2);
+    headText = decodeCalInfoTextBytes(headSlice.subarray(0, evenLen));
+  } else {
+    const start =
+      headSlice.byteLength >= 3 &&
+      headSlice[0] === 0xef &&
+      headSlice[1] === 0xbb &&
+      headSlice[2] === 0xbf
+        ? 3
+        : 0;
+    let ascii = '';
+    for (let i = start; i < headSlice.byteLength; i++) {
+      const b = headSlice[i];
+      if (b === 0) return false;
+      ascii += String.fromCharCode(b);
+    }
+    headText = ascii;
   }
+
+  const firstLine = getFirstNonEmptyLine(headText);
   return (
-    /\/\/\s*Calibration associated information/i.test(ascii) ||
-    /\/\/\s*Resulting calibration parameters/i.test(ascii)
+    CAL_INFO_FIRST_LINE_RE.test(firstLine) ||
+    CAL_INFO_PARAMS_LINE_RE.test(firstLine) ||
+    /\/\/\s*Calibration\s+associated\s+information/i.test(headText) ||
+    /\/\/\s*Resulting\s+calibration\s+parameters/i.test(headText)
   );
 }
 
@@ -705,8 +774,16 @@ function normalizeCalibrationPrefix(fileName: string): string {
     .toLowerCase();
 }
 
+function normalizeLabel(value: string | null | undefined): string | null {
+  if (!value) return null;
+  const cleaned = value.trim().replace(/\s+/g, ' ').toLowerCase();
+  return cleaned.length > 0 ? cleaned : null;
+}
+
 /**
- * Automatically pick the best matching loaded `*_CalInfo.txt` file for a WDF sample.
+ * Automatically pick the best matching loaded grating calibration (`.txt`) file for a WDF sample,
+ * relying primarily on content metadata (laser, grating, lines file, wavenumber sweep) so renamed
+ * `.txt` files match accurately.
  */
 export function matchCalInfoToWdf(
   wdf: WdfFile,
@@ -717,12 +794,15 @@ export function matchCalInfoToWdf(
   if (calCandidates.length === 0) return null;
 
   const wxda = wdf.propertySets['WXDA'];
-  const wdfLaser = typeof wxda?.['LaserName'] === 'string' ? wxda['LaserName'].trim().toLowerCase() : null;
-  const wdfGrating = typeof wxda?.['GratingName'] === 'string' ? wxda['GratingName'].trim().toLowerCase() : null;
-  const wdfLinesFile = typeof wxda?.['LinesFile'] === 'string' ? wxda['LinesFile'].trim().toLowerCase() : null;
+  const wdfLaser = normalizeLabel(typeof wxda?.['LaserName'] === 'string' ? wxda['LaserName'] : null);
+  const wdfGrating = normalizeLabel(typeof wxda?.['GratingName'] === 'string' ? wxda['GratingName'] : null);
+  const wdfLinesFile = normalizeLabel(typeof wxda?.['LinesFile'] === 'string' ? wxda['LinesFile'] : null);
+  const wdfLinesBase = wdfLinesFile ? extractBaseName(wdfLinesFile) : null;
   const wdfStartWn = typeof wxda?.['StartWavenumber'] === 'number' ? wxda['StartWavenumber'] : null;
   const wdfEndWn = typeof wxda?.['EndWavenumber'] === 'number' ? wxda['EndWavenumber'] : null;
   const samplePrefix = normalizeCalibrationPrefix(sampleFileName);
+  const sampleLaserToken = extractWavelengthToken(wdfLaser) ?? extractWavelengthToken(sampleFileName);
+  const sampleGratingToken = extractGratingToken(wdfGrating) ?? extractGratingToken(sampleFileName);
 
   let bestId: string | null = null;
   let bestScore = -1;
@@ -731,15 +811,36 @@ export function matchCalInfoToWdf(
     const cal = cand.calInfo;
     let score = 0;
 
-    if (wdfLaser && cal.laserName && cal.laserName.trim().toLowerCase() === wdfLaser) {
+    const calLaser = normalizeLabel(cal.laserName);
+    const calGrating = normalizeLabel(cal.gratingName);
+    const calLinesFile = normalizeLabel(cal.linesFile);
+    const calLinesBase = calLinesFile ? extractBaseName(calLinesFile) : null;
+
+    if (wdfLaser && calLaser && calLaser === wdfLaser) {
       score += 60;
+    } else if (
+      sampleLaserToken &&
+      extractWavelengthToken(cal.laserName) === sampleLaserToken
+    ) {
+      score += 35;
     }
-    if (wdfGrating && cal.gratingName && cal.gratingName.trim().toLowerCase() === wdfGrating) {
+
+    if (wdfGrating && calGrating && calGrating === wdfGrating) {
       score += 40;
+    } else if (
+      sampleGratingToken &&
+      (String(cal.grooveDensity) === sampleGratingToken ||
+        extractGratingToken(cal.gratingName) === sampleGratingToken)
+    ) {
+      score += 25;
     }
-    if (wdfLinesFile && cal.linesFile && cal.linesFile.trim().toLowerCase() === wdfLinesFile) {
+
+    if (wdfLinesFile && calLinesFile && calLinesFile === wdfLinesFile) {
       score += 50;
+    } else if (wdfLinesBase && calLinesBase && calLinesBase === wdfLinesBase) {
+      score += 45;
     }
+
     if (wdfStartWn !== null && cal.wavenumberStart !== null && Math.abs(wdfStartWn - cal.wavenumberStart) < 1) {
       score += 20;
     }
@@ -764,6 +865,94 @@ export function matchCalInfoToWdf(
   }
 
   return bestScore > 0 ? bestId : calCandidates[0].id;
+}
+
+export interface CalInfoErrorScatterStats {
+  pointCount: number;
+  uniqueBandCount: number;
+  uniqueStepCount: number;
+  minLineCm1: number;
+  maxLineCm1: number;
+  minErrorCm1: number;
+  maxErrorCm1: number;
+  meanErrorCm1: number;
+  computedRmsCm1: number;
+  maxAbsErrorCm1: number;
+}
+
+/**
+ * Compute summary statistics and axis extents across all recorded Error data rows
+ * in a Renishaw grating calibration info file for scatter plotting.
+ */
+export function computeCalInfoErrorScatterStats(
+  calInfo: GratingCalInfo,
+): CalInfoErrorScatterStats | null {
+  const rows = calInfo.errorRows;
+  if (rows.length === 0) return null;
+
+  let minLine = Infinity;
+  let maxLine = -Infinity;
+  let minErr = Infinity;
+  let maxErr = -Infinity;
+  let maxAbsErr = 0;
+  let sumErr = 0;
+  let sumSqErr = 0;
+  const bandKeys = new Set<string>();
+  const stepKeys = new Set<number>();
+
+  for (const row of rows) {
+    if (row.lineCm1 < minLine) minLine = row.lineCm1;
+    if (row.lineCm1 > maxLine) maxLine = row.lineCm1;
+    if (row.errorCm1 < minErr) minErr = row.errorCm1;
+    if (row.errorCm1 > maxErr) maxErr = row.errorCm1;
+    const absErr = Math.abs(row.errorCm1);
+    if (absErr > maxAbsErr) maxAbsErr = absErr;
+    sumErr += row.errorCm1;
+    sumSqErr += row.errorCm1 * row.errorCm1;
+    bandKeys.add(row.lineCm1.toFixed(2));
+    stepKeys.add(row.step);
+  }
+
+  return {
+    pointCount: rows.length,
+    uniqueBandCount: bandKeys.size,
+    uniqueStepCount: stepKeys.size,
+    minLineCm1: minLine,
+    maxLineCm1: maxLine,
+    minErrorCm1: minErr,
+    maxErrorCm1: maxErr,
+    meanErrorCm1: sumErr / rows.length,
+    computedRmsCm1: Math.sqrt(sumSqErr / rows.length),
+    maxAbsErrorCm1: maxAbsErr,
+  };
+}
+
+/**
+ * Find the spectrum index inside a `GratingCalData` WDF that corresponds to a given
+ * calibration motor step (used when clicking a scatter point to jump to that scan).
+ */
+export function findSpectrumIndexForMotorStep(
+  wdf: WdfFile,
+  calInfo: GratingCalInfo,
+  targetStep: number,
+): number | null {
+  if (!Number.isFinite(targetStep)) return null;
+  const total = Math.max(1, wdf.header.spectraCollected);
+  let bestIdx: number | null = null;
+  let bestDiff = Infinity;
+
+  for (let i = 0; i < total; i++) {
+    const pos = resolveSpectrumGratingPosition(wdf, i, calInfo);
+    if (!pos.isCalibratable || pos.motorStep === null) continue;
+    const diff = Math.abs(pos.motorStep - targetStep);
+    if (diff < bestDiff) {
+      bestDiff = diff;
+      bestIdx = i;
+      if (diff <= 0.5) break;
+    }
+  }
+
+  return bestIdx !== null && bestDiff <= 10 ? bestIdx : null;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1153,7 +1342,9 @@ function extractBaseName(pathOrName: string): string {
 
 function extractWavelengthToken(text: string | null | undefined): string | null {
   if (!text) return null;
-  const m = text.match(/(?:^|[^0-9])(325|405|457|488|514|532|633|785|830|1064)(?:\s*nm|[^0-9]|$)/i);
+  const m = text.match(
+    /(?:^|[^0-9])(325|355|405|442|457|473|488|514|515|532|561|633|638|647|660|785|808|830|1064)(?:\s*nm|[^0-9]|$)/i,
+  );
   return m ? m[1] : null;
 }
 

@@ -4,8 +4,11 @@ import path from 'node:path';
 import test from 'node:test';
 import {
   computeAbsWavenumberAtPixel,
+  computeCalInfoErrorScatterStats,
   convertPixelsWithGratingCal,
+  decodeCalInfoTextBytes,
   detectPeaks,
+  findSpectrumIndexForMotorStep,
   getSpectrum,
   hasCalibrationLinesSignature,
   hasGratingCalInfoSignature,
@@ -25,11 +28,16 @@ import {
 
 const CAL_INFO_PATH = path.resolve('public/assets/aistudio/405nm_2400_CalInfo_e6fd5b43.txt');
 const CAL_INFO_532_PATH = path.resolve('public/assets/aistudio/532nm_2400_CalInfo_31c177af.txt');
+const CAL_INFO_660_PATH = path.resolve('public/assets/aistudio/660nm_1500_CalInfo_92c2f7b8.txt');
 const CAL_INFO_785_PATH = path.resolve('public/assets/aistudio/785nm_1500_CalInfo_3e704db2.txt');
 const GRATING_CAL_WDF_PATH = path.resolve(
   'public/assets/aistudio/405nm_2400_GratingCalData_b178f2fe.txt',
 );
+const GRATING_CAL_660_WDF_PATH = path.resolve(
+  'public/assets/aistudio/660nm_1500_GratingCalData.wdf_27ab3b39.txt',
+);
 const LNS_532_PATH = path.resolve('public/assets/aistudio/Virsa_532nm_2400_624d841b.txt');
+const LNS_660_PATH = path.resolve('public/assets/aistudio/Virsa_660_1500.lns_246e0cce.txt');
 const LNS_785_PATH = path.resolve('public/assets/aistudio/Virsa_785nm_1500_02e1f898.txt');
 
 test('parseGratingCalInfo parses 405nm_2400_CalInfo.txt metadata, optical parameters, and 486 error rows', () => {
@@ -452,4 +460,96 @@ test('projectCalibrationLinesForDisplay classifies Found, Missing, and Untracked
     assert.equal(lowLine785.detectionStatus, 'found');
   }
 });
+
+test('content-based detection identifies renamed CalInfo .txt files (UTF-8, UTF-16LE, no-space header) and rejects non-txt files', () => {
+  const raw660 = fs.readFileSync(CAL_INFO_660_PATH);
+  const text660 = raw660.toString('utf8');
+
+  // Arbitrary .txt filenames (including typos like calinfi.txt or unrelated names) are detected strictly by content
+  assert.equal(hasGratingCalInfoSignature(new Uint8Array(raw660), '660nm_1500_calinfi.txt'), true);
+  assert.equal(hasGratingCalInfoSignature(new Uint8Array(raw660), 'completely_renamed.TXT'), true);
+  assert.equal(isGratingCalInfoText(text660, 'completely_renamed.txt'), true);
+
+  // Variant first line without space after // and lowercase
+  const variantText = text660.replace(
+    '// Calibration associated information',
+    '//calibration associated information',
+  );
+  const variantUtf8 = new TextEncoder().encode(variantText);
+  assert.equal(hasGratingCalInfoSignature(variantUtf8, 'notes.txt'), true);
+  assert.equal(isGratingCalInfoText(variantText, 'notes.txt'), true);
+
+  // UTF-8 BOM and UTF-16LE BOM variants
+  const utf8Bom = new Uint8Array([0xef, 0xbb, 0xbf, ...variantUtf8]);
+  assert.equal(hasGratingCalInfoSignature(utf8Bom, 'bom_utf8.txt'), true);
+  assert.equal(decodeCalInfoTextBytes(utf8Bom).startsWith('//calibration associated information'), true);
+
+  const utf16LeBuf = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(variantText, 'utf16le')]);
+  const utf16LeBytes = new Uint8Array(utf16LeBuf);
+  assert.equal(hasGratingCalInfoSignature(utf16LeBytes, 'bom_utf16.txt'), true);
+  assert.equal(
+    decodeCalInfoTextBytes(utf16LeBytes).startsWith('//calibration associated information'),
+    true,
+  );
+
+  // Non-.txt filename or unrelated .txt content is rejected
+  assert.equal(hasGratingCalInfoSignature(new Uint8Array(raw660), 'renamed.csv'), false);
+  assert.equal(isGratingCalInfoText(text660, 'renamed.csv'), false);
+  assert.equal(hasGratingCalInfoSignature(new TextEncoder().encode('Hello world\n1 2 3\n'), 'notes.txt'), false);
+});
+
+test('660nm_1500 dataset: renamed CalInfo auto-matches 660nm WDF + .lns and computes scatter stats & step lookup', () => {
+  const cal660Text = fs.readFileSync(CAL_INFO_660_PATH, 'utf8');
+  const cal660 = parseGratingCalInfo(cal660Text, 'unrelated_filename.txt');
+  assert.equal(cal660.laserName, '660  P2-HiRes');
+  assert.equal(cal660.gratingName, '1500 l/mm (vis)');
+  assert.equal(cal660.grooveDensity, 1500);
+  assert.equal(cal660.rmsDeviation, 0.0834);
+  assert.equal(cal660.errorRows.length, 647);
+  assert.ok(cal660.fitVerificationRmsDiff !== null && cal660.fitVerificationRmsDiff < 0.02);
+
+  const cal405 = parseGratingCalInfo(fs.readFileSync(CAL_INFO_PATH, 'utf8'), '405nm_2400_CalInfo.txt');
+  const wdfBuf = fs.readFileSync(GRATING_CAL_660_WDF_PATH);
+  const wdf660 = parseWdf(
+    wdfBuf.buffer.slice(wdfBuf.byteOffset, wdfBuf.byteOffset + wdfBuf.byteLength),
+  );
+  assert.equal(isPixelAxisWdf(wdf660), true);
+
+  // Even when renamed to an unrelated filename, content metadata matches cal660 over cal405
+  const matchedCalId = matchCalInfoToWdf(wdf660, '660nm_1500_GratingCalData.wdf', null, [
+    { id: 'cal-405', fileName: '405nm_2400_CalInfo.txt', folderName: null, calInfo: cal405 },
+    { id: 'cal-660', fileName: 'unrelated_filename.txt', folderName: null, calInfo: cal660 },
+  ]);
+  assert.equal(matchedCalId, 'cal-660');
+
+  // Virsa_660_1500.lns parses cleanly and auto-matches 660nm WDF over 532nm & 785nm .lns files
+  const lns532 = parseCalibrationLines(fs.readFileSync(LNS_532_PATH, 'utf8'), 'Virsa_532nm_2400.lns');
+  const lns660 = parseCalibrationLines(fs.readFileSync(LNS_660_PATH, 'utf8'), 'Virsa_660_1500.lns');
+  const lns785 = parseCalibrationLines(fs.readFileSync(LNS_785_PATH, 'utf8'), 'Virsa_785nm_1500.lns');
+  assert.equal(lns660.lines.length, 23);
+
+  const matchedLnsId = matchLinesFileToWdf(wdf660, '660nm_1500_GratingCalData.wdf', null, cal660, [
+    { id: 'lns-532', fileName: 'Virsa_532nm_2400.lns', folderName: null, linesFile: lns532 },
+    { id: 'lns-785', fileName: 'Virsa_785nm_1500.lns', folderName: null, linesFile: lns785 },
+    { id: 'lns-660', fileName: 'Virsa_660_1500.lns', folderName: null, linesFile: lns660 },
+  ]);
+  assert.equal(matchedLnsId, 'lns-660');
+
+  // Calibration error scatter statistics match recorded Error data
+  const scatterStats = computeCalInfoErrorScatterStats(cal660);
+  assert.ok(scatterStats);
+  assert.equal(scatterStats.pointCount, 647);
+  assert.equal(scatterStats.uniqueStepCount, cal660.uniqueSteps.length);
+  assert.ok(scatterStats.uniqueBandCount >= 20);
+  assert.ok(Math.abs(scatterStats.minLineCm1 - 11211.39) < 0.01);
+  assert.ok(Math.abs(scatterStats.computedRmsCm1 - 0.0834) < 0.005);
+
+  // Clicking a scatter point maps back to the matching spectrum index in 660nm GratingCalData WDF
+  const targetStep = cal660.uniqueSteps[10];
+  const specIdx = findSpectrumIndexForMotorStep(wdf660, cal660, targetStep);
+  assert.ok(specIdx !== null);
+  const resolved = resolveSpectrumGratingPosition(wdf660, specIdx!, cal660);
+  assert.equal(resolved.motorStep, targetStep);
+});
+
 

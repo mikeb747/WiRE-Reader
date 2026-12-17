@@ -60,7 +60,7 @@ export interface LoadedCalibrationLinesFile {
   linesFile: CalibrationLinesFile;
 }
 
-export type ExplorerSelectionKind = 'wdf' | 'registry';
+export type ExplorerSelectionKind = 'wdf' | 'registry' | 'calInfo';
 
 interface SidebarProps {
   samples: LoadedSample[];
@@ -69,9 +69,11 @@ interface SidebarProps {
   calLinesFiles?: LoadedCalibrationLinesFile[];
   selectedId: string | null;
   selectedRegistryId: string | null;
+  selectedCalInfoId?: string | null;
   activeSelectionKind: ExplorerSelectionKind;
   onSelectSample: (id: string) => void;
   onSelectRegistryFile: (id: string) => void;
+  onSelectCalInfoFile?: (id: string) => void;
   onToggleSampleVisible: (id: string) => void;
   onToggleFolderVisible: (folderName: string) => void;
   onSetSamplesVisible: (ids: string[], visible: boolean) => void;
@@ -162,9 +164,11 @@ export function Sidebar({
   calLinesFiles = [],
   selectedId,
   selectedRegistryId,
+  selectedCalInfoId = null,
   activeSelectionKind,
   onSelectSample,
   onSelectRegistryFile,
+  onSelectCalInfoFile,
   onToggleSampleVisible,
   onToggleFolderVisible,
   onSetSamplesVisible,
@@ -194,7 +198,9 @@ export function Sidebar({
 
   const active = samples.find((s) => s.id === selectedId) ?? null;
   const activeRegistry = registryFiles.find((r) => r.id === selectedRegistryId) ?? null;
+  const activeCalInfo = calInfoFiles.find((c) => c.id === selectedCalInfoId) ?? null;
   const showRegistrySummary = activeSelectionKind === 'registry' && activeRegistry !== null;
+  const showCalInfoSummary = activeSelectionKind === 'calInfo' && activeCalInfo !== null;
   const summary = active?.wdf.summary ?? null;
   const visibleCount = samples.filter((s) => s.visible).length;
   const allVisible = samples.length > 0 && visibleCount === samples.length;
@@ -590,6 +596,36 @@ export function Sidebar({
       ]
     : [];
 
+  const calInfoSummaryRows: Array<{ label: string; value: string; mono?: boolean }> = activeCalInfo
+    ? [
+        { label: 'File', value: activeCalInfo.fileName, mono: true },
+        { label: 'Laser', value: activeCalInfo.calInfo.laserName ?? '—', mono: true },
+        {
+          label: 'Grating',
+          value: activeCalInfo.calInfo.gratingName ?? `${activeCalInfo.calInfo.grooveDensity} l/mm`,
+        },
+        {
+          label: 'RMS Deviation',
+          value:
+            activeCalInfo.calInfo.rmsDeviation !== null
+              ? `${activeCalInfo.calInfo.rmsDeviation.toFixed(4)} cm⁻¹`
+              : '—',
+          mono: true,
+        },
+        {
+          label: 'Error Points',
+          value: `${activeCalInfo.calInfo.errorRows.length.toLocaleString()} pts (${activeCalInfo.calInfo.uniqueSteps.length} steps)`,
+          mono: true,
+        },
+        {
+          label: 'Focal Length',
+          value: `${activeCalInfo.calInfo.focalLengthMm.toFixed(2)} mm`,
+          mono: true,
+        },
+        { label: 'Date / Time', value: activeCalInfo.calInfo.dateTime ?? '—', mono: true },
+      ]
+    : [];
+
   const renderSampleRow = (sample: LoadedSample) => {
     const isSelected = activeSelectionKind === 'wdf' && sample.id === selectedId;
     const isInMultiSelection = isMultiSelectActive && multiSelectedSet.has(sample.id);
@@ -736,11 +772,13 @@ export function Sidebar({
 
   const renderCalInfoRow = (cal: LoadedCalInfoFile) => {
     const info = cal.calInfo;
+    const isSelected = activeSelectionKind === 'calInfo' && cal.id === selectedCalInfoId;
     const tooltip = [
       cal.fileName,
       info.laserName ? `Laser: ${info.laserName}` : null,
       info.gratingName ? `Grating: ${info.gratingName}` : `${info.grooveDensity} l/mm`,
       info.rmsDeviation !== null ? `RMS: ${info.rmsDeviation} cm⁻¹` : null,
+      `${info.errorRows.length} error pts — Click to open Calibration Error Scatter Plot`,
     ]
       .filter(Boolean)
       .join(' · ');
@@ -748,13 +786,31 @@ export function Sidebar({
     return (
       <div
         key={cal.id}
+        role="option"
+        aria-selected={isSelected}
         data-explorer-calinfo-id={cal.id}
-        className="w-full text-left px-2 py-1 rounded border bg-indigo-50/50 border-indigo-200/80 text-slate-800 select-none"
+        onClick={() => {
+          setMultiSelectedIds([]);
+          onSelectCalInfoFile?.(cal.id);
+        }}
+        className={`w-full text-left px-2 py-1 rounded border transition-colors cursor-pointer select-none ${
+          isSelected
+            ? 'bg-indigo-100/80 border-blue-600 text-slate-900'
+            : 'bg-indigo-50/50 border-indigo-200/80 text-slate-800 hover:bg-indigo-100/60 hover:border-indigo-300'
+        }`}
       >
         <div className="flex items-center justify-between gap-1.5">
           <div className="flex items-center gap-2 min-w-0 flex-1">
-            <Ruler className="w-3.5 h-3.5 text-indigo-600 shrink-0" aria-hidden="true" />
-            <span className="text-xs leading-5 font-medium text-slate-800 truncate" title={tooltip}>
+            <Ruler
+              className={`w-3.5 h-3.5 shrink-0 ${isSelected ? 'text-blue-600' : 'text-indigo-600'}`}
+              aria-hidden="true"
+            />
+            <span
+              className={`text-xs leading-5 truncate ${
+                isSelected ? 'font-semibold text-slate-900' : 'font-medium text-slate-800'
+              }`}
+              title={tooltip}
+            >
               {cal.fileName}
             </span>
           </div>
@@ -1131,6 +1187,10 @@ export function Sidebar({
               <span className="text-[11px] font-mono tabular-nums text-slate-500">
                 {activeRegistry.parsed.stats.sectionCount.toLocaleString()} keys
               </span>
+            ) : showCalInfoSummary && activeCalInfo ? (
+              <span className="text-[11px] font-mono tabular-nums text-slate-500">
+                {activeCalInfo.calInfo.errorRows.length.toLocaleString()} pts
+              </span>
             ) : active ? (
               <span className="text-[11px] font-mono tabular-nums text-slate-500">
                 {active.wdf.blocks.length} blocks
@@ -1143,6 +1203,22 @@ export function Sidebar({
               {showRegistrySummary && activeRegistry ? (
                 <dl className="divide-y divide-slate-100 text-xs">
                   {registrySummaryRows.map((row) => (
+                    <div key={row.label} className="py-1.5 flex items-baseline justify-between gap-3">
+                      <dt className="text-slate-500 shrink-0">{row.label}</dt>
+                      <dd
+                        className={`text-slate-900 text-right truncate ${
+                          row.mono ? 'font-mono tabular-nums text-[11px]' : 'font-medium'
+                        }`}
+                        title={row.value}
+                      >
+                        {row.value}
+                      </dd>
+                    </div>
+                  ))}
+                </dl>
+              ) : showCalInfoSummary && activeCalInfo ? (
+                <dl className="divide-y divide-slate-100 text-xs">
+                  {calInfoSummaryRows.map((row) => (
                     <div key={row.label} className="py-1.5 flex items-baseline justify-between gap-3">
                       <dt className="text-slate-500 shrink-0">{row.label}</dt>
                       <dd

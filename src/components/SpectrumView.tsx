@@ -23,6 +23,7 @@ import {
   convertPixelsWithGratingCal,
   convertXAxis,
   detectPeaks,
+  findSpectrumIndexForMotorStep,
   fitPeakCurve,
   getSpectrum,
   interpolateAxisAtPixel,
@@ -47,6 +48,7 @@ import {
   type WdfPeak,
 } from '../lib/wdf';
 import { stripWdfExtension } from '../lib/format';
+import { CalInfoScatterPlot } from './CalInfoScatterPlot';
 import { DataArithmeticModal } from './DataArithmeticModal';
 import { ScanMapChart, type ActiveIntegrationWindow } from './ScanMapChart';
 import { SpatialMapOverlay } from './SpatialMapOverlay';
@@ -3544,6 +3546,30 @@ export function SpectrumView({
           </div>
         </div>
       )}
+
+      {/* Grating Calibration Error Scatter Plot (Line cm^-1 vs Error cm^-1 for all CalInfo rows) */}
+      {!isFullscreen &&
+        !isMultiOverlay &&
+        isActivePixelAxis &&
+        activeCalInfoFile &&
+        activeCalInfoFile.calInfo.errorRows.length > 0 && (
+          <CalInfoScatterPlot
+            calInfo={activeCalInfoFile.calInfo}
+            fileName={activeCalInfoFile.fileName}
+            activeMotorStep={activeGratingPosition?.motorStep ?? null}
+            onSelectMotorStep={(step) => {
+              const targetIdx = findSpectrumIndexForMotorStep(
+                wdf,
+                activeCalInfoFile.calInfo,
+                step,
+              );
+              if (targetIdx !== null) {
+                setSpectrumIndex(targetIdx);
+              }
+            }}
+            collapsible
+          />
+        )}
 
       {/* 2D Raman Spatial Map + White-Light Optical Overlay */}
       {!isFullscreen && !isMultiOverlay && has2dSpatialMap && (

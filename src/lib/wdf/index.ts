@@ -62,6 +62,7 @@ export {
   type MapColormapDef,
 } from './spatialMap';
 export {
+  decodeCalInfoTextBytes,
   isGratingCalInfoText,
   hasGratingCalInfoSignature,
   parseGratingCalInfo,
@@ -72,6 +73,8 @@ export {
   resolveSpectrumGratingPosition,
   convertPixelsWithGratingCal,
   matchCalInfoToWdf,
+  computeCalInfoErrorScatterStats,
+  findSpectrumIndexForMotorStep,
   isCalibrationLinesText,
   hasCalibrationLinesSignature,
   parseCalibrationLines,
@@ -79,6 +82,7 @@ export {
   matchLinesFileToWdf,
   type GratingCalErrorRow,
   type GratingCalInfo,
+  type CalInfoErrorScatterStats,
   type SpectrumGratingPosition,
   type GratingCalCandidate,
   type CalibrationLineEntry,
