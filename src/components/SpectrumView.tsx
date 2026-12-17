@@ -2644,112 +2644,6 @@ export function SpectrumView({
               </div>
             </div>
 
-            {/* Calibration Parameter Source Selector (5 sources) */}
-            <div
-              className={`mt-1.5 pt-1.5 border-t flex flex-wrap items-center gap-x-2.5 gap-y-1.5 ${
-                activeCalInfoFile ? 'border-indigo-200/70' : 'border-amber-200/80'
-              }`}
-            >
-              <span className="text-[11px] font-semibold text-slate-700 whitespace-nowrap">
-                Parameters:
-              </span>
-              <div
-                role="group"
-                aria-label="Calibration parameter source"
-                data-testid="cal-param-source-selector"
-                className="inline-flex flex-wrap items-center rounded border border-indigo-200/90 bg-white overflow-hidden divide-x divide-indigo-100"
-              >
-                {(
-                  [
-                    {
-                      id: 'calInfo',
-                      label: 'CalInfo.txt',
-                      available: Boolean(uploadedCalInfoFile),
-                      tooltip: uploadedCalInfoFile
-                        ? `Use parameters saved in ${uploadedCalInfoFile.fileName}`
-                        : 'Load a *_CalInfo.txt file to enable',
-                    },
-                    {
-                      id: 'registry',
-                      label: 'Latest .reg',
-                      available: Boolean(registryCalInfo),
-                      tooltip: latestRegistryCandidate
-                        ? `Use grating calibration parameters from ${latestRegistryCandidate.fileName}`
-                        : 'Load a Renishaw .reg / .rrg file with grating calibration parameters to enable',
-                    },
-                    {
-                      id: 'wdf',
-                      label: '.wdf File',
-                      available: Boolean(embeddedWdfCalInfo),
-                      tooltip: embeddedWdfCalInfo
-                        ? 'Use calibration parameters embedded inside this .wdf file (WARA + XCAL)'
-                        : 'This .wdf file has no embedded WARA + XCAL calibration parameters',
-                    },
-                    {
-                      id: 'scansUnweighted',
-                      label: 'Scans + .lns (Unweighted)',
-                      available: Boolean(activeCalLinesFile),
-                      tooltip: activeCalLinesFile
-                        ? `Fit unweighted cm⁻¹ least-squares model from scan peaks + ${activeCalLinesFile.fileName}`
-                        : 'Load a matching .lns file to fit from GratingCalData scans',
-                    },
-                    {
-                      id: 'scansWeighted',
-                      label: 'Scans + .lns (Weighted)',
-                      available: Boolean(activeCalLinesFile),
-                      tooltip: activeCalLinesFile
-                        ? `Fit band-count & dispersion-weighted model (1 / [N_band · (cm⁻¹/px)²]) from scan peaks + ${activeCalLinesFile.fileName}`
-                        : 'Load a matching .lns file to fit weighted model from GratingCalData scans',
-                    },
-                  ] as const
-                ).map((opt) => {
-                  const isActive = effectiveCalParamSource === opt.id;
-                  return (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      data-testid={`cal-source-${opt.id}`}
-                      aria-pressed={isActive}
-                      disabled={!opt.available}
-                      title={opt.tooltip}
-                      onClick={() =>
-                        setCalParamSourceBySample((prev) => ({
-                          ...prev,
-                          [activeSampleId]: opt.id,
-                        }))
-                      }
-                      className={`px-2 py-1 text-[11px] font-medium whitespace-nowrap transition-colors ${
-                        !opt.available
-                          ? 'text-slate-400 bg-slate-50/70 cursor-not-allowed'
-                          : isActive
-                            ? 'bg-indigo-600 text-white cursor-pointer'
-                            : 'text-slate-700 hover:bg-indigo-50 hover:text-indigo-900 cursor-pointer'
-                      }`}
-                    >
-                      {opt.label}
-                    </button>
-                  );
-                })}
-              </div>
-
-              {activeScansFitResult.error ? (
-                <span
-                  data-testid="cal-source-error"
-                  className="font-mono text-[11px] text-rose-700"
-                >
-                  {activeScansFitResult.error}
-                </span>
-              ) : activeCalInfoFile?.calInfo.sourceDetail ? (
-                <span
-                  data-testid="cal-source-detail"
-                  className="font-mono text-[11px] text-slate-600 truncate max-w-[460px]"
-                  title={activeCalInfoFile.calInfo.sourceDetail}
-                >
-                  {activeCalInfoFile.calInfo.sourceDetail}
-                </span>
-              ) : null}
-            </div>
-
             {activeCalLinesFile && (
               <div
                 data-testid="cal-lines-row"
@@ -4005,6 +3899,138 @@ export function SpectrumView({
               className="w-full accent-blue-600"
             />
           </div>
+        </div>
+      )}
+
+      {/* Calibration Parameter Source Selector (positioned below Spectrum Index and directly above Calibration Error Scatter Plot) */}
+      {!isFullscreen && !isMultiOverlay && isActivePixelAxis && (
+        <div
+          data-testid="cal-param-source-bar"
+          className="bg-white border border-slate-200 rounded px-4 py-2 space-y-1 text-xs"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5 min-w-0">
+              <span className="text-[11px] font-semibold text-slate-700 whitespace-nowrap">
+                Calibration Parameters:
+              </span>
+              <div
+                role="group"
+                aria-label="Calibration parameter source"
+                data-testid="cal-param-source-selector"
+                className="inline-flex flex-wrap items-center rounded border border-indigo-200/90 bg-white overflow-hidden divide-x divide-indigo-100"
+              >
+                {(
+                  [
+                    {
+                      id: 'calInfo',
+                      label: 'CalInfo.txt',
+                      available: Boolean(uploadedCalInfoFile),
+                      tooltip: uploadedCalInfoFile
+                        ? `Use parameters saved in ${uploadedCalInfoFile.fileName}`
+                        : 'Load a *_CalInfo.txt file to enable',
+                    },
+                    {
+                      id: 'registry',
+                      label: 'Latest .reg',
+                      available: Boolean(registryCalInfo),
+                      tooltip: latestRegistryCandidate
+                        ? `Use grating calibration parameters from ${latestRegistryCandidate.fileName}`
+                        : 'Load a Renishaw .reg / .rrg file with grating calibration parameters to enable',
+                    },
+                    {
+                      id: 'wdf',
+                      label: '.wdf File',
+                      available: Boolean(embeddedWdfCalInfo),
+                      tooltip: embeddedWdfCalInfo
+                        ? 'Use calibration parameters embedded inside this .wdf file (WARA + XCAL)'
+                        : 'This .wdf file has no embedded WARA + XCAL calibration parameters',
+                    },
+                    {
+                      id: 'scansUnweighted',
+                      label: 'Scans + .lns (Unweighted)',
+                      available: Boolean(activeCalLinesFile),
+                      tooltip: activeCalLinesFile
+                        ? `Fit unweighted cm⁻¹ least-squares model from scan peaks + ${activeCalLinesFile.fileName}`
+                        : 'Load a matching .lns file to fit from GratingCalData scans',
+                    },
+                    {
+                      id: 'scansWeighted',
+                      label: 'Scans + .lns (Weighted)',
+                      available: Boolean(activeCalLinesFile),
+                      tooltip: activeCalLinesFile
+                        ? `Fit band-count & dispersion-weighted model (1 / [N_band · (cm⁻¹/px)²]) from scan peaks + ${activeCalLinesFile.fileName}`
+                        : 'Load a matching .lns file to fit weighted model from GratingCalData scans',
+                    },
+                  ] as const
+                ).map((opt) => {
+                  const isActive = effectiveCalParamSource === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      data-testid={`cal-source-${opt.id}`}
+                      aria-pressed={isActive}
+                      disabled={!opt.available}
+                      title={opt.tooltip}
+                      onClick={() =>
+                        setCalParamSourceBySample((prev) => ({
+                          ...prev,
+                          [activeSampleId]: opt.id,
+                        }))
+                      }
+                      className={`px-2.5 py-1 text-[11px] font-medium whitespace-nowrap transition-colors ${
+                        !opt.available
+                          ? 'text-slate-400 bg-slate-50/70 cursor-not-allowed'
+                          : isActive
+                            ? 'bg-indigo-600 text-white cursor-pointer'
+                            : 'text-slate-700 hover:bg-indigo-50 hover:text-indigo-900 cursor-pointer'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {activeCalInfoFile?.calInfo.rmsDeviation !== null &&
+              activeCalInfoFile?.calInfo.rmsDeviation !== undefined && (
+                <span
+                  data-testid="cal-param-bar-rms"
+                  className="font-mono text-[11px] tabular-nums text-slate-700 whitespace-nowrap shrink-0"
+                >
+                  RMS{' '}
+                  <strong className="font-semibold text-slate-900">
+                    {activeCalInfoFile.calInfo.rmsDeviation.toFixed(4)} cm⁻¹
+                  </strong>
+                  {activeCalInfoFile.calInfo.weightedRmsDeviation != null && (
+                    <>
+                      {' · W-RMS '}
+                      <strong className="font-semibold text-violet-800">
+                        {activeCalInfoFile.calInfo.weightedRmsDeviation.toFixed(4)} cm⁻¹
+                      </strong>
+                    </>
+                  )}
+                </span>
+              )}
+          </div>
+
+          {activeScansFitResult.error ? (
+            <div
+              data-testid="cal-source-error"
+              className="font-mono text-[11px] text-rose-700"
+            >
+              {activeScansFitResult.error}
+            </div>
+          ) : activeCalInfoFile?.calInfo.sourceDetail ? (
+            <div
+              data-testid="cal-source-detail"
+              className="font-mono text-[11px] text-slate-500 truncate"
+              title={activeCalInfoFile.calInfo.sourceDetail}
+            >
+              {activeCalInfoFile.calInfo.sourceDetail}
+            </div>
+          ) : null}
         </div>
       )}
 

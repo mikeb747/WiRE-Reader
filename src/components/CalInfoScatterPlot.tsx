@@ -1,7 +1,10 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { ArrowLeft, ChevronDown, ChevronRight, Download, RotateCcw, Ruler, SlidersHorizontal } from 'lucide-react';
 import {
   computeCalInfoErrorScatterStats,
+  computeXPositionDensityProfile,
+  lookupXDensityAt,
+  mapRelativeDensityToColor,
   resolveCalibrationLaserWavenumber,
   type BuiltCalInfoMethod,
   type GratingCalErrorRow,
@@ -93,12 +96,18 @@ export function CalInfoScatterPlot({
 }: CalInfoScatterPlotProps) {
   const [collapsed, setCollapsed] = useState(defaultCollapsed);
   const [showParams, setShowParams] = useState(standalone);
+  const [showXDensity, setShowXDensity] = useState(true);
   const [xAxisUnit, setXAxisUnit] = useState<ScatterXAxisUnit>('wavenumber');
   const [zoomRange, setZoomRange] = useState<[number, number] | null>(null);
   const [dragStartSvgX, setDragStartSvgX] = useState<number | null>(null);
   const [dragCurrSvgX, setDragCurrSvgX] = useState<number | null>(null);
   const [hoveredRow, setHoveredRow] = useState<GratingCalErrorRow | null>(null);
+  const [hoveredPlotX, setHoveredPlotX] = useState<number | null>(null);
   const [chartWidth, setChartWidth] = useState(DEFAULT_WIDTH);
+
+  const svgUid = useId().replace(/:/g, '');
+  const clipPathId = `calinfo-scatter-clip-${svgUid}`;
+  const densityGradientId = `calinfo-xdensity-grad-${svgUid}`;
 
   const plotContainerRef = useRef<HTMLDivElement | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
@@ -134,6 +143,7 @@ export function CalInfoScatterPlot({
   useEffect(() => {
     setZoomRange(null);
     setHoveredRow(null);
+    setHoveredPlotX(null);
     setDragStartSvgX(null);
     setDragCurrSvgX(null);
   }, [calInfo, fileName, effectiveXAxisUnit]);
@@ -181,6 +191,30 @@ export function CalInfoScatterPlot({
       yMax: rawYMax + yPad,
     };
   }, [stats, effectiveXAxisUnit, resolvedLaser]);
+
+  // Rolling 10%-window unique-X density profile computed strictly over the full calibration X-axis range
+  // (independent of Y values, point multiplicity, zoom window, and mouse movement)
+  const densityProfile = useMemo(() => {
+    if (calInfo.errorRows.length === 0) {
+      return computeXPositionDensityProfile([], fullDomain.xMin, fullDomain.xMax);
+    }
+    const xValues = calInfo.errorRows.map((row) =>
+      effectiveXAxisUnit === 'ramanShift' && resolvedLaser
+        ? resolvedLaser.wavenumberCm1 - row.lineCm1
+        : row.lineCm1,
+    );
+    return computeXPositionDensityProfile(xValues, fullDomain.xMin, fullDomain.xMax);
+  }, [calInfo.errorRows, fullDomain.xMin, fullDomain.xMax, effectiveXAxisUnit, resolvedLaser]);
+
+  const heatmapGradientStops = useMemo(() => {
+    if (!densityProfile.enabled) return [];
+    return densityProfile.samples.map((s) => ({
+      offsetPct: (s.fraction * 100).toFixed(2),
+      color: mapRelativeDensityToColor(s.relativeDensity).color,
+    }));
+  }, [densityProfile]);
+
+  const isHeatmapActive = showXDensity && densityProfile.enabled && heatmapGradientStops.length > 0;
 
   const visibleRows = useMemo(() => {
     if (!zoomRange) return calInfo.errorRows;
@@ -328,6 +362,16 @@ export function CalInfoScatterPlot({
       return;
     }
     setHoveredRow(findNearestPoint(coords.x, coords.y));
+    if (
+      coords.x >= marginLeft &&
+      coords.x <= marginLeft + plotW &&
+      coords.y >= MARGIN_TOP &&
+      coords.y <= MARGIN_TOP + plotH
+    ) {
+      setHoveredPlotX(invX(coords.x));
+    } else {
+      setHoveredPlotX(null);
+    }
   };
 
   const handlePointerDown = (e: React.PointerEvent<SVGSVGElement>) => {
@@ -380,6 +424,11 @@ export function CalInfoScatterPlot({
   const hoveredSvg = hoveredRow
     ? { x: mapX(getRowX(hoveredRow)), y: mapY(hoveredRow.errorCm1) }
     : null;
+
+  const hoveredDensity =
+    isHeatmapActive && hoveredPlotX !== null
+      ? lookupXDensityAt(densityProfile, hoveredPlotX)
+      : null;
 
   const wrapperClass = standalone ? 'p-4 lg:p-6 space-y-4 max-w-6xl mx-auto' : '';
 
@@ -521,6 +570,31 @@ export function CalInfoScatterPlot({
                 Raman Shift
               </button>
             </div>
+
+            <label
+              className={`inline-flex items-center gap-1.5 px-2 py-1 rounded border text-[11px] font-medium select-none whitespace-nowrap transition-colors ${
+                !densityProfile.enabled
+                  ? 'bg-slate-50 border-slate-200 text-slate-400 cursor-not-allowed'
+                  : showXDensity
+                    ? 'bg-sky-50/70 border-sky-300 text-slate-800 cursor-pointer'
+                    : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50 cursor-pointer'
+              }`}
+              title={
+                densityProfile.enabled
+                  ? 'Show subtle background heatmap of unique calibration X-position density (10% rolling window)'
+                  : 'Requires at least 2 unique calibration X positions to calculate X-axis density'
+              }
+            >
+              <input
+                type="checkbox"
+                data-testid="toggle-x-density"
+                checked={showXDensity && densityProfile.enabled}
+                disabled={!densityProfile.enabled}
+                onChange={(e) => setShowXDensity(e.target.checked)}
+                className="accent-indigo-600 rounded-xs cursor-pointer disabled:cursor-not-allowed"
+              />
+              <span>Show X Density</span>
+            </label>
 
             <button
               type="button"
@@ -754,21 +828,91 @@ export function CalInfoScatterPlot({
                           <span className="text-slate-800">{hoveredRow.step.toLocaleString()}</span>
                         </span>
                       </>
-                    ) : (
+                    ) : hoveredDensity ? null : (
                       <span className="text-slate-500 font-sans">
                         Hover any point for exact {effectiveXAxisUnit === 'ramanShift' ? 'Shift' : 'Band'} / Error / Pixel / Step · Drag horizontally to zoom X range
                         {onSelectMotorStep ? ' · Click a point to jump to that step' : ''}
                       </span>
                     )}
+
+                    {hoveredDensity && (
+                      <span
+                        data-testid="calinfo-density-hover"
+                        className={`inline-flex items-center gap-1.5 text-[11px] ${
+                          hoveredRow ? 'pl-3 border-l border-slate-300' : ''
+                        }`}
+                      >
+                        <span className="text-slate-500 font-sans">X Density</span>
+                        <span className="text-slate-600">
+                          [{Math.round(hoveredDensity.windowStart).toLocaleString()}–
+                          {Math.round(hoveredDensity.windowEnd).toLocaleString()} cm⁻¹]:
+                        </span>
+                        <strong className="font-semibold text-slate-900">
+                          {hoveredDensity.uniqueCount} unique
+                        </strong>
+                        <span className="text-slate-500">
+                          / {densityProfile.expectedAverage.toFixed(1)} avg
+                        </span>
+                        <strong
+                          className={`font-semibold ${
+                            hoveredDensity.relativeDensity < 0.85
+                              ? 'text-blue-700'
+                              : hoveredDensity.relativeDensity > 1.15
+                                ? 'text-rose-700'
+                                : 'text-slate-700'
+                          }`}
+                        >
+                          ({Math.round(hoveredDensity.relativePercent)}%)
+                        </strong>
+                      </span>
+                    )}
                   </div>
 
-                  <div className="flex items-center gap-3 text-[11px] font-mono text-slate-600 shrink-0">
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-mono text-slate-600 shrink-0">
                     {effectiveXAxisUnit === 'ramanShift' && resolvedLaser && (
                       <span
                         data-testid="calinfo-scatter-laser-badge"
                         className="text-indigo-700 font-medium tabular-nums"
                       >
                         Laser {Number(resolvedLaser.wavelengthNm.toFixed(2))} nm ({resolvedLaser.wavenumberCm1.toFixed(1)} cm⁻¹)
+                      </span>
+                    )}
+                    {isHeatmapActive && (
+                      <span
+                        data-testid="calinfo-xdensity-legend"
+                        className="inline-flex items-center gap-1.5 font-sans text-[11px] text-slate-600"
+                        title={`10% rolling window (${Math.round(densityProfile.windowWidth)} cm⁻¹) across ${densityProfile.totalUniqueCount} unique X positions (avg ${densityProfile.expectedAverage.toFixed(1)}/window)`}
+                      >
+                        <span className="inline-flex items-center gap-1">
+                          <span
+                            className="inline-block w-2.5 h-2.5 rounded-xs border border-blue-300/80"
+                            style={{ backgroundColor: mapRelativeDensityToColor(0).color }}
+                            aria-hidden="true"
+                          />
+                          <span>Below avg</span>
+                        </span>
+                        <span
+                          className="inline-block w-10 h-2 rounded-xs border border-slate-200"
+                          style={{
+                            background: `linear-gradient(to right, ${mapRelativeDensityToColor(0).color}, rgb(255, 255, 255), ${mapRelativeDensityToColor(2.2).color})`,
+                          }}
+                          aria-hidden="true"
+                        />
+                        <span className="inline-flex items-center gap-1">
+                          <span
+                            className="inline-block w-2.5 h-2.5 rounded-xs border border-slate-300 bg-white"
+                            aria-hidden="true"
+                          />
+                          <span>Avg</span>
+                        </span>
+                        <span className="inline-flex items-center gap-1">
+                          <span
+                            className="inline-block w-2.5 h-2.5 rounded-xs border border-rose-300/80"
+                            style={{ backgroundColor: mapRelativeDensityToColor(2.2).color }}
+                            aria-hidden="true"
+                          />
+                          <span>Above avg</span>
+                        </span>
                       </span>
                     )}
                     <span className="inline-flex items-center gap-1">
@@ -820,6 +964,7 @@ export function CalInfoScatterPlot({
                       onPointerUp={handlePointerUp}
                       onPointerLeave={() => {
                         setHoveredRow(null);
+                        setHoveredPlotX(null);
                         if (dragStartSvgX !== null) {
                           setDragStartSvgX(null);
                           setDragCurrSvgX(null);
@@ -827,21 +972,51 @@ export function CalInfoScatterPlot({
                       }}
                     >
                       <defs>
-                        <clipPath id="calinfo-scatter-clip">
+                        <clipPath id={clipPathId}>
                           <rect x={marginLeft} y={MARGIN_TOP} width={plotW} height={plotH} />
                         </clipPath>
+                        {isHeatmapActive && (
+                          <linearGradient
+                            id={densityGradientId}
+                            gradientUnits="userSpaceOnUse"
+                            x1={mapX(densityProfile.domainMin)}
+                            y1="0"
+                            x2={mapX(densityProfile.domainMax)}
+                            y2="0"
+                          >
+                            {heatmapGradientStops.map((stop, idx) => (
+                              <stop
+                                key={idx}
+                                offset={`${stop.offsetPct}%`}
+                                stopColor={stop.color}
+                              />
+                            ))}
+                          </linearGradient>
+                        )}
                       </defs>
 
-                      {/* Crisp white plot background & frame */}
+                      {/* Crisp white plot background */}
                       <rect
                         x={marginLeft}
                         y={MARGIN_TOP}
                         width={plotW}
                         height={plotH}
                         fill="#FFFFFF"
-                        stroke="#CBD5E1"
-                        strokeWidth="1"
                       />
+
+                      {/* X-Axis Unique-Position Density Background Heatmap (clipped to plotting area, behind gridlines & points) */}
+                      {isHeatmapActive && (
+                        <g clipPath={`url(#${clipPathId})`}>
+                          <rect
+                            data-testid="calinfo-xdensity-heatmap"
+                            x={marginLeft}
+                            y={MARGIN_TOP}
+                            width={plotW}
+                            height={plotH}
+                            fill={`url(#${densityGradientId})`}
+                          />
+                        </g>
+                      )}
 
                       {/* Subtle Horizontal Gridlines + Y-axis ticks */}
                       {yTicks.map((tick) => {
@@ -854,7 +1029,8 @@ export function CalInfoScatterPlot({
                               y1={y}
                               x2={marginLeft + plotW}
                               y2={y}
-                              stroke="#F1F5F9"
+                              stroke={isHeatmapActive ? '#CBD5E1' : '#F1F5F9'}
+                              strokeOpacity={isHeatmapActive ? 0.5 : 1}
                               strokeWidth="1"
                             />
                             <line
@@ -890,7 +1066,8 @@ export function CalInfoScatterPlot({
                               y1={MARGIN_TOP}
                               x2={x}
                               y2={MARGIN_TOP + plotH}
-                              stroke="#F1F5F9"
+                              stroke={isHeatmapActive ? '#CBD5E1' : '#F1F5F9'}
+                              strokeOpacity={isHeatmapActive ? 0.5 : 1}
                               strokeWidth="1"
                             />
                             <line
@@ -915,7 +1092,18 @@ export function CalInfoScatterPlot({
                         );
                       })}
 
-                      <g clipPath="url(#calinfo-scatter-clip)">
+                      {/* Crisp plot frame drawn over heatmap & gridlines */}
+                      <rect
+                        x={marginLeft}
+                        y={MARGIN_TOP}
+                        width={plotW}
+                        height={plotH}
+                        fill="none"
+                        stroke="#CBD5E1"
+                        strokeWidth="1"
+                      />
+
+                      <g clipPath={`url(#${clipPathId})`}>
                         {/* ±RMS subtle dashed guide lines */}
                         {plusRmsY !== null &&
                           plusRmsY >= MARGIN_TOP + 6 &&

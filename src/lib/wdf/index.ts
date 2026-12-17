@@ -106,6 +106,16 @@ export {
   type CalibrationLineDetectionStatus,
   type ProjectedCalibrationLine,
 } from './gratingCal';
+export {
+  extractUniqueSortedXPositions,
+  computeXPositionDensityProfile,
+  lookupXDensityAt,
+  mapRelativeDensityToColor,
+  type XDensitySample,
+  type XDensityProfile,
+  type XDensityColorStop,
+} from './xDensity';
+
 
 
 
