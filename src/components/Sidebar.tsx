@@ -17,7 +17,7 @@ import {
 } from 'lucide-react';
 import { stripWdfExtension } from '../lib/format';
 import { findMostRecentRrgIds } from '../lib/registryBackup';
-import type { CalibrationLinesFile, GratingCalInfo, WdfFile } from '../lib/wdf';
+import type { BuiltCalInfoMethod, CalibrationLinesFile, GratingCalInfo, WdfFile } from '../lib/wdf';
 import type { ParsedRegistry, RegistryAnalysisSummary } from '../registry';
 import { TRACE_COLOR_PALETTE, TraceColorPicker } from './TraceColorPicker';
 
@@ -50,6 +50,9 @@ export interface LoadedCalInfoFile {
   folderName: string | null;
   sourceLabel: string;
   calInfo: GratingCalInfo;
+  isBuilt?: boolean;
+  buildMethod?: BuiltCalInfoMethod;
+  sourceWdfId?: string;
 }
 
 export interface LoadedCalibrationLinesFile {
@@ -775,9 +778,14 @@ export function Sidebar({
     const isSelected = activeSelectionKind === 'calInfo' && cal.id === selectedCalInfoId;
     const tooltip = [
       cal.fileName,
+      cal.isBuilt
+        ? cal.buildMethod === 'scansAndLines'
+          ? 'Built from GratingCalData scans + .lns'
+          : 'Built from embedded WDF calibration'
+        : null,
       info.laserName ? `Laser: ${info.laserName}` : null,
       info.gratingName ? `Grating: ${info.gratingName}` : `${info.grooveDensity} l/mm`,
-      info.rmsDeviation !== null ? `RMS: ${info.rmsDeviation} cm⁻¹` : null,
+      info.rmsDeviation !== null ? `RMS: ${info.rmsDeviation.toFixed(4)} cm⁻¹` : null,
       `${info.errorRows.length} error pts — Click to open Calibration Error Scatter Plot`,
     ]
       .filter(Boolean)
@@ -789,6 +797,7 @@ export function Sidebar({
         role="option"
         aria-selected={isSelected}
         data-explorer-calinfo-id={cal.id}
+        data-built-calinfo={cal.isBuilt ? 'true' : undefined}
         onClick={() => {
           setMultiSelectedIds([]);
           onSelectCalInfoFile?.(cal.id);
@@ -816,8 +825,21 @@ export function Sidebar({
           </div>
 
           <div className="flex items-center gap-1 shrink-0">
-            <span className="font-mono text-[10px] font-medium border px-1 rounded-xs text-indigo-700 border-indigo-200 bg-white">
-              CAL
+            <span
+              title={
+                cal.isBuilt
+                  ? cal.buildMethod === 'scansAndLines'
+                    ? 'CalInfo built from GratingCalData scans + .lns'
+                    : 'CalInfo built from GratingCalData WDF'
+                  : 'Loaded CalInfo.txt'
+              }
+              className={`font-mono text-[10px] font-medium border px-1 rounded-xs ${
+                cal.isBuilt
+                  ? 'text-teal-800 border-teal-300 bg-teal-50'
+                  : 'text-indigo-700 border-indigo-200 bg-white'
+              }`}
+            >
+              {cal.isBuilt ? 'BUILT' : 'CAL'}
             </span>
             {onUnloadCalInfoFile && (
               <button

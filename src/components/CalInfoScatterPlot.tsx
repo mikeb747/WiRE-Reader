@@ -1,14 +1,22 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowLeft, ChevronDown, ChevronRight, RotateCcw, Ruler, SlidersHorizontal } from 'lucide-react';
+import { ArrowLeft, ChevronDown, ChevronRight, Download, RotateCcw, Ruler, SlidersHorizontal } from 'lucide-react';
 import {
   computeCalInfoErrorScatterStats,
+  resolveCalibrationLaserWavenumber,
+  type BuiltCalInfoMethod,
   type GratingCalErrorRow,
   type GratingCalInfo,
 } from '../lib/wdf';
 
+export type ScatterXAxisUnit = 'wavenumber' | 'ramanShift';
+
 interface CalInfoScatterPlotProps {
   calInfo: GratingCalInfo;
   fileName: string;
+  /** Excitation laser wavenumber (cm^-1) resolved from the WDF filename / header for Raman Shift X-axis */
+  laserWavenumberCm1?: number | null;
+  /** Excitation laser wavelength (nm) corresponding to laserWavenumberCm1 */
+  laserWavelengthNm?: number | null;
   /** Active grating motor step when embedded alongside a GratingCalData spectrum */
   activeMotorStep?: number | null;
   /** Jump callback when the user clicks a point on the scatter plot */
@@ -20,6 +28,11 @@ interface CalInfoScatterPlotProps {
   /** Allow collapsing when embedded below the spectrum chart */
   collapsible?: boolean;
   defaultCollapsed?: boolean;
+  /** True when synthesized from GratingCalData WDF / .lns rather than uploaded */
+  isBuilt?: boolean;
+  buildMethod?: BuiltCalInfoMethod;
+  /** Export the active CalInfo as a downloadable Renishaw *_CalInfo.txt file */
+  onDownloadCalInfo?: () => void;
 }
 
 const DEFAULT_WIDTH = 960;
@@ -66,15 +79,21 @@ function formatSignedError(val: number): string {
 export function CalInfoScatterPlot({
   calInfo,
   fileName,
+  laserWavenumberCm1 = null,
+  laserWavelengthNm = null,
   activeMotorStep = null,
   onSelectMotorStep,
   standalone = false,
   onBackToSpectrum,
   collapsible = false,
   defaultCollapsed = false,
+  isBuilt = false,
+  buildMethod,
+  onDownloadCalInfo,
 }: CalInfoScatterPlotProps) {
   const [collapsed, setCollapsed] = useState(defaultCollapsed);
   const [showParams, setShowParams] = useState(standalone);
+  const [xAxisUnit, setXAxisUnit] = useState<ScatterXAxisUnit>('wavenumber');
   const [zoomRange, setZoomRange] = useState<[number, number] | null>(null);
   const [dragStartSvgX, setDragStartSvgX] = useState<number | null>(null);
   const [dragCurrSvgX, setDragCurrSvgX] = useState<number | null>(null);
@@ -84,13 +103,40 @@ export function CalInfoScatterPlot({
   const plotContainerRef = useRef<HTMLDivElement | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
 
-  // Reset zoom & hover when switching CalInfo files
+  const resolvedLaser = useMemo(() => {
+    if (laserWavenumberCm1 !== null && Number.isFinite(laserWavenumberCm1) && laserWavenumberCm1 > 0) {
+      return {
+        wavenumberCm1: laserWavenumberCm1,
+        wavelengthNm:
+          laserWavelengthNm !== null && Number.isFinite(laserWavelengthNm) && laserWavelengthNm > 0
+            ? laserWavelengthNm
+            : 1e7 / laserWavenumberCm1,
+      };
+    }
+    const fallback = resolveCalibrationLaserWavenumber({
+      calInfo,
+      calInfoFileName: fileName,
+    });
+    return fallback
+      ? { wavenumberCm1: fallback.wavenumberCm1, wavelengthNm: fallback.wavelengthNm }
+      : null;
+  }, [laserWavenumberCm1, laserWavelengthNm, calInfo, fileName]);
+
+  const effectiveXAxisUnit: ScatterXAxisUnit =
+    xAxisUnit === 'ramanShift' && resolvedLaser ? 'ramanShift' : 'wavenumber';
+
+  const getRowX = (row: GratingCalErrorRow): number =>
+    effectiveXAxisUnit === 'ramanShift' && resolvedLaser
+      ? resolvedLaser.wavenumberCm1 - row.lineCm1
+      : row.lineCm1;
+
+  // Reset zoom & hover when switching CalInfo files or X-axis units
   useEffect(() => {
     setZoomRange(null);
     setHoveredRow(null);
     setDragStartSvgX(null);
     setDragCurrSvgX(null);
-  }, [calInfo, fileName]);
+  }, [calInfo, fileName, effectiveXAxisUnit]);
 
   useEffect(() => {
     const el = plotContainerRef.current;
@@ -109,30 +155,44 @@ export function CalInfoScatterPlot({
 
   const chartHeight = standalone ? 420 : 310;
 
-  // Full X/Y domain across all points in CalInfo.txt
+  // Full X/Y domain across all points in CalInfo.txt in the active X-axis unit
   const fullDomain = useMemo(() => {
     if (!stats) {
       return { xMin: 0, xMax: 1, yMin: -1, yMax: 1 };
     }
-    const xSpan = Math.max(10, stats.maxLineCm1 - stats.minLineCm1);
+    let minX = stats.minLineCm1;
+    let maxX = stats.maxLineCm1;
+    if (effectiveXAxisUnit === 'ramanShift' && resolvedLaser) {
+      const s1 = resolvedLaser.wavenumberCm1 - stats.maxLineCm1;
+      const s2 = resolvedLaser.wavenumberCm1 - stats.minLineCm1;
+      minX = Math.min(s1, s2);
+      maxX = Math.max(s1, s2);
+    }
+    const xSpan = Math.max(10, maxX - minX);
     const xPad = xSpan * 0.04;
     const rawYMin = Math.min(0, stats.minErrorCm1);
     const rawYMax = Math.max(0, stats.maxErrorCm1);
     const ySpan = Math.max(0.05, rawYMax - rawYMin);
     const yPad = ySpan * 0.14;
     return {
-      xMin: stats.minLineCm1 - xPad,
-      xMax: stats.maxLineCm1 + xPad,
+      xMin: minX - xPad,
+      xMax: maxX + xPad,
       yMin: rawYMin - yPad,
       yMax: rawYMax + yPad,
     };
-  }, [stats]);
+  }, [stats, effectiveXAxisUnit, resolvedLaser]);
 
   const visibleRows = useMemo(() => {
     if (!zoomRange) return calInfo.errorRows;
     const [zMin, zMax] = zoomRange;
-    return calInfo.errorRows.filter((r) => r.lineCm1 >= zMin && r.lineCm1 <= zMax);
-  }, [calInfo.errorRows, zoomRange]);
+    return calInfo.errorRows.filter((r) => {
+      const x =
+        effectiveXAxisUnit === 'ramanShift' && resolvedLaser
+          ? resolvedLaser.wavenumberCm1 - r.lineCm1
+          : r.lineCm1;
+      return x >= zMin && x <= zMax;
+    });
+  }, [calInfo.errorRows, zoomRange, effectiveXAxisUnit, resolvedLaser]);
 
   const viewDomain = useMemo(() => {
     if (!zoomRange) return fullDomain;
@@ -199,7 +259,7 @@ export function CalInfoScatterPlot({
     const arm = 3.2;
 
     for (const row of visibleRows) {
-      const sx = mapX(row.lineCm1);
+      const sx = mapX(getRowX(row));
       const sy = mapY(row.errorCm1);
       if (!Number.isFinite(sx) || !Number.isFinite(sy)) continue;
 
@@ -223,7 +283,7 @@ export function CalInfoScatterPlot({
       baseCrossPath: parts.join(''),
       activeStepPoints: activePts,
     };
-  }, [visibleRows, activeMotorStep, viewDomain, plotW, plotH, marginLeft]);
+  }, [visibleRows, activeMotorStep, viewDomain, plotW, plotH, marginLeft, effectiveXAxisUnit, resolvedLaser]);
 
   const getSvgCoords = (e: React.PointerEvent<SVGSVGElement>): { x: number; y: number } | null => {
     const svg = svgRef.current;
@@ -248,7 +308,7 @@ export function CalInfoScatterPlot({
     let best: GratingCalErrorRow | null = null;
     let bestDistSq = 28 * 28; // 28px magnetic hover radius
     for (const row of visibleRows) {
-      const dx = mapX(row.lineCm1) - svgX;
+      const dx = mapX(getRowX(row)) - svgX;
       const dy = mapY(row.errorCm1) - svgY;
       const d2 = dx * dx + dy * dy;
       if (d2 < bestDistSq) {
@@ -318,7 +378,7 @@ export function CalInfoScatterPlot({
   const minusRmsY = rmsValue !== null ? mapY(-rmsValue) : null;
 
   const hoveredSvg = hoveredRow
-    ? { x: mapX(hoveredRow.lineCm1), y: mapY(hoveredRow.errorCm1) }
+    ? { x: mapX(getRowX(hoveredRow)), y: mapY(hoveredRow.errorCm1) }
     : null;
 
   const wrapperClass = standalone ? 'p-4 lg:p-6 space-y-4 max-w-6xl mx-auto' : '';
@@ -360,6 +420,19 @@ export function CalInfoScatterPlot({
             >
               {fileName}
             </span>
+            {isBuilt && (
+              <span
+                data-testid="calinfo-scatter-built-tag"
+                title={
+                  buildMethod === 'scansAndLines'
+                    ? 'CalInfo fitted from GratingCalData scans and .lns expected peak positions'
+                    : 'CalInfo reconstructed from embedded GratingCalData WDF calibration data'
+                }
+                className="font-mono text-[10px] font-semibold uppercase tracking-wide px-1.5 py-0.5 rounded border border-teal-300 bg-teal-50 text-teal-800 whitespace-nowrap"
+              >
+                {buildMethod === 'scansAndLines' ? 'Built · Scans + .lns' : 'Built · WDF'}
+              </span>
+            )}
             {calInfo.laserName && (
               <span className="font-mono text-[11px] text-slate-600 whitespace-nowrap">
                 {calInfo.laserName}
@@ -389,6 +462,49 @@ export function CalInfoScatterPlot({
               </span>
             )}
 
+            {/* Scatter Plot X-Axis Unit Selector (Abs. cm^-1 / Raman Shift) */}
+            <div
+              role="group"
+              aria-label="Scatter plot X-axis unit"
+              data-testid="calinfo-scatter-xaxis-toggle"
+              className="inline-flex rounded border border-slate-200 bg-slate-100/80 p-0.5"
+            >
+              <button
+                type="button"
+                data-testid="scatter-unit-wavenumber"
+                onClick={() => setXAxisUnit('wavenumber')}
+                aria-pressed={effectiveXAxisUnit === 'wavenumber'}
+                className={`px-2 py-0.5 text-[11px] font-medium rounded-xs whitespace-nowrap transition-colors cursor-pointer ${
+                  effectiveXAxisUnit === 'wavenumber'
+                    ? 'bg-white text-blue-600 border border-slate-200'
+                    : 'text-slate-600 hover:text-slate-900 border border-transparent'
+                }`}
+              >
+                Abs. cm⁻¹
+              </button>
+              <button
+                type="button"
+                data-testid="scatter-unit-ramanShift"
+                disabled={!resolvedLaser}
+                onClick={() => setXAxisUnit('ramanShift')}
+                aria-pressed={effectiveXAxisUnit === 'ramanShift'}
+                title={
+                  resolvedLaser
+                    ? `Display X-axis as Raman Shift using ${Number(resolvedLaser.wavelengthNm.toFixed(2))} nm (${resolvedLaser.wavenumberCm1.toFixed(2)} cm⁻¹)`
+                    : 'Laser wavelength/wavenumber could not be determined'
+                }
+                className={`px-2 py-0.5 text-[11px] font-medium rounded-xs whitespace-nowrap transition-colors ${
+                  !resolvedLaser
+                    ? 'text-slate-400 border border-transparent cursor-not-allowed opacity-60'
+                    : effectiveXAxisUnit === 'ramanShift'
+                      ? 'bg-white text-blue-600 border border-slate-200 cursor-pointer'
+                      : 'text-slate-600 hover:text-slate-900 border border-transparent cursor-pointer'
+                }`}
+              >
+                Raman Shift
+              </button>
+            </div>
+
             <button
               type="button"
               onClick={() => setShowParams((prev) => !prev)}
@@ -402,6 +518,19 @@ export function CalInfoScatterPlot({
               <SlidersHorizontal className="w-3 h-3" aria-hidden="true" />
               <span>Parameters</span>
             </button>
+
+            {onDownloadCalInfo && (
+              <button
+                type="button"
+                data-testid="download-calinfo-scatter-btn"
+                onClick={onDownloadCalInfo}
+                title={`Download ${fileName}`}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-300 bg-white hover:bg-slate-50 text-[11px] font-medium text-slate-700 cursor-pointer whitespace-nowrap transition-colors"
+              >
+                <Download className="w-3 h-3" aria-hidden="true" />
+                <span>Download .txt</span>
+              </button>
+            )}
 
             {standalone && onBackToSpectrum && (
               <button
@@ -545,12 +674,24 @@ export function CalInfoScatterPlot({
                   <div className="font-mono tabular-nums text-slate-700 flex flex-wrap items-center gap-x-4 gap-y-1">
                     {hoveredRow ? (
                       <>
-                        <span>
-                          <span className="text-slate-500 mr-1">Band:</span>
-                          <strong className="font-semibold text-slate-900">
-                            {hoveredRow.lineCm1.toFixed(2)} cm⁻¹
-                          </strong>
-                        </span>
+                        {effectiveXAxisUnit === 'ramanShift' && resolvedLaser ? (
+                          <span>
+                            <span className="text-slate-500 mr-1">Shift:</span>
+                            <strong className="font-semibold text-slate-900">
+                              {(resolvedLaser.wavenumberCm1 - hoveredRow.lineCm1).toFixed(2)} cm⁻¹
+                            </strong>
+                            <span className="text-slate-400 ml-1">
+                              ({hoveredRow.lineCm1.toFixed(2)} Abs.)
+                            </span>
+                          </span>
+                        ) : (
+                          <span>
+                            <span className="text-slate-500 mr-1">Band:</span>
+                            <strong className="font-semibold text-slate-900">
+                              {hoveredRow.lineCm1.toFixed(2)} cm⁻¹
+                            </strong>
+                          </span>
+                        )}
                         <span>
                           <span className="text-slate-500 mr-1">Error:</span>
                           <strong
@@ -574,13 +715,21 @@ export function CalInfoScatterPlot({
                       </>
                     ) : (
                       <span className="text-slate-500 font-sans">
-                        Hover any point for exact Band / Error / Pixel / Step · Drag horizontally to zoom X range
+                        Hover any point for exact {effectiveXAxisUnit === 'ramanShift' ? 'Shift' : 'Band'} / Error / Pixel / Step · Drag horizontally to zoom X range
                         {onSelectMotorStep ? ' · Click a point to jump to that step' : ''}
                       </span>
                     )}
                   </div>
 
                   <div className="flex items-center gap-3 text-[11px] font-mono text-slate-600 shrink-0">
+                    {effectiveXAxisUnit === 'ramanShift' && resolvedLaser && (
+                      <span
+                        data-testid="calinfo-scatter-laser-badge"
+                        className="text-indigo-700 font-medium tabular-nums"
+                      >
+                        Laser {Number(resolvedLaser.wavelengthNm.toFixed(2))} nm ({resolvedLaser.wavenumberCm1.toFixed(1)} cm⁻¹)
+                      </span>
+                    )}
                     <span className="inline-flex items-center gap-1">
                       <span className="text-red-600 font-bold leading-none">×</span>
                       <span>Calibration points</span>
@@ -872,6 +1021,7 @@ export function CalInfoScatterPlot({
 
                       {/* Axis Titles */}
                       <text
+                        data-testid="calinfo-scatter-xaxis-title"
                         x={marginLeft + plotW / 2}
                         y={chartHeight - 6}
                         textAnchor="middle"
@@ -879,7 +1029,9 @@ export function CalInfoScatterPlot({
                         fontWeight="500"
                         fill="#334155"
                       >
-                        Calibration Band Wavenumber (cm⁻¹)
+                        {effectiveXAxisUnit === 'ramanShift'
+                          ? 'Calibration Band Raman Shift (cm⁻¹)'
+                          : 'Calibration Band Wavenumber (cm⁻¹)'}
                       </text>
                       <text
                         x={14}

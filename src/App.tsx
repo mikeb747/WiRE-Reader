@@ -20,15 +20,21 @@ import { TopBar, type ActiveTab } from './components/TopBar';
 import { TypeScriptExportView } from './components/TypeScriptExportView';
 import { stripWdfExtension } from './lib/format';
 import {
+  buildCalInfoFromWdf,
   decodeCalInfoTextBytes,
+  formatGratingCalInfoText,
   hasCalibrationLinesSignature,
   hasGratingCalInfoSignature,
   isCalibrationLinesText,
+  isGratingCalDataWdf,
   isGratingCalInfoText,
   isPixelAxisWdf,
+  matchCalInfoToWdf,
+  matchLinesFileToWdf,
   parseCalibrationLines,
   parseGratingCalInfo,
   parseWdf,
+  resolveCalibrationLaserWavenumber,
   type SpectralTargetUnit,
   type WdfFile,
 } from './lib/wdf';
@@ -322,6 +328,8 @@ export default function App() {
   const calLinesFileInputRef = useRef<HTMLInputElement | null>(null);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
   const nextColorIndexRef = useRef<number>(0);
+  const autoBuildAttemptedKeysRef = useRef<Set<string>>(new Set());
+  const dismissedBuiltWdfIdsRef = useRef<Set<string>>(new Set());
 
   const allocateColor = useCallback(() => {
     const color = TRACE_COLOR_PALETTE[nextColorIndexRef.current % TRACE_COLOR_PALETTE.length];
@@ -699,6 +707,201 @@ export default function App() {
   const activeCalInfoFile =
     calInfoFiles.find((c) => c.id === selectedCalInfoId) ?? calInfoFiles[0] ?? null;
 
+  // Automatically synthesize CalInfo when a GratingCalData WDF is loaded without a matching uploaded CalInfo.txt
+  useEffect(() => {
+    const uploadedCals = calInfoFiles.filter((c) => !c.isBuilt);
+    const sampleIds = new Set(samples.map((s) => s.id));
+
+    const hasRealMatchForSample = (sample: LoadedSample): boolean => {
+      if (uploadedCals.length === 0) return false;
+      const sampleLaser = resolveCalibrationLaserWavenumber({
+        wdf: sample.wdf,
+        wdfFileName: sample.fileName,
+      });
+      const sampleWxda = sample.wdf.propertySets['WXDA'];
+      const sampleGratingStr =
+        typeof sampleWxda?.['GratingName'] === 'string'
+          ? sampleWxda['GratingName']
+          : sample.fileName;
+      const sampleGratingMatch = sampleGratingStr.match(/(?:^|[^0-9])(300|600|830|1200|1500|1800|2400|3000|3600)(?:\s*l\/mm|[^0-9]|$)/i);
+      const sampleGroove = sampleGratingMatch ? Number(sampleGratingMatch[1]) : null;
+      const sampleStart = typeof sampleWxda?.['StartWavenumber'] === 'number' ? sampleWxda['StartWavenumber'] : null;
+      const sampleEnd = typeof sampleWxda?.['EndWavenumber'] === 'number' ? sampleWxda['EndWavenumber'] : null;
+
+      return uploadedCals.some((c) => {
+        const calLaser = resolveCalibrationLaserWavenumber({
+          calInfo: c.calInfo,
+          calInfoFileName: c.fileName,
+        });
+        const laserMatches =
+          sampleLaser &&
+          calLaser &&
+          Math.abs(sampleLaser.wavelengthNm - calLaser.wavelengthNm) <= 3;
+        const grooveMatches = sampleGroove !== null && c.calInfo.grooveDensity === sampleGroove;
+        const sweepMatches =
+          sampleStart !== null &&
+          sampleEnd !== null &&
+          c.calInfo.wavenumberStart !== null &&
+          c.calInfo.wavenumberEnd !== null &&
+          Math.abs(sampleStart - c.calInfo.wavenumberStart) <= 2 &&
+          Math.abs(sampleEnd - c.calInfo.wavenumberEnd) <= 2;
+        if (sweepMatches) return true;
+        if (laserMatches && grooveMatches) return true;
+        if (
+          sample.folderName &&
+          c.folderName &&
+          sample.folderName === c.folderName &&
+          (laserMatches || grooveMatches)
+        ) {
+          return true;
+        }
+        return false;
+      });
+    };
+
+    // Prune built CalInfos whose source WDF was unloaded or now has a real uploaded CalInfo.txt
+    const staleBuiltIds = new Set<string>();
+    for (const c of calInfoFiles) {
+      if (!c.isBuilt || !c.sourceWdfId) continue;
+      if (!sampleIds.has(c.sourceWdfId)) {
+        staleBuiltIds.add(c.id);
+        continue;
+      }
+      const srcSample = samples.find((s) => s.id === c.sourceWdfId);
+      if (srcSample && hasRealMatchForSample(srcSample)) {
+        staleBuiltIds.add(c.id);
+      }
+    }
+
+    const toAdd: LoadedCalInfoFile[] = [];
+    const defaultInstrumentSerial = activeRegistryFile?.summary.metadata.instrumentSerialNumber ?? null;
+
+    for (const sample of samples) {
+      if (!isGratingCalDataWdf(sample.wdf, sample.fileName)) continue;
+      if (dismissedBuiltWdfIdsRef.current.has(sample.id)) continue;
+      if (hasRealMatchForSample(sample)) continue;
+
+      const existingBuilt = calInfoFiles.find(
+        (c) => c.isBuilt && c.sourceWdfId === sample.id && !staleBuiltIds.has(c.id),
+      );
+      if (existingBuilt) continue;
+
+      const matchedLnsId =
+        calLinesFiles.length > 0
+          ? matchLinesFileToWdf(sample.wdf, sample.fileName, sample.folderName, null, calLinesFiles)
+          : null;
+      const matchedLns = calLinesFiles.find((l) => l.id === matchedLnsId) ?? null;
+
+      const attemptKey = `${sample.id}:${matchedLns?.id ?? 'none'}`;
+      if (autoBuildAttemptedKeysRef.current.has(attemptKey)) continue;
+      autoBuildAttemptedKeysRef.current.add(attemptKey);
+
+      try {
+        const built = buildCalInfoFromWdf(sample.wdf, {
+          wdfFileName: sample.fileName,
+          linesFile: matchedLns?.linesFile ?? null,
+          mode: 'auto',
+          instrumentSerial: defaultInstrumentSerial,
+        });
+        if (built) {
+          toAdd.push({
+            id: `cal-built-${sample.id}`,
+            fileName: built.fileName,
+            folderName: sample.folderName,
+            sourceLabel:
+              built.method === 'scansAndLines'
+                ? 'Built from scans + .lns'
+                : 'Built from WDF',
+            calInfo: built.calInfo,
+            isBuilt: true,
+            buildMethod: built.method,
+            sourceWdfId: sample.id,
+          });
+        }
+      } catch {
+        // Non-fatal: user can load a matching .lns or CalInfo.txt later
+      }
+    }
+
+    if (staleBuiltIds.size > 0 || toAdd.length > 0) {
+      setCalInfoFiles((prev) => {
+        const filtered = prev.filter((c) => !staleBuiltIds.has(c.id));
+        const existingIds = new Set(filtered.map((c) => c.id));
+        const uniqueNew = toAdd.filter((c) => !existingIds.has(c.id));
+        return [...filtered, ...uniqueNew];
+      });
+    }
+  }, [samples, calLinesFiles, calInfoFiles, activeRegistryFile]);
+
+  const handleBuildCalInfoForSample = useCallback(
+    (sampleId: string, linesFileId: string | null, mode: 'auto' | 'scans' = 'scans'): string | null => {
+      const sample = samples.find((s) => s.id === sampleId);
+      if (!sample) return null;
+      const linesEntry = linesFileId
+        ? calLinesFiles.find((l) => l.id === linesFileId) ?? null
+        : null;
+
+      try {
+        setErrorMessage(null);
+        const built = buildCalInfoFromWdf(sample.wdf, {
+          wdfFileName: sample.fileName,
+          linesFile: linesEntry?.linesFile ?? null,
+          mode,
+          instrumentSerial: activeRegistryFile?.summary.metadata.instrumentSerialNumber ?? null,
+        });
+        if (!built) {
+          setErrorMessage(
+            'Load a matching .lns calibration lines file to build a CalInfo.txt from the scans.',
+          );
+          return null;
+        }
+
+        dismissedBuiltWdfIdsRef.current.delete(sample.id);
+        const builtId = `cal-built-${sample.id}`;
+        const entry: LoadedCalInfoFile = {
+          id: builtId,
+          fileName: built.fileName,
+          folderName: sample.folderName,
+          sourceLabel:
+            built.method === 'scansAndLines'
+              ? `Built from ${built.scansUsed} scans + .lns`
+              : 'Built from WDF',
+          calInfo: built.calInfo,
+          isBuilt: true,
+          buildMethod: built.method,
+          sourceWdfId: sample.id,
+        };
+
+        setCalInfoFiles((prev) => {
+          const idx = prev.findIndex((c) => c.id === builtId);
+          if (idx >= 0) {
+            const next = [...prev];
+            next[idx] = entry;
+            return next;
+          }
+          return [...prev, entry];
+        });
+        return builtId;
+      } catch (err) {
+        setErrorMessage(
+          err instanceof Error
+            ? err.message
+            : 'Unable to build CalInfo from the loaded scans and .lns file.',
+        );
+        return null;
+      }
+    },
+    [samples, calLinesFiles, activeRegistryFile],
+  );
+
+  const handleDownloadCalInfo = useCallback((calFile: LoadedCalInfoFile) => {
+    const txt = formatGratingCalInfoText(calFile.calInfo);
+    const safeName = /\.txt$/i.test(calFile.fileName)
+      ? calFile.fileName
+      : `${calFile.fileName}.txt`;
+    triggerDownload(txt, safeName, 'text/plain;charset=utf-8');
+  }, []);
+
   const handleSelectSample = (id: string) => {
     setSelectedId(id);
     setExplorerSelectionKind('wdf');
@@ -803,6 +1006,10 @@ export default function App() {
 
   const handleUnloadCalInfoFile = (id: string) => {
     setCalInfoFiles((prev) => {
+      const target = prev.find((c) => c.id === id);
+      if (target?.isBuilt && target.sourceWdfId) {
+        dismissedBuiltWdfIdsRef.current.add(target.sourceWdfId);
+      }
       const remaining = prev.filter((c) => c.id !== id);
       if (selectedCalInfoId === id) {
         setSelectedCalInfoId(remaining[0]?.id ?? null);
@@ -1162,12 +1369,34 @@ export default function App() {
           ) : effectiveTab === 'spectrum' &&
             activeCalInfoFile &&
             (explorerSelectionKind === 'calInfo' || !activeSample) ? (
-            <CalInfoScatterPlot
-              standalone
-              calInfo={activeCalInfoFile.calInfo}
-              fileName={activeCalInfoFile.fileName}
-              onBackToSpectrum={activeSample ? () => setExplorerSelectionKind('wdf') : undefined}
-            />
+            (() => {
+              const matchedWdfSample =
+                samples.find(
+                  (s) =>
+                    isPixelAxisWdf(s.wdf) &&
+                    matchCalInfoToWdf(s.wdf, s.fileName, s.folderName, calInfoFiles) ===
+                      activeCalInfoFile.id,
+                ) ?? null;
+              const standaloneLaser = resolveCalibrationLaserWavenumber({
+                wdf: matchedWdfSample?.wdf ?? null,
+                wdfFileName: matchedWdfSample?.fileName ?? null,
+                calInfo: activeCalInfoFile.calInfo,
+                calInfoFileName: activeCalInfoFile.fileName,
+              });
+              return (
+                <CalInfoScatterPlot
+                  standalone
+                  calInfo={activeCalInfoFile.calInfo}
+                  fileName={activeCalInfoFile.fileName}
+                  isBuilt={activeCalInfoFile.isBuilt}
+                  buildMethod={activeCalInfoFile.buildMethod}
+                  onDownloadCalInfo={() => handleDownloadCalInfo(activeCalInfoFile)}
+                  laserWavenumberCm1={standaloneLaser?.wavenumberCm1 ?? null}
+                  laserWavelengthNm={standaloneLaser?.wavelengthNm ?? null}
+                  onBackToSpectrum={activeSample ? () => setExplorerSelectionKind('wdf') : undefined}
+                />
+              );
+            })()
           ) : !activeSample ? (
             <div className="p-8 max-w-xl mx-auto mt-8">
               <div className="bg-white border border-slate-200 rounded p-8 text-center space-y-4">
@@ -1209,6 +1438,8 @@ export default function App() {
               fileName={activeSample.fileName}
               calInfoFiles={calInfoFiles}
               onOpenCalInfoClick={() => calInfoFileInputRef.current?.click()}
+              onBuildCalInfo={handleBuildCalInfoForSample}
+              onDownloadCalInfo={handleDownloadCalInfo}
               calLinesFiles={calLinesFiles}
               onOpenCalLinesClick={() => calLinesFileInputRef.current?.click()}
               targetUnit={targetUnit}

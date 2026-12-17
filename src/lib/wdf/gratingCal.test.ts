@@ -3,16 +3,21 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import {
+  buildCalInfoFromWdf,
   computeAbsWavenumberAtPixel,
   computeCalInfoErrorScatterStats,
   convertPixelsWithGratingCal,
   decodeCalInfoTextBytes,
+  deriveBuiltCalInfoFileName,
   detectPeaks,
   findSpectrumIndexForMotorStep,
+  formatGratingCalInfoText,
   getSpectrum,
   hasCalibrationLinesSignature,
+  hasEmbeddedWdfGratingCal,
   hasGratingCalInfoSignature,
   isCalibrationLinesText,
+  isGratingCalDataWdf,
   isGratingCalInfoText,
   isPixelAxisWdf,
   matchCalInfoToWdf,
@@ -21,6 +26,7 @@ import {
   parseGratingCalInfo,
   parseWdf,
   projectCalibrationLinesForDisplay,
+  resolveCalibrationLaserWavenumber,
   resolveSpectrumGratingPosition,
   solveMotorStepForCenterWavenumber,
   solvePixelForAbsWavenumber,
@@ -551,5 +557,240 @@ test('660nm_1500 dataset: renamed CalInfo auto-matches 660nm WDF + .lns and comp
   const resolved = resolveSpectrumGratingPosition(wdf660, specIdx!, cal660);
   assert.equal(resolved.motorStep, targetStep);
 });
+
+test('resolveCalibrationLaserWavenumber extracts laser from first number in WDF filename and enables Raman Shift for GratingCalData', () => {
+  const cal660 = parseGratingCalInfo(fs.readFileSync(CAL_INFO_660_PATH, 'utf8'), '660nm_1500_CalInfo.txt');
+  const wdf660Buf = fs.readFileSync(GRATING_CAL_660_WDF_PATH);
+  const wdf660 = parseWdf(
+    wdf660Buf.buffer.slice(wdf660Buf.byteOffset, wdf660Buf.byteOffset + wdf660Buf.byteLength),
+  );
+  assert.equal(wdf660.header.laserWavenumber, 0);
+
+  // 1. First number in WDF filename (wavelength in nm -> 1e7 / nm)
+  const laser660 = resolveCalibrationLaserWavenumber({
+    wdf: wdf660,
+    wdfFileName: '660nm_1500_GratingCalData.wdf',
+    calInfo: cal660,
+  });
+  assert.ok(laser660);
+  assert.equal(laser660.source, 'wdfFileName');
+  assert.equal(laser660.wavelengthNm, 660);
+  assert.ok(Math.abs(laser660.wavenumberCm1 - 1e7 / 660) < 1e-6);
+
+  // 2. First number as decimal wavelength (514.5 nm) or direct wavenumber (15151.5 cm^-1) or after serial prefix
+  const laser514 = resolveCalibrationLaserWavenumber({ wdfFileName: '514.5nm_1800_GratingCalData.wdf' });
+  assert.ok(laser514 && laser514.wavelengthNm === 514.5);
+
+  const laserDirectWn = resolveCalibrationLaserWavenumber({ wdfFileName: '15151.5_1500_GratingCalData.wdf' });
+  assert.ok(laserDirectWn && Math.abs(laserDirectWn.wavenumberCm1 - 15151.5) < 1e-6);
+
+  const laserAfterSerial = resolveCalibrationLaserWavenumber({
+    wdfFileName: 'H23456_405nm_2400_GratingCalData.wdf',
+  });
+  assert.ok(laserAfterSerial && laserAfterSerial.wavelengthNm === 405);
+
+  // 3. Standalone renamed CalInfo falls back to calInfo.laserName cleanly
+  const standaloneLaser = resolveCalibrationLaserWavenumber({
+    calInfo: cal660,
+    calInfoFileName: 'totally_different_name.txt',
+  });
+  assert.ok(standaloneLaser);
+  assert.equal(standaloneLaser.source, 'calInfoLaserName');
+  assert.equal(standaloneLaser.wavelengthNm, 660);
+
+  // 4. Raman Shift conversion on 660nm GratingCalData spectrum + .lns projection
+  const pos20 = resolveSpectrumGratingPosition(wdf660, 20, cal660);
+  assert.ok(pos20.isCalibratable && pos20.motorStep !== null);
+  const absAxis = convertPixelsWithGratingCal(wdf660.xAxis!.values, pos20.motorStep!, cal660, 'wavenumber');
+  const shiftAxis = convertPixelsWithGratingCal(
+    wdf660.xAxis!.values,
+    pos20.motorStep!,
+    cal660,
+    'ramanShift',
+    laser660.wavenumberCm1,
+  );
+  assert.equal(shiftAxis.label, 'Raman Shift');
+  assert.equal(shiftAxis.symbol, 'cm⁻¹');
+  assert.ok(
+    Math.abs(shiftAxis.values[500] - (laser660.wavenumberCm1 - absAxis.values[500])) < 1e-6,
+  );
+
+  // .lns lines project to matching Raman Shift positions
+  const lns660 = parseCalibrationLines(fs.readFileSync(LNS_660_PATH, 'utf8'), 'Virsa_660_1500.lns');
+  const shiftMin = Math.min(shiftAxis.values[0], shiftAxis.values[shiftAxis.values.length - 1]);
+  const shiftMax = Math.max(shiftAxis.values[0], shiftAxis.values[shiftAxis.values.length - 1]);
+  const projShift = projectCalibrationLinesForDisplay(
+    lns660,
+    'ramanShift',
+    { min: shiftMin, max: shiftMax },
+    {
+      gratingCal: {
+        calInfo: cal660,
+        motorStep: pos20.motorStep!,
+        stepSource: pos20.stepSource,
+        centerWavenumberCm1: pos20.centerWavenumberCm1,
+      },
+      laserWavenumberCm1: laser660.wavenumberCm1,
+    },
+  );
+  assert.ok(projShift.length >= 3, `Expected >= 3 .lns lines in Raman Shift view, got ${projShift.length}`);
+  for (const p of projShift) {
+    assert.ok(Math.abs(p.displayX - (laser660.wavenumberCm1 - p.wavenumberCm1)) < 1e-6);
+  }
+});
+
+test('isGratingCalDataWdf identifies GratingCalData WDFs and excludes standard Raman spectra', () => {
+  const wdf660Buf = fs.readFileSync(GRATING_CAL_660_WDF_PATH);
+  const wdf660 = parseWdf(
+    wdf660Buf.buffer.slice(wdf660Buf.byteOffset, wdf660Buf.byteOffset + wdf660Buf.byteLength),
+  );
+  const wdf405Buf = fs.readFileSync(GRATING_CAL_WDF_PATH);
+  const wdf405 = parseWdf(
+    wdf405Buf.buffer.slice(wdf405Buf.byteOffset, wdf405Buf.byteOffset + wdf405Buf.byteLength),
+  );
+
+  assert.equal(isGratingCalDataWdf(wdf660, '660nm_1500_GratingCalData.wdf'), true);
+  assert.equal(isGratingCalDataWdf(wdf405, 'renamed_sweep.wdf'), true);
+  assert.equal(deriveBuiltCalInfoFileName('660nm_1500_GratingCalData.wdf_27ab3b39.txt'), '660nm_1500_CalInfo.txt');
+  assert.equal(deriveBuiltCalInfoFileName('405nm_2400_GratingCalData.wdf'), '405nm_2400_CalInfo.txt');
+
+  // Standard Raman spectrum WDF should not be classified as GratingCalData
+  const stdSamplePath = path.resolve('public/samples/532nm_1800_520scan.wdf');
+  if (fs.existsSync(stdSamplePath)) {
+    const stdBuf = fs.readFileSync(stdSamplePath);
+    const stdWdf = parseWdf(
+      stdBuf.buffer.slice(stdBuf.byteOffset, stdBuf.byteOffset + stdBuf.byteLength),
+    );
+    assert.equal(isGratingCalDataWdf(stdWdf, '532nm_1800_520scan.wdf'), false);
+  }
+});
+
+test('buildCalInfoFromWdf embedded mode reproduces real 660nm and 405nm CalInfo.txt files accurately', () => {
+  const real660 = parseGratingCalInfo(fs.readFileSync(CAL_INFO_660_PATH, 'utf8'), '660nm_1500_CalInfo.txt');
+  const wdf660Buf = fs.readFileSync(GRATING_CAL_660_WDF_PATH);
+  const wdf660 = parseWdf(
+    wdf660Buf.buffer.slice(wdf660Buf.byteOffset, wdf660Buf.byteOffset + wdf660Buf.byteLength),
+  );
+  assert.equal(hasEmbeddedWdfGratingCal(wdf660), true);
+
+  const built660 = buildCalInfoFromWdf(wdf660, {
+    wdfFileName: '660nm_1500_GratingCalData.wdf',
+    mode: 'embedded',
+  });
+  assert.ok(built660);
+  assert.equal(built660.method, 'wdfEmbedded');
+  assert.equal(built660.fileName, '660nm_1500_CalInfo.txt');
+  assert.equal(built660.calInfo.errorRows.length, real660.errorRows.length);
+  assert.equal(built660.calInfo.inferredCentrePixel, 517);
+  assert.equal(built660.calInfo.inferredPixelWidthMm, 0.026);
+  assert.ok(
+    built660.calInfo.rmsDeviation !== null &&
+      real660.rmsDeviation !== null &&
+      Math.abs(built660.calInfo.rmsDeviation - real660.rmsDeviation) < 0.002,
+    `Expected 660nm RMS ~${real660.rmsDeviation}, got ${built660.calInfo.rmsDeviation}`,
+  );
+  for (let i = 0; i < real660.errorRows.length; i++) {
+    assert.ok(
+      Math.abs(built660.calInfo.errorRows[i].errorCm1 - real660.errorRows[i].errorCm1) < 0.015,
+      `Row ${i} error mismatch: built=${built660.calInfo.errorRows[i].errorCm1} vs real=${real660.errorRows[i].errorCm1}`,
+    );
+  }
+
+  const real405 = parseGratingCalInfo(fs.readFileSync(CAL_INFO_PATH, 'utf8'), '405nm_2400_CalInfo.txt');
+  const wdf405Buf = fs.readFileSync(GRATING_CAL_WDF_PATH);
+  const wdf405 = parseWdf(
+    wdf405Buf.buffer.slice(wdf405Buf.byteOffset, wdf405Buf.byteOffset + wdf405Buf.byteLength),
+  );
+  const built405 = buildCalInfoFromWdf(wdf405, {
+    wdfFileName: '405nm_2400_GratingCalData.wdf',
+    mode: 'embedded',
+  });
+  assert.ok(built405);
+  assert.equal(built405.calInfo.errorRows.length, real405.errorRows.length);
+  assert.ok(
+    built405.calInfo.rmsDeviation !== null &&
+      real405.rmsDeviation !== null &&
+      Math.abs(built405.calInfo.rmsDeviation - real405.rmsDeviation) < 0.002,
+    `Expected 405nm RMS ~${real405.rmsDeviation}, got ${built405.calInfo.rmsDeviation}`,
+  );
+});
+
+test('buildCalInfoFromWdf scans mode builds accurate CalInfo from raw scans + .lns even when WARA/XCAL are absent', () => {
+  const real660 = parseGratingCalInfo(fs.readFileSync(CAL_INFO_660_PATH, 'utf8'), '660nm_1500_CalInfo.txt');
+  const lns660 = parseCalibrationLines(fs.readFileSync(LNS_660_PATH, 'utf8'), 'Virsa_660_1500.lns');
+  const wdf660Buf = fs.readFileSync(GRATING_CAL_660_WDF_PATH);
+  const wdf660 = parseWdf(
+    wdf660Buf.buffer.slice(wdf660Buf.byteOffset, wdf660Buf.byteOffset + wdf660Buf.byteLength),
+  );
+
+  // Strip WARA & XCAL completely to verify pure scan peak detection + LM optimization
+  const strippedWdf = {
+    ...wdf660,
+    propertySets: Object.fromEntries(
+      Object.entries(wdf660.propertySets).filter(([k]) => k !== 'WARA' && k !== 'XCAL'),
+    ),
+  };
+  assert.equal(hasEmbeddedWdfGratingCal(strippedWdf), false);
+
+  const builtFromUnstripped = buildCalInfoFromWdf(wdf660, {
+    wdfFileName: '660nm_1500_GratingCalData.wdf',
+    linesFile: lns660,
+    mode: 'scans',
+  });
+  assert.ok(builtFromUnstripped);
+  assert.equal(builtFromUnstripped.method, 'scansAndLines');
+  assert.ok(
+    builtFromUnstripped.matchedPeaks >= 600,
+    `Expected >= 600 matched peaks on unstripped WDF, got ${builtFromUnstripped.matchedPeaks}`,
+  );
+  assert.ok(
+    builtFromUnstripped.calInfo.rmsDeviation !== null && builtFromUnstripped.calInfo.rmsDeviation < 0.2,
+    `Expected unstripped scans+.lns RMS < 0.2 cm^-1, got ${builtFromUnstripped.calInfo.rmsDeviation}`,
+  );
+  assert.ok(
+    Math.abs(builtFromUnstripped.calInfo.focalLengthMm - real660.focalLengthMm) < 5,
+    `Expected focal length near ${real660.focalLengthMm}, got ${builtFromUnstripped.calInfo.focalLengthMm}`,
+  );
+
+  const built = buildCalInfoFromWdf(strippedWdf, {
+    wdfFileName: '660nm_1500_GratingCalData.wdf',
+    linesFile: lns660,
+    mode: 'auto',
+  });
+  assert.ok(built);
+  assert.equal(built.method, 'scansAndLines');
+  assert.equal(built.fileName, '660nm_1500_CalInfo.txt');
+  assert.ok(built.matchedPeaks >= 600, `Expected >= 600 matched peaks, got ${built.matchedPeaks}`);
+  assert.ok(
+    built.calInfo.rmsDeviation !== null && built.calInfo.rmsDeviation < 0.25,
+    `Expected scans+.lns RMS < 0.25 cm^-1, got ${built.calInfo.rmsDeviation}`,
+  );
+
+  // Compare converted Abs. cm^-1 axis on a mid-sweep scan against real CalInfo.txt
+  const posBuilt = resolveSpectrumGratingPosition(strippedWdf, 25, built.calInfo);
+  const posReal = resolveSpectrumGratingPosition(wdf660, 25, real660);
+  assert.ok(posBuilt.isCalibratable && posBuilt.motorStep !== null);
+  assert.ok(posReal.isCalibratable && posReal.motorStep !== null);
+  const axisBuilt = convertPixelsWithGratingCal(strippedWdf.xAxis!.values, posBuilt.motorStep!, built.calInfo, 'wavenumber');
+  const axisReal = convertPixelsWithGratingCal(wdf660.xAxis!.values, posReal.motorStep!, real660, 'wavenumber');
+  const midDiff = Math.abs(axisBuilt.values[517] - axisReal.values[517]);
+  assert.ok(midDiff < 0.6, `Expected mid-pixel Abs. cm^-1 within 0.6 cm^-1 of real CalInfo, got ${midDiff.toFixed(4)}`);
+
+  // Round-trip formatGratingCalInfoText -> isGratingCalInfoText -> parseGratingCalInfo
+  const exportedText = formatGratingCalInfoText(built.calInfo);
+  assert.equal(isGratingCalInfoText(exportedText, built.fileName), true);
+  const reparsed = parseGratingCalInfo(exportedText, built.fileName);
+  assert.equal(reparsed.errorRows.length, built.calInfo.errorRows.length);
+  assert.equal(reparsed.grooveDensity, built.calInfo.grooveDensity);
+  assert.ok(
+    reparsed.rmsDeviation !== null &&
+      Math.abs(reparsed.rmsDeviation - built.calInfo.rmsDeviation!) < 0.002,
+  );
+  assert.ok(
+    Math.abs(reparsed.focalLengthMm - built.calInfo.focalLengthMm) < 0.02,
+  );
+});
+
+
 
 

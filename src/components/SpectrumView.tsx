@@ -4,6 +4,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Crosshair,
+  Download,
   Layers,
   Maximize2,
   Minimize2,
@@ -14,6 +15,7 @@ import {
   Trash2,
   Upload,
   Waves,
+  Wrench,
   X,
   ZoomIn,
 } from 'lucide-react';
@@ -27,11 +29,13 @@ import {
   fitPeakCurve,
   getSpectrum,
   interpolateAxisAtPixel,
+  isGratingCalDataWdf,
   isPixelAxisWdf,
   isSpatialMap2D,
   matchCalInfoToWdf,
   matchLinesFileToWdf,
   projectCalibrationLinesForDisplay,
+  resolveCalibrationLaserWavenumber,
   resolveSpectrumGratingPosition,
   samplePeakCurve,
   smoothSpectrumSavitzkyGolay,
@@ -91,6 +95,12 @@ interface SpectrumViewProps {
   fileName: string;
   calInfoFiles?: LoadedCalInfoFile[];
   onOpenCalInfoClick?: () => void;
+  onBuildCalInfo?: (
+    sampleId: string,
+    linesFileId: string | null,
+    mode?: 'auto' | 'scans',
+  ) => string | null;
+  onDownloadCalInfo?: (calFile: LoadedCalInfoFile) => void;
   calLinesFiles?: LoadedCalibrationLinesFile[];
   onOpenCalLinesClick?: () => void;
   targetUnit: SpectralTargetUnit;
@@ -326,19 +336,23 @@ function buildTrace(
   normalize: boolean,
   curveFitEnabled: boolean,
   curveFitMethod: CurveFitMethod,
-  gratingCal?: { calInfo: GratingCalInfo; motorStep: number } | null,
+  gratingCal?: { calInfo: GratingCalInfo; motorStep: number; laserWavenumberCm1?: number } | null,
 ): ComputedTrace | null {
   if (!wdf.xAxis) return null;
 
   let converted: { values: Float64Array; label: string; symbol: string };
   if (isPixelAxisWdf(wdf)) {
     if (targetUnit !== 'native' && gratingCal) {
+      const effectiveLaserWn =
+        wdf.header.laserWavenumber > 0
+          ? wdf.header.laserWavenumber
+          : (gratingCal.laserWavenumberCm1 ?? 0);
       converted = convertPixelsWithGratingCal(
         wdf.xAxis.values,
         gratingCal.motorStep,
         gratingCal.calInfo,
         targetUnit,
-        wdf.header.laserWavenumber,
+        effectiveLaserWn,
       );
     } else {
       const wxdaLabel =
@@ -599,6 +613,8 @@ export function SpectrumView({
   fileName,
   calInfoFiles = [],
   onOpenCalInfoClick,
+  onBuildCalInfo,
+  onDownloadCalInfo,
   calLinesFiles = [],
   onOpenCalLinesClick,
   targetUnit,
@@ -707,6 +723,35 @@ export function SpectrumView({
   }, [whiteLightUrl]);
 
   const isActivePixelAxis = useMemo(() => isPixelAxisWdf(wdf), [wdf]);
+  const isActiveGratingCalData = useMemo(
+    () => isGratingCalDataWdf(wdf, fileName),
+    [wdf, fileName],
+  );
+
+  // GratingCalData defaults: disable Curve Fit & Peak labels, clear Scan Integration window,
+  // and restore previous user preferences when returning to standard Raman spectra.
+  const preGratingCalPrefsRef = useRef<{ curveFitEnabled: boolean; showPeaks: boolean } | null>(null);
+  const wasGratingCalDataRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    if (isActiveGratingCalData) {
+      if (!wasGratingCalDataRef.current) {
+        preGratingCalPrefsRef.current = { curveFitEnabled, showPeaks };
+        wasGratingCalDataRef.current = true;
+      }
+      setCurveFitEnabled(false);
+      setShowPeaks(false);
+      setIntegrationWindow(null);
+    } else if (wasGratingCalDataRef.current) {
+      wasGratingCalDataRef.current = false;
+      if (preGratingCalPrefsRef.current) {
+        setCurveFitEnabled(preGratingCalPrefsRef.current.curveFitEnabled);
+        setShowPeaks(preGratingCalPrefsRef.current.showPeaks);
+        preGratingCalPrefsRef.current = null;
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isActiveGratingCalData, activeSampleId]);
 
   const activeSampleObj = useMemo(
     () => samples.find((s) => s.id === activeSampleId) ?? null,
@@ -782,16 +827,73 @@ export function SpectrumView({
     }
   }, [isActivePixelAxis, spectrumIndex, activeCalInfoFile?.id]);
 
+  // Automatically default X-axis to Abs. cm^-1 when opening/calibrating a GratingCalData WDF,
+  // and restore native unit when switching back to a standard Raman spectrum.
+  const autoSwitchedAbsKeyRef = useRef<string | null>(null);
+  const didAutoSwitchToAbsRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    if (!isMultiOverlay && isActiveGratingCalData) {
+      if (canConvertPixelAxis && activeCalInfoFile) {
+        const key = `${activeSampleId}:${activeCalInfoFile.id}`;
+        if (autoSwitchedAbsKeyRef.current !== key) {
+          autoSwitchedAbsKeyRef.current = key;
+          if (targetUnit === 'native') {
+            didAutoSwitchToAbsRef.current = true;
+            onChangeTargetUnit('wavenumber');
+          }
+        }
+      }
+    } else {
+      autoSwitchedAbsKeyRef.current = null;
+      if (didAutoSwitchToAbsRef.current && targetUnit === 'wavenumber') {
+        didAutoSwitchToAbsRef.current = false;
+        onChangeTargetUnit('native');
+      }
+    }
+  }, [
+    isMultiOverlay,
+    isActiveGratingCalData,
+    canConvertPixelAxis,
+    activeSampleId,
+    activeCalInfoFile,
+    targetUnit,
+    onChangeTargetUnit,
+  ]);
+
+  const resolvedCalLaser = useMemo(
+    () =>
+      resolveCalibrationLaserWavenumber({
+        wdf,
+        wdfFileName: fileName,
+        calInfo: activeCalInfoFile?.calInfo ?? null,
+        calInfoFileName: activeCalInfoFile?.fileName ?? null,
+      }),
+    [wdf, fileName, activeCalInfoFile],
+  );
+
+  const effectiveLaserWavenumber =
+    wdf.header.laserWavenumber > 0
+      ? wdf.header.laserWavenumber
+      : (resolvedCalLaser?.wavenumberCm1 ?? 0);
+
   const effectiveUnit: SpectralTargetUnit = useMemo(() => {
     if (!isMultiOverlay && isActivePixelAxis) {
       if (!canConvertPixelAxis) return 'native';
-      if (targetUnit === 'ramanShift' && !(wdf.header.laserWavenumber > 0)) return 'wavenumber';
+      if (targetUnit === 'ramanShift' && !(effectiveLaserWavenumber > 0)) return 'wavenumber';
       return targetUnit;
     }
     if (!isMultiOverlay || targetUnit !== 'native') return targetUnit;
     const distinctUnits = new Set(visibleSamples.map((s) => s.wdf.xAxis?.units));
     return distinctUnits.size > 1 ? 'ramanShift' : 'native';
-  }, [isMultiOverlay, isActivePixelAxis, canConvertPixelAxis, targetUnit, wdf.header.laserWavenumber, visibleSamples]);
+  }, [
+    isMultiOverlay,
+    isActivePixelAxis,
+    canConvertPixelAxis,
+    targetUnit,
+    effectiveLaserWavenumber,
+    visibleSamples,
+  ]);
 
   const sharedNativeUnit = useMemo(() => {
     if (visibleSamples.length === 0) return null;
@@ -805,7 +907,11 @@ export function SpectrumView({
     const list: ComputedTrace[] = [];
     for (const sample of visibleSamples) {
       const sampleSpecIdx = sample.id === activeSampleId ? spectrumIndex : 0;
-      let gratingCalForSample: { calInfo: GratingCalInfo; motorStep: number } | null = null;
+      let gratingCalForSample: {
+        calInfo: GratingCalInfo;
+        motorStep: number;
+        laserWavenumberCm1: number;
+      } | null = null;
       if (isPixelAxisWdf(sample.wdf) && calInfoFiles.length > 0) {
         const sampleCalFile =
           sample.id === activeSampleId
@@ -827,7 +933,17 @@ export function SpectrumView({
         if (sampleCalFile) {
           const pos = resolveSpectrumGratingPosition(sample.wdf, sampleSpecIdx, sampleCalFile.calInfo);
           if (pos.isCalibratable && pos.motorStep !== null) {
-            gratingCalForSample = { calInfo: sampleCalFile.calInfo, motorStep: pos.motorStep };
+            const sampleLaser = resolveCalibrationLaserWavenumber({
+              wdf: sample.wdf,
+              wdfFileName: sample.fileName,
+              calInfo: sampleCalFile.calInfo,
+              calInfoFileName: sampleCalFile.fileName,
+            });
+            gratingCalForSample = {
+              calInfo: sampleCalFile.calInfo,
+              motorStep: pos.motorStep,
+              laserWavenumberCm1: sampleLaser?.wavenumberCm1 ?? 0,
+            };
           }
         }
       }
@@ -1084,7 +1200,7 @@ export function SpectrumView({
       { min: viewDomain.xMin, max: viewDomain.xMax },
       {
         gratingCal,
-        laserWavenumberCm1: wdf.header.laserWavenumber,
+        laserWavenumberCm1: effectiveLaserWavenumber,
       },
     );
   }, [
@@ -1098,7 +1214,7 @@ export function SpectrumView({
     effectiveUnit,
     viewDomain.xMin,
     viewDomain.xMax,
-    wdf.header.laserWavenumber,
+    effectiveLaserWavenumber,
   ]);
 
   const calLineDetectionSummary = useMemo(() => {
@@ -1813,7 +1929,9 @@ export function SpectrumView({
                   {primaryTrace.fileName} · {primaryTrace.points.length.toLocaleString()} points ·{' '}
                   {wdf.summary.laserWavenumberCm1
                     ? `Laser ${wdf.summary.laserWavenumberCm1.toFixed(2)} cm⁻¹ (${wdf.summary.laserWavelengthNm?.toFixed(2)} nm)`
-                    : 'Laser wavenumber not specified'}
+                    : resolvedCalLaser
+                      ? `Laser ${resolvedCalLaser.wavenumberCm1.toFixed(2)} cm⁻¹ (${Number(resolvedCalLaser.wavelengthNm.toFixed(2))} nm)`
+                      : 'Laser wavenumber not specified'}
                   {smoothEnabled ? ` · Denoised (${primaryTrace.smoothWindowSize ?? 15} pts)` : ''}
                   {baselineEnabled ? ` · AsLS Baseline (${baselineStrength})` : ''}
                 </>
@@ -1836,15 +1954,15 @@ export function SpectrumView({
                   !isMultiOverlay &&
                   isActivePixelAxis &&
                   (!canConvertPixelAxis ||
-                    (opt.id === 'ramanShift' && !(wdf.header.laserWavenumber > 0)));
+                    (opt.id === 'ramanShift' && !(effectiveLaserWavenumber > 0)));
                 const active =
                   !disabledForPixelAxis &&
                   (effectiveUnit === opt.id || (effectiveUnit === 'native' && isNativeOption));
                 const disabledTitle =
                   disabledForPixelAxis && opt.id === 'ramanShift' && canConvertPixelAxis
-                    ? 'Laser wavenumber is not recorded in this file — use Abs. cm⁻¹, nm, or eV'
+                    ? 'Laser wavelength/wavenumber could not be determined from file header or filename'
                     : disabledForPixelAxis && !activeCalInfoFile
-                      ? 'Load a matching *_CalInfo.txt file to convert pixel coordinates to Abs. cm⁻¹'
+                      ? 'Load a matching *_CalInfo.txt file to convert pixel coordinates to Abs. cm⁻¹ or Raman Shift'
                       : disabledForPixelAxis
                         ? 'Current spectrum has no recorded grating centre wavenumber (0 cm⁻¹)'
                         : undefined;
@@ -2226,8 +2344,24 @@ export function SpectrumView({
                       </span>
                     )}
 
+                    {activeCalInfoFile.isBuilt && (
+                      <span
+                        data-testid="active-calinfo-built-badge"
+                        title={
+                          activeCalInfoFile.buildMethod === 'scansAndLines'
+                            ? 'Built from GratingCalData scans + .lns expected peak positions'
+                            : 'Built from embedded GratingCalData WDF calibration data'
+                        }
+                        className="font-mono text-[10px] font-semibold uppercase tracking-wide px-1.5 py-0.5 rounded border border-teal-300 bg-teal-50 text-teal-800 whitespace-nowrap"
+                      >
+                        {activeCalInfoFile.buildMethod === 'scansAndLines'
+                          ? 'Built · Scans + .lns'
+                          : 'Built · WDF'}
+                      </span>
+                    )}
+
                     <span className="font-mono text-[11px] tabular-nums text-slate-600 whitespace-nowrap">
-                      {activeCalInfoFile.calInfo.grooveDensity} l/mm · F={activeCalInfoFile.calInfo.focalLengthMm} mm
+                      {activeCalInfoFile.calInfo.grooveDensity} l/mm · F={activeCalInfoFile.calInfo.focalLengthMm.toFixed(2)} mm
                       {activeCalInfoFile.calInfo.rmsDeviation !== null
                         ? ` · RMS ${activeCalInfoFile.calInfo.rmsDeviation.toFixed(4)} cm⁻¹`
                         : ''}
@@ -2250,13 +2384,14 @@ export function SpectrumView({
                 ) : (
                   <span className="text-xs text-amber-900">
                     X-axis is uncalibrated ({activePixelNativeLabel}). Load a matching{' '}
-                    <span className="font-mono">*_CalInfo.txt</span> file to convert to{' '}
+                    <span className="font-mono">*_CalInfo.txt</span> or{' '}
+                    <span className="font-mono">.lns</span> file to build calibration and convert to{' '}
                     <span className="font-mono font-semibold">Abs. cm⁻¹</span>.
                   </span>
                 )}
               </div>
 
-              <div className="flex items-center gap-1.5 shrink-0">
+              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                 {canConvertPixelAxis && effectiveUnit === 'native' && (
                   <button
                     type="button"
@@ -2265,6 +2400,46 @@ export function SpectrumView({
                     className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-medium cursor-pointer whitespace-nowrap transition-colors"
                   >
                     Convert to Abs. cm⁻¹
+                  </button>
+                )}
+                {onBuildCalInfo && activeCalLinesFile && (
+                  <button
+                    type="button"
+                    data-testid="build-calinfo-scans-btn"
+                    onClick={() => {
+                      const builtId = onBuildCalInfo(
+                        activeSampleId,
+                        activeCalLinesFile.id,
+                        'scans',
+                      );
+                      if (builtId) {
+                        setCalInfoOverrideBySample((prev) => ({
+                          ...prev,
+                          [activeSampleId]: builtId,
+                        }));
+                      }
+                    }}
+                    title="Detect peaks across all scans in this GratingCalData WDF, match to the active .lns file, and fit a fresh CalInfo.txt"
+                    className={`inline-flex items-center gap-1 px-2.5 py-1 rounded text-[11px] font-medium cursor-pointer whitespace-nowrap transition-colors ${
+                      activeCalInfoFile
+                        ? 'border border-teal-300 bg-white hover:bg-teal-50 text-teal-900'
+                        : 'bg-teal-600 hover:bg-teal-700 text-white'
+                    }`}
+                  >
+                    <Wrench className="w-3 h-3" aria-hidden="true" />
+                    <span>{activeCalInfoFile ? 'Build from Scans + .lns' : 'Build CalInfo'}</span>
+                  </button>
+                )}
+                {activeCalInfoFile && onDownloadCalInfo && (
+                  <button
+                    type="button"
+                    data-testid="download-calinfo-bar-btn"
+                    onClick={() => onDownloadCalInfo(activeCalInfoFile)}
+                    title={`Download ${activeCalInfoFile.fileName}`}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-indigo-200 bg-white hover:bg-indigo-50 text-indigo-800 text-[11px] font-medium cursor-pointer whitespace-nowrap transition-colors"
+                  >
+                    <Download className="w-3 h-3" aria-hidden="true" />
+                    <span>Save CalInfo.txt</span>
                   </button>
                 )}
                 {onOpenCalInfoClick && (
@@ -2288,7 +2463,7 @@ export function SpectrumView({
                     data-testid="load-lns-btn"
                     onClick={onOpenCalLinesClick}
                     className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-emerald-300 bg-white hover:bg-emerald-50 text-emerald-900 text-[11px] font-medium cursor-pointer whitespace-nowrap transition-colors"
-                    title="Load a Renishaw .lns file to overlay expected emission peak positions as dark green dotted lines"
+                    title="Load a Renishaw .lns file to overlay expected emission peak positions and build CalInfo from scans"
                   >
                     <Crosshair className="w-3 h-3 text-emerald-700" aria-hidden="true" />
                     <span>Load .lns</span>
@@ -2965,7 +3140,10 @@ export function SpectrumView({
                             : '#14532D';
                         const statusText = isFound ? 'Found' : isMissing ? 'Missing' : null;
 
-                        const labelText = line.wavenumberCm1.toFixed(1);
+                        const labelText =
+                          effectiveUnit === 'ramanShift'
+                            ? line.displayX.toFixed(1)
+                            : line.wavenumberCm1.toFixed(1);
                         const widestChars = Math.max(labelText.length, statusText ? statusText.length : 0);
                         const halfW = Math.max(24, widestChars * 3.2);
                         const labelX = Math.min(
@@ -2989,23 +3167,28 @@ export function SpectrumView({
                             ? Math.round(activeGratingPosition.motorStep)
                             : null);
 
+                        const posSummary =
+                          effectiveUnit === 'ramanShift'
+                            ? `${line.displayX.toFixed(2)} cm⁻¹ Raman Shift (${line.wavenumberCm1.toFixed(2)} Abs. cm⁻¹)`
+                            : `${line.wavenumberCm1.toFixed(2)} cm⁻¹`;
+
                         let tooltipText: string;
                         if (isFound && line.matchedErrorRow) {
                           const errSign = line.matchedErrorRow.errorCm1 >= 0 ? '+' : '';
-                          tooltipText = `Found at step ${line.matchedErrorRow.step}: ${line.wavenumberCm1.toFixed(2)} cm⁻¹ (Pixel ${line.matchedErrorRow.pixel.toFixed(2)}, Error ${errSign}${line.matchedErrorRow.errorCm1.toFixed(3)} cm⁻¹)`;
+                          tooltipText = `Found at step ${line.matchedErrorRow.step}: ${posSummary} (Pixel ${line.matchedErrorRow.pixel.toFixed(2)}, Error ${errSign}${line.matchedErrorRow.errorCm1.toFixed(3)} cm⁻¹)`;
                         } else if (isMissing) {
                           tooltipText =
                             stepNum !== null
-                              ? `Missing in CalInfo at step ${stepNum}: expected ${line.wavenumberCm1.toFixed(2)} cm⁻¹`
-                              : `Missing in CalInfo: expected ${line.wavenumberCm1.toFixed(2)} cm⁻¹`;
+                              ? `Missing in CalInfo at step ${stepNum}: expected ${posSummary}`
+                              : `Missing in CalInfo: expected ${posSummary}`;
                           if (line.expectedIntensity !== null) {
                             tooltipText += ` (Expected intensity: ${line.expectedIntensity.toLocaleString()})`;
                           }
                         } else {
                           tooltipText =
                             line.expectedIntensity !== null
-                              ? `Expected .lns peak: ${line.wavenumberCm1.toFixed(2)} cm⁻¹ (Expected intensity: ${line.expectedIntensity.toLocaleString()})`
-                              : `Expected .lns peak: ${line.wavenumberCm1.toFixed(2)} cm⁻¹`;
+                              ? `Expected .lns peak: ${posSummary} (Expected intensity: ${line.expectedIntensity.toLocaleString()})`
+                              : `Expected .lns peak: ${posSummary}`;
                         }
 
                         return (
@@ -3556,6 +3739,13 @@ export function SpectrumView({
           <CalInfoScatterPlot
             calInfo={activeCalInfoFile.calInfo}
             fileName={activeCalInfoFile.fileName}
+            isBuilt={activeCalInfoFile.isBuilt}
+            buildMethod={activeCalInfoFile.buildMethod}
+            onDownloadCalInfo={
+              onDownloadCalInfo ? () => onDownloadCalInfo(activeCalInfoFile) : undefined
+            }
+            laserWavenumberCm1={resolvedCalLaser?.wavenumberCm1 ?? null}
+            laserWavelengthNm={resolvedCalLaser?.wavelengthNm ?? null}
             activeMotorStep={activeGratingPosition?.motorStep ?? null}
             onSelectMotorStep={(step) => {
               const targetIdx = findSpectrumIndexForMotorStep(
@@ -3585,19 +3775,23 @@ export function SpectrumView({
         />
       )}
 
-      {/* 1D Scan Integration / Series Plot (multi-scan 1D series or non-2D embedded MAP block) */}
-      {!isFullscreen && !isMultiOverlay && !has2dSpatialMap && (wdf.maps.length > 0 || totalSpectra > 1) && (
-        <ScanMapChart
-          wdf={wdf}
-          fileName={fileName}
-          traceColor={primaryTrace.color}
-          spectrumIndex={spectrumIndex}
-          totalSpectra={totalSpectra}
-          targetUnit={effectiveUnit}
-          onSelectSpectrum={setSpectrumIndex}
-          onIntegrationWindowChange={setIntegrationWindow}
-        />
-      )}
+      {/* 1D Scan Integration / Series Plot (hidden for GratingCalData calibration sweeps) */}
+      {!isFullscreen &&
+        !isMultiOverlay &&
+        !has2dSpatialMap &&
+        !isActiveGratingCalData &&
+        (wdf.maps.length > 0 || totalSpectra > 1) && (
+          <ScanMapChart
+            wdf={wdf}
+            fileName={fileName}
+            traceColor={primaryTrace.color}
+            spectrumIndex={spectrumIndex}
+            totalSpectra={totalSpectra}
+            targetUnit={effectiveUnit}
+            onSelectSpectrum={setSpectrumIndex}
+            onIntegrationWindowChange={setIntegrationWindow}
+          />
+        )}
 
       {/* Statistics Panel & Detected Peaks (hidden during Fullscreen chart mode) */}
       {!isFullscreen && (
