@@ -1,5 +1,10 @@
 import { WdfDataType, WdfDataUnits, type WdfFile } from './types';
 import { getSpectrum, type SpectralTargetUnit } from './parser';
+import type {
+  GratingCalibrationTrack,
+  GratingRecord,
+  RegistryAnalysisSummary,
+} from '../../registry/types';
 
 const HC_EV_CM = 1.239841984e-4; // h*c in eV·cm
 const DEG_TO_RAD = Math.PI / 180;
@@ -38,6 +43,12 @@ export interface GratingCalInfo {
   focalLengthCorrection: number;
   lensCorrection: [number, number, number, number, number, number];
   rmsDeviation: number | null;
+  /** Weighted RMS (cm^-1) when fitted with band-count & dispersion balancing weights */
+  weightedRmsDeviation?: number | null;
+  /** Equal-weight-per-calibration-band RMS (cm^-1) across all bands present in errorRows */
+  equalBandRmsDeviation?: number | null;
+  /** Human-readable description of the active calibration parameter source / track */
+  sourceDetail?: string | null;
   errorRows: GratingCalErrorRow[];
   uniqueSteps: number[];
   /** Detector optical centre pixel inferred from error rows (e.g. 517 for Centrus 1040px CCD) */
@@ -1565,7 +1576,14 @@ export function matchLinesFileToWdf(
 /* GratingCalData Detection, Synthetic CalInfo Builder & CalInfo.txt Exporter */
 /* -------------------------------------------------------------------------- */
 
-export type BuiltCalInfoMethod = 'wdfEmbedded' | 'scansAndLines';
+export type CalibrationParameterSource =
+  | 'calInfo'
+  | 'registry'
+  | 'wdf'
+  | 'scansUnweighted'
+  | 'scansWeighted';
+
+export type BuiltCalInfoMethod = 'wdfEmbedded' | 'scansAndLines' | 'scansWeighted' | 'registry';
 
 export interface BuiltGratingCalInfoResult {
   calInfo: GratingCalInfo;
@@ -1968,6 +1986,7 @@ export function buildCalInfoFromWdfEmbedded(
   });
 
   const rmsDeviation = Math.sqrt(sse / Math.max(1, errorRows.length));
+  const equalBandRmsDeviation = computeEqualBandRms(errorRows);
   const uniqueSteps = Array.from(new Set(errorRows.map((r) => r.step))).sort((a, b) => a - b);
 
   return {
@@ -1980,6 +1999,8 @@ export function buildCalInfoFromWdfEmbedded(
       ...meta,
       ...wara,
       rmsDeviation,
+      equalBandRmsDeviation,
+      sourceDetail: 'Embedded WARA + XCAL parameters inside WDF',
       errorRows,
       uniqueSteps,
       inferredCentrePixel: bestCentre,
@@ -2063,10 +2084,35 @@ function detectCalibrationScanPeaks(y: Float32Array, xPix: Float32Array): Detect
   return peaks;
 }
 
+function computeEqualBandRms(rows: GratingCalErrorRow[]): number | null {
+  if (rows.length === 0) return null;
+  const byBand = new Map<string, { sumSq: number; count: number }>();
+  for (const r of rows) {
+    const k = r.lineCm1.toFixed(2);
+    const prev = byBand.get(k);
+    if (prev) {
+      prev.sumSq += r.errorCm1 * r.errorCm1;
+      prev.count += 1;
+    } else {
+      byBand.set(k, { sumSq: r.errorCm1 * r.errorCm1, count: 1 });
+    }
+  }
+  if (byBand.size === 0) return null;
+  let meanBandMse = 0;
+  for (const b of byBand.values()) {
+    meanBandMse += b.sumSq / b.count;
+  }
+  return Math.sqrt(meanBandMse / byBand.size);
+}
+
 /**
  * Build a full Renishaw `GratingCalInfo` purely from the raw CCD scans inside a
  * `*_GratingCalData.wdf` file and the expected emission peak positions in a `.lns` file,
  * using sub-pixel peak detection and damped Levenberg-Marquardt Czerny-Turner optimization.
+ *
+ * Supports both `'unweighted'` (standard cm^-1 SSE, matching WiRE) and `'weighted'`
+ * (balanced by `1 / [bandCount * (cm^-1/pixel)^2]` to compensate for wider high-wavenumber
+ * CCD windows and dispersion scaling).
  */
 export function buildCalInfoFromWdfScansAndLines(
   wdf: WdfFile,
@@ -2075,6 +2121,7 @@ export function buildCalInfoFromWdfScansAndLines(
     wdfFileName?: string;
     instrumentSerial?: string | null;
     cameraSerial?: string | null;
+    weighting?: 'unweighted' | 'weighted';
   },
 ): BuiltGratingCalInfoResult {
   if (!wdf.xAxis || wdf.xAxis.values.length < 16) {
@@ -2270,15 +2317,46 @@ export function buildCalInfoFromWdfScansAndLines(
 
   const fdSteps = [1e-4, 1e-3, 1e-2, 1e-7, 1e-3, 1e-4, 1e-8, 1e-10, 1e-13, 1e-16];
 
+  const weighting = options?.weighting ?? 'unweighted';
+
+  const computeBalancedFitWeights = (
+    fitPairs: Array<{ lineCm1: number; pixel: number; step: number }>,
+    candParams: number[],
+  ): number[] => {
+    const mod = makeModel(candParams);
+    const bandCounts = new Map<string, number>();
+    for (const r of fitPairs) {
+      const k = r.lineCm1.toFixed(2);
+      bandCounts.set(k, (bandCounts.get(k) ?? 0) + 1);
+    }
+    const rawWeights = fitPairs.map((r) => {
+      const count = bandCounts.get(r.lineCm1.toFixed(2)) ?? 1;
+      const wnHi = computeAbsWavenumberAtPixel(r.pixel + 0.5, r.step, mod);
+      const wnLo = computeAbsWavenumberAtPixel(r.pixel - 0.5, r.step, mod);
+      const disp =
+        Number.isFinite(wnHi) && Number.isFinite(wnLo)
+          ? Math.max(Math.abs(wnHi - wnLo), 0.05)
+          : 1.0;
+      return 1 / (count * disp * disp);
+    });
+    const meanW =
+      rawWeights.reduce((acc, v) => acc + v, 0) / Math.max(1, rawWeights.length);
+    return meanW > 0 ? rawWeights.map((w) => w / meanW) : rawWeights.map(() => 1);
+  };
+
   const runLmFit = (
     startParams: number[],
     pairs: Array<{ lineCm1: number; pixel: number; step: number }>,
     activeIndices: number[],
     maxIterations = 30,
+    weights?: number[],
   ): { params: number[]; rms: number } => {
     let p = [...startParams];
     const m = activeIndices.length;
     let lambda = 1e-3;
+    const totalWeight = weights
+      ? weights.reduce((acc, w) => acc + w, 0)
+      : Math.max(1, pairs.length);
 
     const evalSse = (cand: number[]): number => {
       const mod = makeModel(cand);
@@ -2286,7 +2364,8 @@ export function buildCalInfoFromWdfScansAndLines(
       for (let i = 0; i < pairs.length; i++) {
         const err = computeAbsWavenumberAtPixel(pairs[i].pixel, pairs[i].step, mod) - pairs[i].lineCm1;
         if (!Number.isFinite(err)) return Infinity;
-        sse += err * err;
+        const w = weights ? weights[i] : 1;
+        sse += w * err * err;
       }
       return sse;
     };
@@ -2301,6 +2380,7 @@ export function buildCalInfoFromWdfScansAndLines(
         const r = pairs[i];
         const f0 = computeAbsWavenumberAtPixel(r.pixel, r.step, baseMod) - r.lineCm1;
         if (!Number.isFinite(f0)) continue;
+        const w = weights ? weights[i] : 1;
         const J = new Array<number>(m).fill(0);
         for (let a = 0; a < m; a++) {
           const idx = activeIndices[a];
@@ -2311,9 +2391,9 @@ export function buildCalInfoFromWdfScansAndLines(
           J[a] = Number.isFinite(f1) ? (f1 - f0) / h : 0;
         }
         for (let a = 0; a < m; a++) {
-          JTr[a] += J[a] * f0;
+          JTr[a] += w * J[a] * f0;
           for (let b = a; b < m; b++) {
-            JTJ[a][b] += J[a] * J[b];
+            JTJ[a][b] += w * J[a] * J[b];
           }
         }
       }
@@ -2355,7 +2435,7 @@ export function buildCalInfoFromWdfScansAndLines(
       }
     }
 
-    return { params: p, rms: Math.sqrt(currentSse / Math.max(1, pairs.length)) };
+    return { params: p, rms: Math.sqrt(currentSse / Math.max(1e-9, totalWeight)) };
   };
 
   // Keep zeroOffsetDeg fixed (0 or WARA value) & c1 fixed (1 or WARA value) so focal length and zero offset stay well-conditioned
@@ -2379,22 +2459,36 @@ export function buildCalInfoFromWdfScansAndLines(
   // Stage 3: tight match (±4 px), reject outlier peak mismatches, fit full 5th-order lens polynomial
   pairs = filterInlierPairs(matchScanPeaksToLines(params, 4), params, 1.5, 4.0);
   if (pairs.length >= 14) {
-    params = runLmFit(params, pairs, [1, 2, 3, 4, 6, 7, 8, 9], 35).params;
+    const stage3Weights =
+      weighting === 'weighted' ? computeBalancedFitWeights(pairs, params) : undefined;
+    params = runLmFit(params, pairs, [1, 2, 3, 4, 6, 7, 8, 9], 35, stage3Weights).params;
   }
 
   // Stage 4: final tight re-match (±3 px) with final motor steps and polish fit
   pairs = filterInlierPairs(matchScanPeaksToLines(params, 3), params, 1.2, 3.5);
+  let finalWeights: number[] | undefined;
   if (pairs.length >= 14) {
-    params = runLmFit(params, pairs, [1, 2, 3, 4, 6, 7, 8, 9], 25).params;
+    finalWeights =
+      weighting === 'weighted' ? computeBalancedFitWeights(pairs, params) : undefined;
+    params = runLmFit(params, pairs, [1, 2, 3, 4, 6, 7, 8, 9], 30, finalWeights).params;
   }
 
   // Final tight re-match & sort by (step ascending, lineCm1 ascending)
   const finalModel = makeModel(params);
   let sse = 0;
+  let weightedSse = 0;
+  let weightedSum = 0;
+  const weightForFinal =
+    weighting === 'weighted' ? computeBalancedFitWeights(pairs, params) : null;
+
   const errorRows: GratingCalErrorRow[] = pairs
-    .map((r) => {
+    .map((r, idx) => {
       const wnPred = computeAbsWavenumberAtPixel(r.pixel, r.step, finalModel);
       const err = Number.isFinite(wnPred) ? wnPred - r.lineCm1 : 0;
+      if (weightForFinal) {
+        weightedSse += weightForFinal[idx] * err * err;
+        weightedSum += weightForFinal[idx];
+      }
       return {
         lineCm1: Math.round(r.lineCm1 * 100) / 100,
         pixel: Math.round(r.pixel * 100) / 100,
@@ -2408,11 +2502,14 @@ export function buildCalInfoFromWdfScansAndLines(
     sse += row.errorCm1 * row.errorCm1;
   }
   const rmsDeviation = Math.sqrt(sse / Math.max(1, errorRows.length));
+  const weightedRmsDeviation =
+    weightForFinal && weightedSum > 0 ? Math.sqrt(weightedSse / weightedSum) : null;
+  const equalBandRmsDeviation = computeEqualBandRms(errorRows);
   const uniqueSteps = Array.from(new Set(errorRows.map((r) => r.step))).sort((a, b) => a - b);
 
   return {
     fileName: builtFileName,
-    method: 'scansAndLines',
+    method: weighting === 'weighted' ? 'scansWeighted' : 'scansAndLines',
     matchedPeaks: errorRows.length,
     scansUsed: uniqueSteps.length,
     calInfo: {
@@ -2425,6 +2522,12 @@ export function buildCalInfoFromWdfScansAndLines(
       focalLengthCorrection: params[3],
       lensCorrection: [params[4], params[5], params[6], params[7], params[8], params[9]],
       rmsDeviation,
+      weightedRmsDeviation,
+      equalBandRmsDeviation,
+      sourceDetail:
+        weighting === 'weighted'
+          ? 'Band-count & dispersion weighted (1 / [N_band · (cm⁻¹/px)²])'
+          : 'Unweighted cm⁻¹ least-squares (Scans + .lns)',
       errorRows,
       uniqueSteps,
       inferredCentrePixel: centrePixel,
@@ -2439,7 +2542,8 @@ export function buildCalInfoFromWdfScansAndLines(
  *
  * - `mode: 'auto'` (default): Uses embedded WDF `WARA`+`XCAL` for exact WiRE parity when present
  *   and consistent with any loaded `.lns` file; otherwise solves directly from raw scans + `.lns`.
- * - `mode: 'scans'`: Always detects peaks across raw scans in the WDF and fits against `.lns`.
+ * - `mode: 'scans'`: Always detects peaks across raw scans in the WDF and fits against `.lns` (unweighted).
+ * - `mode: 'scansWeighted'`: Same as `'scans'`, but weighted by `1 / [bandCount * (cm^-1/px)^2]`.
  * - `mode: 'embedded'`: Only extracts embedded `WARA`+`XCAL` blocks.
  */
 export function buildCalInfoFromWdf(
@@ -2447,7 +2551,7 @@ export function buildCalInfoFromWdf(
   options: {
     wdfFileName: string;
     linesFile?: CalibrationLinesFile | null;
-    mode?: 'auto' | 'embedded' | 'scans';
+    mode?: 'auto' | 'embedded' | 'scans' | 'scansWeighted';
     instrumentSerial?: string | null;
     cameraSerial?: string | null;
   },
@@ -2455,9 +2559,12 @@ export function buildCalInfoFromWdf(
   const mode = options.mode ?? 'auto';
   const linesFile = options.linesFile ?? null;
 
-  if (mode === 'scans') {
+  if (mode === 'scans' || mode === 'scansWeighted') {
     if (!linesFile) return null;
-    return buildCalInfoFromWdfScansAndLines(wdf, linesFile, options);
+    return buildCalInfoFromWdfScansAndLines(wdf, linesFile, {
+      ...options,
+      weighting: mode === 'scansWeighted' ? 'weighted' : 'unweighted',
+    });
   }
 
   if (mode === 'embedded') {
@@ -2491,6 +2598,373 @@ export function buildCalInfoFromWdf(
   }
 
   return null;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Latest Registry (.reg / .rrg) Grating Calibration Parameter Extractor      */
+/* -------------------------------------------------------------------------- */
+
+export interface RegistryCalibrationSourceCandidate {
+  id: string;
+  fileName: string;
+  folderName: string | null;
+  summary: RegistryAnalysisSummary;
+}
+
+function parseRegistryFilenameDateStamp(fileName: string): number | null {
+  const m = fileName.match(/(?:^|[^0-9])(19\d{2}|20\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])(?:[^0-9]|$)/);
+  if (!m) return null;
+  return Number(m[1]) * 10000 + Number(m[2]) * 100 + Number(m[3]);
+}
+
+function registryHasCalibratableGrating(summary: RegistryAnalysisSummary): boolean {
+  return summary.gratings.some((g) =>
+    g.calibrations.some(
+      (c) =>
+        c.focalLength0 !== null &&
+        Number.isFinite(c.focalLength0) &&
+        c.focalLength0 > 10 &&
+        c.includeAngle !== null &&
+        Number.isFinite(c.includeAngle),
+    ),
+  );
+}
+
+function registryHasMatchingGroove(summary: RegistryAnalysisSummary, targetGroove: number): boolean {
+  return summary.gratings.some((g) => {
+    const nameTok = extractGratingToken(g.gratingName);
+    if (nameTok && Number(nameTok) === targetGroove) return true;
+    return g.calibrations.some((c) => c.grooveDensity === targetGroove);
+  });
+}
+
+function registryHasCalibratedTrack(summary: RegistryAnalysisSummary): boolean {
+  return summary.gratings.some((g) =>
+    g.calibrations.some((c) => c.calibrationStatus === 1 && c.focalLength0 !== null),
+  );
+}
+
+/**
+ * Select the latest loaded system `.reg` / `.rrg` file containing grating calibration parameters
+ * for a given `GratingCalData` WDF file.
+ *
+ * Prioritizes:
+ *  1. Matching spectrometer serial number (if present on both WDF and registry)
+ *  2. Registries containing a grating with matching groove density (so mixed demo registries don't mismatch)
+ *  3. Most recent date stamp (`YYYYMMDD` in `.reg`/`.rrg` filename, then `lastCollectionTimestamp`),
+ *     breaking ties in favor of `_sys` calibrated registries.
+ */
+export function selectLatestCalibrationRegistry<T extends RegistryCalibrationSourceCandidate>(
+  registryFiles: readonly T[],
+  wdf?: WdfFile | null,
+  wdfFileName?: string | null,
+): T | null {
+  const valid = registryFiles.filter((r) => registryHasCalibratableGrating(r.summary));
+  if (valid.length === 0) return null;
+
+  let pool = valid;
+
+  const wdfSerial = wdf?.summary.spectrometerSerialNumber?.trim().toLowerCase() || null;
+  if (wdfSerial) {
+    const serialMatches = pool.filter(
+      (r) => r.summary.metadata.instrumentSerialNumber?.trim().toLowerCase() === wdfSerial,
+    );
+    if (serialMatches.length > 0) {
+      pool = serialMatches;
+    }
+  }
+
+  if (wdf) {
+    const targetGroove = extractGrooveDensityFromWdf(wdf, wdfFileName);
+    const grooveMatches = pool.filter((r) => registryHasMatchingGroove(r.summary, targetGroove));
+    if (grooveMatches.length > 0) {
+      pool = grooveMatches;
+    }
+  }
+
+  const rankCandidate = (r: T): [number, number, number, number] => {
+    const fnDate = parseRegistryFilenameDateStamp(r.fileName) ?? 0;
+    const tsMs = r.summary.metadata.lastCollectionTimestamp
+      ? Date.parse(r.summary.metadata.lastCollectionTimestamp) || 0
+      : 0;
+    const isCalibrated = registryHasCalibratedTrack(r.summary) ? 1 : 0;
+    const isSys = /_sys\.(rrg|reg)$/i.test(r.fileName) ? 1 : 0;
+    return [fnDate, tsMs, isCalibrated, isSys];
+  };
+
+  let best = pool[0];
+  let bestRank = rankCandidate(best);
+  for (let i = 1; i < pool.length; i++) {
+    const cand = pool[i];
+    const r = rankCandidate(cand);
+    for (let k = 0; k < r.length; k++) {
+      if (r[k] !== bestRank[k]) {
+        if (r[k] > bestRank[k]) {
+          best = cand;
+          bestRank = r;
+        }
+        break;
+      }
+    }
+  }
+  return best;
+}
+
+function selectBestRegistryTrackForWdf(
+  summary: RegistryAnalysisSummary,
+  wdf: WdfFile,
+  wdfFileName: string,
+): { grating: GratingRecord; track: GratingCalibrationTrack } | null {
+  const wxda = wdf.propertySets['WXDA'];
+  const wdfLaserStr =
+    typeof wxda?.['LaserName'] === 'string' && wxda['LaserName'].trim()
+      ? wxda['LaserName']
+      : wdfFileName;
+  const wdfGratingStr =
+    typeof wxda?.['GratingName'] === 'string' && wxda['GratingName'].trim()
+      ? wxda['GratingName']
+      : wdfFileName;
+  const targetGroove = extractGrooveDensityFromWdf(wdf, wdfFileName);
+  const targetLaserTok =
+    extractWavelengthToken(wdfLaserStr) ?? extractWavelengthToken(wdfFileName);
+  const targetModeHint = /hires/i.test(wdfLaserStr)
+    ? 'hires'
+    : /hisens/i.test(wdfLaserStr)
+      ? 'hisens'
+      : null;
+
+  let bestPair: { grating: GratingRecord; track: GratingCalibrationTrack } | null = null;
+  let bestScore = -1;
+
+  for (const grating of summary.gratings) {
+    const gratingNameTok = extractGratingToken(grating.gratingName);
+    for (const track of grating.calibrations) {
+      if (
+        track.focalLength0 === null ||
+        !Number.isFinite(track.focalLength0) ||
+        track.focalLength0 <= 10 ||
+        track.includeAngle === null ||
+        !Number.isFinite(track.includeAngle)
+      ) {
+        continue;
+      }
+      let score = 0;
+      const trackGroove = track.grooveDensity ?? (gratingNameTok ? Number(gratingNameTok) : null);
+      if (trackGroove === targetGroove) score += 80;
+      if (
+        grating.gratingName &&
+        normalizeLabel(grating.gratingName) === normalizeLabel(wdfGratingStr)
+      ) {
+        score += 30;
+      }
+      const trackLaserStr = track.laserName ?? track.laserKey ?? '';
+      const trackLaserTok = extractWavelengthToken(trackLaserStr);
+      if (targetLaserTok && trackLaserTok && targetLaserTok === trackLaserTok) {
+        score += 55;
+      }
+      if (targetModeHint) {
+        if (targetModeHint === 'hires' && /hires/i.test(trackLaserStr)) score += 20;
+        if (targetModeHint === 'hisens' && /hisens/i.test(trackLaserStr)) score += 20;
+      }
+      if (track.calibrationStatus === 1) score += 35;
+      if (track.focalLength1 !== null && track.focalLength1 !== 0) score += 8;
+      if (
+        track.lensDistortion &&
+        (track.lensDistortion[0] !== 0 || track.lensDistortion[2] !== 0)
+      ) {
+        score += 8;
+      }
+
+      if (score > bestScore) {
+        bestScore = score;
+        bestPair = { grating, track };
+      }
+    }
+  }
+
+  return bestPair;
+}
+
+/**
+ * Build a `GratingCalInfo` using the grating calibration parameters stored in a Renishaw
+ * `.reg` / `.rrg` registry file, evaluated against the active `GratingCalData.wdf` peaks
+ * (`XCAL` triples when present, or raw scan peaks matched to `.lns` otherwise).
+ */
+export function buildCalInfoFromRegistry(
+  registryFile: RegistryCalibrationSourceCandidate,
+  wdf: WdfFile,
+  options?: {
+    wdfFileName?: string;
+    linesFile?: CalibrationLinesFile | null;
+  },
+): BuiltGratingCalInfoResult | null {
+  const wdfFileName = options?.wdfFileName || 'GratingCalData.wdf';
+  const matched = selectBestRegistryTrackForWdf(registryFile.summary, wdf, wdfFileName);
+  if (!matched) return null;
+
+  const { grating, track } = matched;
+  const meta = extractCalMetadataFromWdf(wdf, wdfFileName, options?.linesFile, {
+    instrumentSerial: registryFile.summary.metadata.instrumentSerialNumber,
+  });
+
+  const grooveDensity = track.grooveDensity ?? meta.grooveDensity;
+  const spectralOrder = track.gratingOrder && track.gratingOrder > 0 ? track.gratingOrder : 1;
+  const focalLengthMm = track.focalLength0!;
+  const focalLengthCorrection = track.focalLength1 ?? 0;
+
+  // Registry stores Grating Include Angle and Grating ZeroOffset in radians
+  const rawAngle = track.includeAngle!;
+  const includedAngleDeg = Math.abs(rawAngle) <= Math.PI ? rawAngle * RAD_TO_DEG : rawAngle;
+  const rawZero = track.zeroOffset ?? 0;
+  const zeroOffsetDeg = Math.abs(rawZero) <= Math.PI ? rawZero * RAD_TO_DEG : rawZero;
+
+  const embeddedWara = readEmbeddedWaraParams(wdf);
+  const motorStepSizeStepsPerDeg =
+    grating.stepSize !== null && Number.isFinite(grating.stepSize) && Math.abs(grating.stepSize) > 1
+      ? grating.stepSize
+      : embeddedWara?.motorStepSizeStepsPerDeg ?? -1316;
+
+  const lensCorrection: [number, number, number, number, number, number] = track.lensDistortion
+    ? [
+        track.lensDistortion[0],
+        track.lensDistortion[1],
+        track.lensDistortion[2],
+        track.lensDistortion[3],
+        track.lensDistortion[4],
+        track.lensDistortion[5],
+      ]
+    : [0, 1, 0, 0, 0, 0];
+
+  const xMaxPix =
+    wdf.xAxis && wdf.xAxis.values.length > 0 ? wdf.xAxis.values[wdf.xAxis.values.length - 1] : 1040;
+  const isWideCcd = xMaxPix > 600;
+  const centrePixel = isWideCcd ? 517 : Math.round(xMaxPix / 2);
+  const pixelWidthMm = isWideCcd ? 0.026 : 0.025;
+
+  const model = {
+    grooveDensity,
+    spectralOrder,
+    zeroOffsetDeg,
+    motorStepSizeStepsPerDeg,
+    includedAngleDeg,
+    focalLengthMm,
+    focalLengthCorrection,
+    lensCorrection,
+    inferredCentrePixel: centrePixel,
+    inferredPixelWidthMm: pixelWidthMm,
+  };
+
+  // Evaluate registry parameters on WDF XCAL triples if present; otherwise match raw scan peaks to .lns
+  let triples = readEmbeddedXcalTriples(wdf);
+  if (!triples && options?.linesFile && wdf.xAxis && wdf.xAxis.values.length >= 16) {
+    const centerOrigin = wdf.origins.find(
+      (o) =>
+        /^CenterWaveNo/i.test(o.label) ||
+        (o.dataType === WdfDataType.Spectral && o.units === WdfDataUnits.Wavenumber),
+    );
+    const collectOrigin = wdf.origins.find((o) => /^CollectType/i.test(o.label));
+    const hasType1 = Boolean(
+      collectOrigin && collectOrigin.values.some((v) => Number(v) === 1),
+    );
+    if (centerOrigin) {
+      const xVals = wdf.xAxis.values;
+      const edgeMargin = Math.max(8, Math.round(xVals.length * 0.008));
+      const matchedTriples: Array<{ lineCm1: number; pixel: number; step: number }> = [];
+      const totalSpectra = Math.min(wdf.header.spectraCollected, centerOrigin.values.length);
+      for (let s = 0; s < totalSpectra; s++) {
+        const cwn = Number(centerOrigin.values[s]);
+        if (!Number.isFinite(cwn) || cwn <= 0) continue;
+        if (hasType1 && collectOrigin && Number(collectOrigin.values[s]) === 0) continue;
+        const step = Math.round(solveMotorStepForCenterWavenumber(cwn, model));
+        if (!Number.isFinite(step)) continue;
+        const peaks = detectCalibrationScanPeaks(getSpectrum(wdf, s), xVals);
+        for (const entry of options.linesFile.lines) {
+          const predPx = solvePixelForAbsWavenumber(entry.wavenumberCm1, step, model);
+          if (
+            !Number.isFinite(predPx) ||
+            predPx < xVals[0] + edgeMargin ||
+            predPx > xVals[xVals.length - 1] - edgeMargin
+          ) {
+            continue;
+          }
+          let bestPk: DetectedScanPeak | null = null;
+          let bestDist = 12;
+          for (const pk of peaks) {
+            const d = Math.abs(pk.pixel - predPx);
+            if (d < bestDist) {
+              bestDist = d;
+              bestPk = pk;
+            }
+          }
+          if (bestPk) {
+            matchedTriples.push({ lineCm1: entry.wavenumberCm1, pixel: bestPk.pixel, step });
+          }
+        }
+      }
+      if (matchedTriples.length >= 4) {
+        triples = matchedTriples;
+      }
+    }
+  }
+
+  let sse = 0;
+  const errorRows: GratingCalErrorRow[] = (triples ?? [])
+    .map((t) => {
+      const wnPred = computeAbsWavenumberAtPixel(t.pixel, t.step, model);
+      const err = Number.isFinite(wnPred) ? wnPred - t.lineCm1 : 0;
+      return {
+        lineCm1: Math.round(t.lineCm1 * 100) / 100,
+        pixel: Math.round(t.pixel * 100) / 100,
+        step: Math.round(t.step),
+        errorCm1: Math.round(err * 1000) / 1000,
+      };
+    })
+    .sort((a, b) => (a.step !== b.step ? a.step - b.step : a.lineCm1 - b.lineCm1));
+
+  for (const r of errorRows) sse += r.errorCm1 * r.errorCm1;
+  const rmsDeviation = errorRows.length > 0 ? Math.sqrt(sse / errorRows.length) : null;
+  const equalBandRmsDeviation = computeEqualBandRms(errorRows);
+  const uniqueSteps = Array.from(new Set(errorRows.map((r) => r.step))).sort((a, b) => a - b);
+
+  const trackLabelParts = [
+    registryFile.fileName,
+    track.laserName || track.laserKey || null,
+    grating.gratingName || `${grooveDensity} l/mm`,
+    track.calibrationStatus === 0 ? 'uncalibrated default' : null,
+  ].filter(Boolean);
+
+  const builtFileName = deriveBuiltCalInfoFileName(wdfFileName);
+
+  return {
+    fileName: builtFileName,
+    method: 'registry',
+    matchedPeaks: errorRows.length,
+    scansUsed: uniqueSteps.length,
+    calInfo: {
+      sourceName: registryFile.fileName,
+      ...meta,
+      instrumentSerial:
+        registryFile.summary.metadata.instrumentSerialNumber ?? meta.instrumentSerial,
+      laserName: track.laserName ?? meta.laserName,
+      gratingName: grating.gratingName ?? meta.gratingName,
+      grooveDensity,
+      spectralOrder,
+      zeroOffsetDeg,
+      motorStepSizeStepsPerDeg,
+      includedAngleDeg,
+      focalLengthMm,
+      focalLengthCorrection,
+      lensCorrection,
+      rmsDeviation,
+      equalBandRmsDeviation,
+      sourceDetail: trackLabelParts.join(' · '),
+      errorRows,
+      uniqueSteps,
+      inferredCentrePixel: centrePixel,
+      inferredPixelWidthMm: pixelWidthMm,
+      fitVerificationRmsDiff: 0,
+    },
+  };
 }
 
 /**

@@ -3,7 +3,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import {
+  buildCalInfoFromRegistry,
   buildCalInfoFromWdf,
+  buildCalInfoFromWdfScansAndLines,
   computeAbsWavenumberAtPixel,
   computeCalInfoErrorScatterStats,
   convertPixelsWithGratingCal,
@@ -28,9 +30,11 @@ import {
   projectCalibrationLinesForDisplay,
   resolveCalibrationLaserWavenumber,
   resolveSpectrumGratingPosition,
+  selectLatestCalibrationRegistry,
   solveMotorStepForCenterWavenumber,
   solvePixelForAbsWavenumber,
 } from './index.ts';
+import { parseRegistry, summarizeRegistry } from '../../registry/index.ts';
 
 const CAL_INFO_PATH = path.resolve('public/assets/aistudio/405nm_2400_CalInfo_e6fd5b43.txt');
 const CAL_INFO_532_PATH = path.resolve('public/assets/aistudio/532nm_2400_CalInfo_31c177af.txt');
@@ -45,6 +49,9 @@ const GRATING_CAL_660_WDF_PATH = path.resolve(
 const LNS_532_PATH = path.resolve('public/assets/aistudio/Virsa_532nm_2400_624d841b.txt');
 const LNS_660_PATH = path.resolve('public/assets/aistudio/Virsa_660_1500.lns_246e0cce.txt');
 const LNS_785_PATH = path.resolve('public/assets/aistudio/Virsa_785nm_1500_02e1f898.txt');
+const REG_VIRSA_2025_PATH = path.resolve('public/assets/aistudio/AJ4F17_20250813_sys_47160748.txt');
+const REG_INVIA_PATH = path.resolve('public/assets/aistudio/ANJ351_AGENZIA_inVia_7988e490.txt');
+const REG_INVIA_2026_PATH = path.resolve('public/assets/aistudio/F8UE48_20260407_sys_719b89e1.txt');
 
 test('parseGratingCalInfo parses 405nm_2400_CalInfo.txt metadata, optical parameters, and 486 error rows', () => {
   const rawBytes = fs.readFileSync(CAL_INFO_PATH);
@@ -790,6 +797,132 @@ test('buildCalInfoFromWdf scans mode builds accurate CalInfo from raw scans + .l
     Math.abs(reparsed.focalLengthMm - built.calInfo.focalLengthMm) < 0.02,
   );
 });
+
+test('registry parameter source extracts full optical parameters, picks latest matching .reg/.rrg, and builds GratingCalInfo', () => {
+  const parseRegSummary = (filePath: string) => {
+    const raw = fs.readFileSync(filePath);
+    const parsed = parseRegistry(new Uint8Array(raw));
+    return summarizeRegistry(parsed);
+  };
+
+  const virsaSummary = parseRegSummary(REG_VIRSA_2025_PATH);
+  const inviaSummary = parseRegSummary(REG_INVIA_PATH);
+  const invia2026Summary = parseRegSummary(REG_INVIA_2026_PATH);
+
+  // Verify extractGratings populates focalLength1, 6-element lensDistortion, and resolved laserName
+  const virsa1500 = virsaSummary.gratings.find((g) => /1500/.test(g.gratingName ?? ''));
+  assert.ok(virsa1500, 'Expected 1500 l/mm grating in AJ4F17_20250813_sys.rrg');
+  const calibratedTrack = virsa1500.calibrations.find((c) => c.calibrationStatus === 1);
+  assert.ok(calibratedTrack, 'Expected calibrated track in Virsa 1500 grating');
+  assert.ok(calibratedTrack.focalLength0 !== null && calibratedTrack.focalLength0 > 180);
+  assert.ok(calibratedTrack.focalLength1 !== null);
+  assert.ok(calibratedTrack.lensDistortion !== null && calibratedTrack.lensDistortion.length === 6);
+  assert.ok(calibratedTrack.laserName && /nm|785|532|660|405|hires|hisens/i.test(calibratedTrack.laserName));
+
+  const wdf660Buf = fs.readFileSync(GRATING_CAL_660_WDF_PATH);
+  const wdf660 = parseWdf(
+    wdf660Buf.buffer.slice(wdf660Buf.byteOffset, wdf660Buf.byteOffset + wdf660Buf.byteLength),
+  );
+
+  // Latest matching registry selection: prefers Virsa 1500 l/mm over newer inVia 1800 l/mm, and picks newer date when same groove
+  const selected = selectLatestCalibrationRegistry(
+    [
+      { id: 'reg-invia-old', fileName: 'ANJ351_AGENZIA_inVia.reg', folderName: null, summary: inviaSummary },
+      { id: 'reg-virsa-older', fileName: 'AJ4F17_20240101_sys.rrg', folderName: null, summary: virsaSummary },
+      { id: 'reg-virsa-latest', fileName: 'AJ4F17_20250813_sys.rrg', folderName: null, summary: virsaSummary },
+      { id: 'reg-invia-2026', fileName: 'F8UE48_20260407_sys.reg', folderName: null, summary: invia2026Summary },
+    ],
+    wdf660,
+    '660nm_1500_GratingCalData.wdf',
+  );
+  assert.ok(selected);
+  assert.equal(selected.id, 'reg-virsa-latest');
+
+  // Build GratingCalInfo from registry and verify radian->degree conversion & error evaluation
+  const builtReg = buildCalInfoFromRegistry(selected, wdf660, {
+    wdfFileName: '660nm_1500_GratingCalData.wdf',
+  });
+  assert.ok(builtReg);
+  assert.equal(builtReg.method, 'registry');
+  assert.equal(builtReg.calInfo.grooveDensity, 1500);
+  // Registry stores Grating Include Angle in radians (~0.664 rad -> ~38.06 deg)
+  assert.ok(
+    builtReg.calInfo.includedAngleDeg > 25 && builtReg.calInfo.includedAngleDeg < 45,
+    `Expected includedAngleDeg in degrees (~38°), got ${builtReg.calInfo.includedAngleDeg}`,
+  );
+  assert.ok(
+    Math.abs(builtReg.calInfo.zeroOffsetDeg) < 2,
+    `Expected zeroOffsetDeg in degrees near 0°, got ${builtReg.calInfo.zeroOffsetDeg}`,
+  );
+  assert.ok(builtReg.calInfo.focalLengthMm > 180 && builtReg.calInfo.focalLengthMm < 230);
+  assert.equal(builtReg.calInfo.lensCorrection.length, 6);
+  assert.ok(builtReg.calInfo.errorRows.length > 500);
+  assert.ok(builtReg.calInfo.rmsDeviation !== null && Number.isFinite(builtReg.calInfo.rmsDeviation));
+  assert.ok(builtReg.calInfo.sourceDetail?.includes('AJ4F17_20250813_sys.rrg'));
+});
+
+test('weighted scans+.lns model compensates for band count and dispersion scaling and differs from unweighted model', () => {
+  const lns660 = parseCalibrationLines(fs.readFileSync(LNS_660_PATH, 'utf8'), 'Virsa_660_1500.lns');
+  const wdf660Buf = fs.readFileSync(GRATING_CAL_660_WDF_PATH);
+  const wdf660 = parseWdf(
+    wdf660Buf.buffer.slice(wdf660Buf.byteOffset, wdf660Buf.byteOffset + wdf660Buf.byteLength),
+  );
+
+  const unweighted = buildCalInfoFromWdfScansAndLines(wdf660, lns660, {
+    wdfFileName: '660nm_1500_GratingCalData.wdf',
+    weighting: 'unweighted',
+  });
+  const weighted = buildCalInfoFromWdfScansAndLines(wdf660, lns660, {
+    wdfFileName: '660nm_1500_GratingCalData.wdf',
+    weighting: 'weighted',
+  });
+
+  assert.equal(unweighted.method, 'scansAndLines');
+  assert.equal(weighted.method, 'scansWeighted');
+  assert.ok(unweighted.matchedPeaks >= 600);
+  assert.ok(weighted.matchedPeaks >= 600);
+
+  assert.ok(
+    unweighted.calInfo.rmsDeviation !== null && unweighted.calInfo.rmsDeviation < 0.2,
+    `Expected unweighted RMS < 0.2 cm^-1, got ${unweighted.calInfo.rmsDeviation}`,
+  );
+  assert.ok(
+    weighted.calInfo.rmsDeviation !== null && weighted.calInfo.rmsDeviation < 0.25,
+    `Expected weighted model raw RMS < 0.25 cm^-1, got ${weighted.calInfo.rmsDeviation}`,
+  );
+  assert.ok(
+    weighted.calInfo.weightedRmsDeviation !== null &&
+      weighted.calInfo.weightedRmsDeviation !== undefined &&
+      weighted.calInfo.weightedRmsDeviation < 0.2,
+    `Expected weighted RMS < 0.2 cm^-1, got ${weighted.calInfo.weightedRmsDeviation}`,
+  );
+  assert.ok(
+    weighted.calInfo.equalBandRmsDeviation !== null &&
+      weighted.calInfo.equalBandRmsDeviation !== undefined,
+  );
+  assert.equal(unweighted.calInfo.weightedRmsDeviation, null);
+
+  // Weighted fit should produce measurably distinct optical parameters from the unweighted fit
+  const paramDiff =
+    Math.abs(weighted.calInfo.focalLengthMm - unweighted.calInfo.focalLengthMm) +
+    Math.abs(weighted.calInfo.includedAngleDeg - unweighted.calInfo.includedAngleDeg) +
+    Math.abs(weighted.calInfo.lensCorrection[0] - unweighted.calInfo.lensCorrection[0]);
+  assert.ok(
+    paramDiff > 1e-5,
+    `Expected weighted and unweighted models to yield distinct parameters, diff=${paramDiff}`,
+  );
+
+  // Unified buildCalInfoFromWdf mode: 'scansWeighted' delegates cleanly
+  const viaUnified = buildCalInfoFromWdf(wdf660, {
+    wdfFileName: '660nm_1500_GratingCalData.wdf',
+    linesFile: lns660,
+    mode: 'scansWeighted',
+  });
+  assert.ok(viaUnified);
+  assert.equal(viaUnified.method, 'scansWeighted');
+  assert.equal(viaUnified.calInfo.rmsDeviation, weighted.calInfo.rmsDeviation);
+});
+
 
 
 

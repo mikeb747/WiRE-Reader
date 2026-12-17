@@ -424,13 +424,30 @@ export function CalInfoScatterPlot({
               <span
                 data-testid="calinfo-scatter-built-tag"
                 title={
-                  buildMethod === 'scansAndLines'
-                    ? 'CalInfo fitted from GratingCalData scans and .lns expected peak positions'
-                    : 'CalInfo reconstructed from embedded GratingCalData WDF calibration data'
+                  calInfo.sourceDetail ??
+                  (buildMethod === 'scansWeighted'
+                    ? 'Weighted Levenberg-Marquardt fit from GratingCalData scans and .lns (balanced by band count and dispersion)'
+                    : buildMethod === 'scansAndLines'
+                      ? 'Unweighted Levenberg-Marquardt fit from GratingCalData scans and .lns'
+                      : buildMethod === 'registry'
+                        ? 'Calibration parameters read from the latest loaded .reg / .rrg file'
+                        : 'Calibration parameters read from embedded GratingCalData WDF blocks')
                 }
-                className="font-mono text-[10px] font-semibold uppercase tracking-wide px-1.5 py-0.5 rounded border border-teal-300 bg-teal-50 text-teal-800 whitespace-nowrap"
+                className={`font-mono text-[10px] font-semibold uppercase tracking-wide px-1.5 py-0.5 rounded border whitespace-nowrap ${
+                  buildMethod === 'scansWeighted'
+                    ? 'border-violet-300 bg-violet-50 text-violet-800'
+                    : buildMethod === 'registry'
+                      ? 'border-emerald-300 bg-emerald-50 text-emerald-800'
+                      : 'border-teal-300 bg-teal-50 text-teal-800'
+                }`}
               >
-                {buildMethod === 'scansAndLines' ? 'Built · Scans + .lns' : 'Built · WDF'}
+                {buildMethod === 'scansWeighted'
+                  ? 'Scans + .lns · Weighted'
+                  : buildMethod === 'scansAndLines'
+                    ? 'Scans + .lns · Unweighted'
+                    : buildMethod === 'registry'
+                      ? 'Latest .reg'
+                      : '.wdf File'}
               </span>
             )}
             {calInfo.laserName && (
@@ -586,6 +603,22 @@ export function CalInfoScatterPlot({
                           {rmsValue !== null ? `${rmsValue.toFixed(4)} cm⁻¹` : '—'}
                         </dd>
                       </div>
+                      {calInfo.weightedRmsDeviation != null && (
+                        <div className="flex justify-between gap-2">
+                          <dt className="text-violet-700 font-sans font-medium">Weighted RMS</dt>
+                          <dd className="text-violet-900 font-semibold">
+                            {calInfo.weightedRmsDeviation.toFixed(4)} cm⁻¹
+                          </dd>
+                        </div>
+                      )}
+                      {calInfo.equalBandRmsDeviation != null && (
+                        <div className="flex justify-between gap-2">
+                          <dt className="text-slate-500 font-sans">Equal-Band RMS</dt>
+                          <dd className="text-slate-800">
+                            {calInfo.equalBandRmsDeviation.toFixed(4)} cm⁻¹
+                          </dd>
+                        </div>
+                      )}
                     </dl>
                   </div>
 
@@ -617,6 +650,14 @@ export function CalInfoScatterPlot({
                       Calibration Metadata
                     </div>
                     <dl className="space-y-1 font-mono tabular-nums text-[11px]">
+                      {calInfo.sourceDetail && (
+                        <div className="flex justify-between gap-2">
+                          <dt className="text-slate-500 font-sans shrink-0">Parameter Source</dt>
+                          <dd className="text-slate-900 truncate" title={calInfo.sourceDetail}>
+                            {calInfo.sourceDetail}
+                          </dd>
+                        </div>
+                      )}
                       <div className="flex justify-between gap-2">
                         <dt className="text-slate-500 font-sans">Date / Time</dt>
                         <dd className="text-slate-900 truncate">{calInfo.dateTime ?? '—'}</dd>

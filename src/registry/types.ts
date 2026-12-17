@@ -458,12 +458,15 @@ export interface GratingCalibrationTrack {
   readonly trackIndex: string;
   readonly areaKeyId: number | null;
   readonly laserKey: string | null;
+  readonly laserName: string | null;
   readonly focusMode: number | null;
   readonly grooveDensity: number | null;
   readonly gratingOrder: number | null;
   readonly focalLength0: number | null;
+  readonly focalLength1: number | null;
   readonly includeAngle: number | null;
   readonly zeroOffset: number | null;
+  readonly lensDistortion: readonly [number, number, number, number, number, number] | null;
   readonly staticDynamicOffset: number | null;
   readonly calibrationStatus: number | null;
   readonly sectionPath: string;

@@ -15,19 +15,22 @@ import {
   Trash2,
   Upload,
   Waves,
-  Wrench,
   X,
   ZoomIn,
 } from 'lucide-react';
 import {
   autoSmoothSpectrum,
   autoSubtractBaseline,
+  buildCalInfoFromRegistry,
+  buildCalInfoFromWdfEmbedded,
+  buildCalInfoFromWdfScansAndLines,
   convertPixelsWithGratingCal,
   convertXAxis,
   detectPeaks,
   findSpectrumIndexForMotorStep,
   fitPeakCurve,
   getSpectrum,
+  hasEmbeddedWdfGratingCal,
   interpolateAxisAtPixel,
   isGratingCalDataWdf,
   isPixelAxisWdf,
@@ -38,11 +41,13 @@ import {
   resolveCalibrationLaserWavenumber,
   resolveSpectrumGratingPosition,
   samplePeakCurve,
+  selectLatestCalibrationRegistry,
   smoothSpectrumSavitzkyGolay,
   subtractBaseline,
   WdfDataUnits,
   type AutoBaselineResult,
   type AutoSmoothResult,
+  type CalibrationParameterSource,
   type CurveFitMethod,
   type CurveFitResult,
   type GratingCalInfo,
@@ -56,7 +61,12 @@ import { CalInfoScatterPlot } from './CalInfoScatterPlot';
 import { DataArithmeticModal } from './DataArithmeticModal';
 import { ScanMapChart, type ActiveIntegrationWindow } from './ScanMapChart';
 import { SpatialMapOverlay } from './SpatialMapOverlay';
-import type { LoadedCalInfoFile, LoadedCalibrationLinesFile, LoadedSample } from './Sidebar';
+import type {
+  LoadedCalInfoFile,
+  LoadedCalibrationLinesFile,
+  LoadedRegistryFile,
+  LoadedSample,
+} from './Sidebar';
 import { TraceColorPicker } from './TraceColorPicker';
 
 export type BaselineStrength = 'auto' | 'gentle' | 'standard' | 'aggressive';
@@ -94,11 +104,12 @@ interface SpectrumViewProps {
   wdf: WdfFile;
   fileName: string;
   calInfoFiles?: LoadedCalInfoFile[];
+  registryFiles?: LoadedRegistryFile[];
   onOpenCalInfoClick?: () => void;
   onBuildCalInfo?: (
     sampleId: string,
     linesFileId: string | null,
-    mode?: 'auto' | 'scans',
+    mode?: 'auto' | 'scans' | 'scansWeighted',
   ) => string | null;
   onDownloadCalInfo?: (calFile: LoadedCalInfoFile) => void;
   calLinesFiles?: LoadedCalibrationLinesFile[];
@@ -612,8 +623,8 @@ export function SpectrumView({
   wdf,
   fileName,
   calInfoFiles = [],
+  registryFiles = [],
   onOpenCalInfoClick,
-  onBuildCalInfo,
   onDownloadCalInfo,
   calLinesFiles = [],
   onOpenCalLinesClick,
@@ -636,7 +647,13 @@ export function SpectrumView({
 }: SpectrumViewProps) {
   const [spectrumIndex, setSpectrumIndex] = useState(0);
   const [calInfoOverrideBySample, setCalInfoOverrideBySample] = useState<Record<string, string>>({});
+  const [calParamSourceBySample, setCalParamSourceBySample] = useState<
+    Record<string, CalibrationParameterSource>
+  >({});
   const [calLinesOverrideBySample, setCalLinesOverrideBySample] = useState<Record<string, string>>({});
+  const scansFitCacheRef = useRef<
+    Map<string, { file: LoadedCalInfoFile | null; error: string | null }>
+  >(new Map());
   const [showCalLines, setShowCalLines] = useState(true);
   const [showPeaks, setShowPeaks] = useState(true);
   const [curveFitEnabled, setCurveFitEnabled] = useState(true);
@@ -758,21 +775,226 @@ export function SpectrumView({
     [samples, activeSampleId],
   );
 
-  const activeCalInfoFile = useMemo<LoadedCalInfoFile | null>(() => {
-    if (calInfoFiles.length === 0) return null;
+  const uploadedCalInfoFiles = useMemo(
+    () => calInfoFiles.filter((c) => !c.isBuilt),
+    [calInfoFiles],
+  );
+
+  // Source 1: Uploaded *_CalInfo.txt file
+  const uploadedCalInfoFile = useMemo<LoadedCalInfoFile | null>(() => {
+    if (uploadedCalInfoFiles.length === 0) return null;
     const overrideId = calInfoOverrideBySample[activeSampleId];
     if (overrideId) {
-      const found = calInfoFiles.find((c) => c.id === overrideId);
+      const found = uploadedCalInfoFiles.find((c) => c.id === overrideId);
       if (found) return found;
     }
     const matchedId = matchCalInfoToWdf(
       wdf,
       fileName,
       activeSampleObj?.folderName ?? null,
-      calInfoFiles,
+      uploadedCalInfoFiles,
     );
-    return calInfoFiles.find((c) => c.id === matchedId) ?? calInfoFiles[0] ?? null;
-  }, [calInfoFiles, calInfoOverrideBySample, activeSampleId, wdf, fileName, activeSampleObj]);
+    return uploadedCalInfoFiles.find((c) => c.id === matchedId) ?? uploadedCalInfoFiles[0] ?? null;
+  }, [uploadedCalInfoFiles, calInfoOverrideBySample, activeSampleId, wdf, fileName, activeSampleObj]);
+
+  // Source 3: Embedded WARA + XCAL parameters inside the WDF file
+  const embeddedWdfCalInfo = useMemo<LoadedCalInfoFile | null>(() => {
+    if (!isActivePixelAxis || !hasEmbeddedWdfGratingCal(wdf)) return null;
+    const built = buildCalInfoFromWdfEmbedded(wdf, { wdfFileName: fileName });
+    if (!built) return null;
+    return {
+      id: `wdf-cal:${activeSampleId}`,
+      fileName: built.fileName,
+      folderName: activeSampleObj?.folderName ?? null,
+      sourceLabel: `${fileName} (embedded WDF)`,
+      calInfo: built.calInfo,
+      isBuilt: true,
+      buildMethod: 'wdfEmbedded',
+      sourceWdfId: activeSampleId,
+    };
+  }, [isActivePixelAxis, wdf, fileName, activeSampleId, activeSampleObj]);
+
+  // Resolve active .lns file without circular dependency on activeCalInfoFile
+  const activeCalLinesFile = useMemo<LoadedCalibrationLinesFile | null>(() => {
+    if (calLinesFiles.length === 0) return null;
+    const overrideId = calLinesOverrideBySample[activeSampleId];
+    if (overrideId) {
+      const found = calLinesFiles.find((l) => l.id === overrideId);
+      if (found) return found;
+    }
+    const hintCalInfo = uploadedCalInfoFile?.calInfo ?? embeddedWdfCalInfo?.calInfo ?? null;
+    const matchedId = matchLinesFileToWdf(
+      wdf,
+      fileName,
+      activeSampleObj?.folderName ?? null,
+      hintCalInfo,
+      calLinesFiles,
+    );
+    return calLinesFiles.find((l) => l.id === matchedId) ?? calLinesFiles[0] ?? null;
+  }, [
+    calLinesFiles,
+    calLinesOverrideBySample,
+    activeSampleId,
+    wdf,
+    fileName,
+    activeSampleObj,
+    uploadedCalInfoFile,
+    embeddedWdfCalInfo,
+  ]);
+
+  // Source 2: Latest loaded system .reg / .rrg file containing matching grating calibration parameters
+  const latestRegistryCandidate = useMemo(
+    () => (isActivePixelAxis ? selectLatestCalibrationRegistry(registryFiles, wdf, fileName) : null),
+    [isActivePixelAxis, registryFiles, wdf, fileName],
+  );
+
+  const registryCalInfo = useMemo<LoadedCalInfoFile | null>(() => {
+    if (!isActivePixelAxis || !latestRegistryCandidate) return null;
+    const built = buildCalInfoFromRegistry(latestRegistryCandidate, wdf, {
+      wdfFileName: fileName,
+      linesFile: activeCalLinesFile?.linesFile ?? null,
+    });
+    if (!built) return null;
+    return {
+      id: `reg-cal:${activeSampleId}:${latestRegistryCandidate.id}`,
+      fileName: built.fileName,
+      folderName: latestRegistryCandidate.folderName,
+      sourceLabel: latestRegistryCandidate.fileName,
+      calInfo: built.calInfo,
+      isBuilt: true,
+      buildMethod: 'registry',
+      sourceWdfId: activeSampleId,
+    };
+  }, [
+    isActivePixelAxis,
+    latestRegistryCandidate,
+    wdf,
+    fileName,
+    activeCalLinesFile,
+    activeSampleId,
+  ]);
+
+  // Auto-select best available parameter source when the user hasn't picked one for this sample
+  const autoCalParamSource = useMemo<CalibrationParameterSource | null>(() => {
+    if (!isActivePixelAxis) return null;
+    if (
+      uploadedCalInfoFile &&
+      (!embeddedWdfCalInfo ||
+        uploadedCalInfoFile.calInfo.grooveDensity === embeddedWdfCalInfo.calInfo.grooveDensity)
+    ) {
+      return 'calInfo';
+    }
+    if (embeddedWdfCalInfo) return 'wdf';
+    if (activeCalLinesFile) return 'scansUnweighted';
+    if (registryCalInfo) return 'registry';
+    if (uploadedCalInfoFile) return 'calInfo';
+    return null;
+  }, [
+    isActivePixelAxis,
+    uploadedCalInfoFile,
+    embeddedWdfCalInfo,
+    activeCalLinesFile,
+    registryCalInfo,
+  ]);
+
+  const isCalParamSourceAvailable = (src: CalibrationParameterSource): boolean => {
+    switch (src) {
+      case 'calInfo':
+        return Boolean(uploadedCalInfoFile);
+      case 'registry':
+        return Boolean(registryCalInfo);
+      case 'wdf':
+        return Boolean(embeddedWdfCalInfo);
+      case 'scansUnweighted':
+      case 'scansWeighted':
+        return Boolean(activeCalLinesFile);
+    }
+  };
+
+  const userChosenCalSource = calParamSourceBySample[activeSampleId] ?? null;
+  const effectiveCalParamSource: CalibrationParameterSource | null =
+    userChosenCalSource && isCalParamSourceAvailable(userChosenCalSource)
+      ? userChosenCalSource
+      : autoCalParamSource;
+
+  // Sources 4 & 5: Calculated from WDF scans + .lns (Unweighted or Band/Dispersion-Weighted), computed lazily & cached
+  const activeScansFitResult = useMemo<{ file: LoadedCalInfoFile | null; error: string | null }>(() => {
+    if (
+      !isActivePixelAxis ||
+      !activeCalLinesFile ||
+      (effectiveCalParamSource !== 'scansUnweighted' && effectiveCalParamSource !== 'scansWeighted')
+    ) {
+      return { file: null, error: null };
+    }
+    const weighting = effectiveCalParamSource === 'scansWeighted' ? 'weighted' : 'unweighted';
+    const cacheKey = `${activeSampleId}:${activeCalLinesFile.id}:${weighting}`;
+    const cached = scansFitCacheRef.current.get(cacheKey);
+    if (cached) return cached;
+
+    try {
+      const built = buildCalInfoFromWdfScansAndLines(wdf, activeCalLinesFile.linesFile, {
+        wdfFileName: fileName,
+        weighting,
+      });
+      const entry = {
+        file: {
+          id: `scans-cal:${cacheKey}`,
+          fileName: built.fileName,
+          folderName: activeSampleObj?.folderName ?? null,
+          sourceLabel:
+            weighting === 'weighted'
+              ? `${fileName} + ${activeCalLinesFile.fileName} (weighted)`
+              : `${fileName} + ${activeCalLinesFile.fileName} (unweighted)`,
+          calInfo: built.calInfo,
+          isBuilt: true,
+          buildMethod: built.method,
+          sourceWdfId: activeSampleId,
+        } satisfies LoadedCalInfoFile,
+        error: null,
+      };
+      scansFitCacheRef.current.set(cacheKey, entry);
+      return entry;
+    } catch (err) {
+      const entry = {
+        file: null,
+        error: err instanceof Error ? err.message : 'Unable to fit calibration from scans + .lns.',
+      };
+      scansFitCacheRef.current.set(cacheKey, entry);
+      return entry;
+    }
+  }, [
+    isActivePixelAxis,
+    activeCalLinesFile,
+    effectiveCalParamSource,
+    activeSampleId,
+    wdf,
+    fileName,
+    activeSampleObj,
+  ]);
+
+  const activeCalInfoFile = useMemo<LoadedCalInfoFile | null>(() => {
+    if (!isActivePixelAxis) return null;
+    switch (effectiveCalParamSource) {
+      case 'calInfo':
+        return uploadedCalInfoFile;
+      case 'registry':
+        return registryCalInfo;
+      case 'wdf':
+        return embeddedWdfCalInfo;
+      case 'scansUnweighted':
+      case 'scansWeighted':
+        return activeScansFitResult.file;
+      default:
+        return null;
+    }
+  }, [
+    isActivePixelAxis,
+    effectiveCalParamSource,
+    uploadedCalInfoFile,
+    registryCalInfo,
+    embeddedWdfCalInfo,
+    activeScansFitResult,
+  ]);
 
   const activeGratingPosition = useMemo(() => {
     if (!isActivePixelAxis || !activeCalInfoFile) return null;
@@ -785,31 +1007,6 @@ export function SpectrumView({
       activeGratingPosition?.isCalibratable &&
       activeGratingPosition.motorStep !== null,
   );
-
-  const activeCalLinesFile = useMemo<LoadedCalibrationLinesFile | null>(() => {
-    if (calLinesFiles.length === 0) return null;
-    const overrideId = calLinesOverrideBySample[activeSampleId];
-    if (overrideId) {
-      const found = calLinesFiles.find((l) => l.id === overrideId);
-      if (found) return found;
-    }
-    const matchedId = matchLinesFileToWdf(
-      wdf,
-      fileName,
-      activeSampleObj?.folderName ?? null,
-      activeCalInfoFile?.calInfo ?? null,
-      calLinesFiles,
-    );
-    return calLinesFiles.find((l) => l.id === matchedId) ?? calLinesFiles[0] ?? null;
-  }, [
-    calLinesFiles,
-    calLinesOverrideBySample,
-    activeSampleId,
-    wdf,
-    fileName,
-    activeSampleObj,
-    activeCalInfoFile,
-  ]);
 
   const activePixelNativeLabel = useMemo(() => {
     const wxdaLabel =
@@ -912,7 +1109,10 @@ export function SpectrumView({
         motorStep: number;
         laserWavenumberCm1: number;
       } | null = null;
-      if (isPixelAxisWdf(sample.wdf) && calInfoFiles.length > 0) {
+      if (
+        isPixelAxisWdf(sample.wdf) &&
+        (sample.id === activeSampleId ? Boolean(activeCalInfoFile) : calInfoFiles.length > 0)
+      ) {
         const sampleCalFile =
           sample.id === activeSampleId
             ? activeCalInfoFile
@@ -2316,7 +2516,7 @@ export function SpectrumView({
 
                 {activeCalInfoFile ? (
                   <>
-                    {calInfoFiles.length > 1 ? (
+                    {effectiveCalParamSource === 'calInfo' && uploadedCalInfoFiles.length > 1 ? (
                       <select
                         aria-label="Select CalInfo calibration file"
                         value={activeCalInfoFile.id}
@@ -2328,7 +2528,7 @@ export function SpectrumView({
                         }
                         className="max-w-[210px] px-2 py-0.5 rounded border border-indigo-200 bg-white text-xs font-mono text-slate-800 focus:outline-none focus:border-indigo-500 cursor-pointer"
                       >
-                        {calInfoFiles.map((c) => (
+                        {uploadedCalInfoFiles.map((c) => (
                           <option key={c.id} value={c.id}>
                             {c.fileName}
                           </option>
@@ -2337,33 +2537,32 @@ export function SpectrumView({
                     ) : (
                       <span
                         data-testid="active-calinfo-name"
-                        title={activeCalInfoFile.fileName}
-                        className="max-w-[200px] truncate font-mono text-[11px] font-medium px-1.5 py-0.5 rounded bg-white border border-indigo-200 text-indigo-900"
-                      >
-                        {activeCalInfoFile.fileName}
-                      </span>
-                    )}
-
-                    {activeCalInfoFile.isBuilt && (
-                      <span
-                        data-testid="active-calinfo-built-badge"
                         title={
-                          activeCalInfoFile.buildMethod === 'scansAndLines'
-                            ? 'Built from GratingCalData scans + .lns expected peak positions'
-                            : 'Built from embedded GratingCalData WDF calibration data'
+                          effectiveCalParamSource === 'registry' && latestRegistryCandidate
+                            ? latestRegistryCandidate.fileName
+                            : activeCalInfoFile.fileName
                         }
-                        className="font-mono text-[10px] font-semibold uppercase tracking-wide px-1.5 py-0.5 rounded border border-teal-300 bg-teal-50 text-teal-800 whitespace-nowrap"
+                        className="max-w-[210px] truncate font-mono text-[11px] font-medium px-1.5 py-0.5 rounded bg-white border border-indigo-200 text-indigo-900"
                       >
-                        {activeCalInfoFile.buildMethod === 'scansAndLines'
-                          ? 'Built · Scans + .lns'
-                          : 'Built · WDF'}
+                        {effectiveCalParamSource === 'registry' && latestRegistryCandidate
+                          ? latestRegistryCandidate.fileName
+                          : activeCalInfoFile.fileName}
                       </span>
                     )}
 
-                    <span className="font-mono text-[11px] tabular-nums text-slate-600 whitespace-nowrap">
-                      {activeCalInfoFile.calInfo.grooveDensity} l/mm · F={activeCalInfoFile.calInfo.focalLengthMm.toFixed(2)} mm
+                    <span
+                      data-testid="active-calinfo-summary"
+                      className="font-mono text-[11px] tabular-nums text-slate-600 whitespace-nowrap"
+                    >
+                      {activeCalInfoFile.calInfo.grooveDensity} l/mm · Offset{' '}
+                      {activeCalInfoFile.calInfo.zeroOffsetDeg.toFixed(4)}° · Angle{' '}
+                      {activeCalInfoFile.calInfo.includedAngleDeg.toFixed(3)}° · F=
+                      {activeCalInfoFile.calInfo.focalLengthMm.toFixed(2)} mm
                       {activeCalInfoFile.calInfo.rmsDeviation !== null
                         ? ` · RMS ${activeCalInfoFile.calInfo.rmsDeviation.toFixed(4)} cm⁻¹`
+                        : ''}
+                      {activeCalInfoFile.calInfo.weightedRmsDeviation != null
+                        ? ` · W-RMS ${activeCalInfoFile.calInfo.weightedRmsDeviation.toFixed(4)} cm⁻¹`
                         : ''}
                     </span>
 
@@ -2384,8 +2583,9 @@ export function SpectrumView({
                 ) : (
                   <span className="text-xs text-amber-900">
                     X-axis is uncalibrated ({activePixelNativeLabel}). Load a matching{' '}
-                    <span className="font-mono">*_CalInfo.txt</span> or{' '}
-                    <span className="font-mono">.lns</span> file to build calibration and convert to{' '}
+                    <span className="font-mono">*_CalInfo.txt</span>,{' '}
+                    <span className="font-mono">.reg/.rrg</span>, or{' '}
+                    <span className="font-mono">.lns</span> file to convert to{' '}
                     <span className="font-mono font-semibold">Abs. cm⁻¹</span>.
                   </span>
                 )}
@@ -2402,40 +2602,12 @@ export function SpectrumView({
                     Convert to Abs. cm⁻¹
                   </button>
                 )}
-                {onBuildCalInfo && activeCalLinesFile && (
-                  <button
-                    type="button"
-                    data-testid="build-calinfo-scans-btn"
-                    onClick={() => {
-                      const builtId = onBuildCalInfo(
-                        activeSampleId,
-                        activeCalLinesFile.id,
-                        'scans',
-                      );
-                      if (builtId) {
-                        setCalInfoOverrideBySample((prev) => ({
-                          ...prev,
-                          [activeSampleId]: builtId,
-                        }));
-                      }
-                    }}
-                    title="Detect peaks across all scans in this GratingCalData WDF, match to the active .lns file, and fit a fresh CalInfo.txt"
-                    className={`inline-flex items-center gap-1 px-2.5 py-1 rounded text-[11px] font-medium cursor-pointer whitespace-nowrap transition-colors ${
-                      activeCalInfoFile
-                        ? 'border border-teal-300 bg-white hover:bg-teal-50 text-teal-900'
-                        : 'bg-teal-600 hover:bg-teal-700 text-white'
-                    }`}
-                  >
-                    <Wrench className="w-3 h-3" aria-hidden="true" />
-                    <span>{activeCalInfoFile ? 'Build from Scans + .lns' : 'Build CalInfo'}</span>
-                  </button>
-                )}
                 {activeCalInfoFile && onDownloadCalInfo && (
                   <button
                     type="button"
                     data-testid="download-calinfo-bar-btn"
                     onClick={() => onDownloadCalInfo(activeCalInfoFile)}
-                    title={`Download ${activeCalInfoFile.fileName}`}
+                    title={`Download ${activeCalInfoFile.fileName} using currently selected calibration parameters`}
                     className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-indigo-200 bg-white hover:bg-indigo-50 text-indigo-800 text-[11px] font-medium cursor-pointer whitespace-nowrap transition-colors"
                   >
                     <Download className="w-3 h-3" aria-hidden="true" />
@@ -2454,7 +2626,7 @@ export function SpectrumView({
                     }`}
                   >
                     <Upload className="w-3 h-3" aria-hidden="true" />
-                    <span>{activeCalInfoFile ? 'Load CalInfo' : 'Load CalInfo (.txt)'}</span>
+                    <span>{uploadedCalInfoFile ? 'Load CalInfo' : 'Load CalInfo (.txt)'}</span>
                   </button>
                 )}
                 {!activeCalLinesFile && onOpenCalLinesClick && (
@@ -2463,13 +2635,119 @@ export function SpectrumView({
                     data-testid="load-lns-btn"
                     onClick={onOpenCalLinesClick}
                     className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-emerald-300 bg-white hover:bg-emerald-50 text-emerald-900 text-[11px] font-medium cursor-pointer whitespace-nowrap transition-colors"
-                    title="Load a Renishaw .lns file to overlay expected emission peak positions and build CalInfo from scans"
+                    title="Load a Renishaw .lns file to overlay expected emission peak positions and fit calibration models from scans"
                   >
                     <Crosshair className="w-3 h-3 text-emerald-700" aria-hidden="true" />
                     <span>Load .lns</span>
                   </button>
                 )}
               </div>
+            </div>
+
+            {/* Calibration Parameter Source Selector (5 sources) */}
+            <div
+              className={`mt-1.5 pt-1.5 border-t flex flex-wrap items-center gap-x-2.5 gap-y-1.5 ${
+                activeCalInfoFile ? 'border-indigo-200/70' : 'border-amber-200/80'
+              }`}
+            >
+              <span className="text-[11px] font-semibold text-slate-700 whitespace-nowrap">
+                Parameters:
+              </span>
+              <div
+                role="group"
+                aria-label="Calibration parameter source"
+                data-testid="cal-param-source-selector"
+                className="inline-flex flex-wrap items-center rounded border border-indigo-200/90 bg-white overflow-hidden divide-x divide-indigo-100"
+              >
+                {(
+                  [
+                    {
+                      id: 'calInfo',
+                      label: 'CalInfo.txt',
+                      available: Boolean(uploadedCalInfoFile),
+                      tooltip: uploadedCalInfoFile
+                        ? `Use parameters saved in ${uploadedCalInfoFile.fileName}`
+                        : 'Load a *_CalInfo.txt file to enable',
+                    },
+                    {
+                      id: 'registry',
+                      label: 'Latest .reg',
+                      available: Boolean(registryCalInfo),
+                      tooltip: latestRegistryCandidate
+                        ? `Use grating calibration parameters from ${latestRegistryCandidate.fileName}`
+                        : 'Load a Renishaw .reg / .rrg file with grating calibration parameters to enable',
+                    },
+                    {
+                      id: 'wdf',
+                      label: '.wdf File',
+                      available: Boolean(embeddedWdfCalInfo),
+                      tooltip: embeddedWdfCalInfo
+                        ? 'Use calibration parameters embedded inside this .wdf file (WARA + XCAL)'
+                        : 'This .wdf file has no embedded WARA + XCAL calibration parameters',
+                    },
+                    {
+                      id: 'scansUnweighted',
+                      label: 'Scans + .lns (Unweighted)',
+                      available: Boolean(activeCalLinesFile),
+                      tooltip: activeCalLinesFile
+                        ? `Fit unweighted cm⁻¹ least-squares model from scan peaks + ${activeCalLinesFile.fileName}`
+                        : 'Load a matching .lns file to fit from GratingCalData scans',
+                    },
+                    {
+                      id: 'scansWeighted',
+                      label: 'Scans + .lns (Weighted)',
+                      available: Boolean(activeCalLinesFile),
+                      tooltip: activeCalLinesFile
+                        ? `Fit band-count & dispersion-weighted model (1 / [N_band · (cm⁻¹/px)²]) from scan peaks + ${activeCalLinesFile.fileName}`
+                        : 'Load a matching .lns file to fit weighted model from GratingCalData scans',
+                    },
+                  ] as const
+                ).map((opt) => {
+                  const isActive = effectiveCalParamSource === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      data-testid={`cal-source-${opt.id}`}
+                      aria-pressed={isActive}
+                      disabled={!opt.available}
+                      title={opt.tooltip}
+                      onClick={() =>
+                        setCalParamSourceBySample((prev) => ({
+                          ...prev,
+                          [activeSampleId]: opt.id,
+                        }))
+                      }
+                      className={`px-2 py-1 text-[11px] font-medium whitespace-nowrap transition-colors ${
+                        !opt.available
+                          ? 'text-slate-400 bg-slate-50/70 cursor-not-allowed'
+                          : isActive
+                            ? 'bg-indigo-600 text-white cursor-pointer'
+                            : 'text-slate-700 hover:bg-indigo-50 hover:text-indigo-900 cursor-pointer'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {activeScansFitResult.error ? (
+                <span
+                  data-testid="cal-source-error"
+                  className="font-mono text-[11px] text-rose-700"
+                >
+                  {activeScansFitResult.error}
+                </span>
+              ) : activeCalInfoFile?.calInfo.sourceDetail ? (
+                <span
+                  data-testid="cal-source-detail"
+                  className="font-mono text-[11px] text-slate-600 truncate max-w-[460px]"
+                  title={activeCalInfoFile.calInfo.sourceDetail}
+                >
+                  {activeCalInfoFile.calInfo.sourceDetail}
+                </span>
+              ) : null}
             </div>
 
             {activeCalLinesFile && (

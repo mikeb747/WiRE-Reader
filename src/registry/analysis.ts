@@ -455,17 +455,39 @@ export function extractGratings(
 
       for (const trackIdx of trackKeys) {
         const trackPath = `${calPath}\\${trackIdx}`;
+        const lensVals = [0, 1, 2, 3, 4, 5].map((idx) =>
+          getWireNumber(doc, `${trackPath}\\Lens Distortion ${idx}`),
+        );
+        const hasAnyLens = lensVals.some((v) => v !== null);
+        const lensDistortion: readonly [number, number, number, number, number, number] | null =
+          hasAnyLens
+            ? [
+                lensVals[0] ?? 0,
+                lensVals[1] ?? 1,
+                lensVals[2] ?? 0,
+                lensVals[3] ?? 0,
+                lensVals[4] ?? 0,
+                lensVals[5] ?? 0,
+              ]
+            : null;
+        const resolvedLaserName = laserKey
+          ? getWireString(doc, `${systemRoot.path}\\Laser Collection\\${laserKey}\\LaserName`)
+          : null;
+
         calibrations.push({
           calibrationIndex: calIdx,
           trackIndex: trackIdx,
           areaKeyId,
           laserKey,
+          laserName: resolvedLaserName,
           focusMode,
           grooveDensity: getWireNumber(doc, `${trackPath}\\Grating Groove Density`),
           gratingOrder: getWireNumber(doc, `${trackPath}\\Grating Order`),
           focalLength0: getWireNumber(doc, `${trackPath}\\Focal Length 0`),
+          focalLength1: getWireNumber(doc, `${trackPath}\\Focal Length 1`),
           includeAngle: getWireNumber(doc, `${trackPath}\\Grating Include Angle`),
           zeroOffset: getWireNumber(doc, `${trackPath}\\Grating ZeroOffset`),
+          lensDistortion,
           staticDynamicOffset: getWireNumber(doc, `${trackPath}\\Static Dynamic Offset`),
           calibrationStatus,
           sectionPath: trackPath,

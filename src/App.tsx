@@ -834,7 +834,11 @@ export default function App() {
   }, [samples, calLinesFiles, calInfoFiles, activeRegistryFile]);
 
   const handleBuildCalInfoForSample = useCallback(
-    (sampleId: string, linesFileId: string | null, mode: 'auto' | 'scans' = 'scans'): string | null => {
+    (
+      sampleId: string,
+      linesFileId: string | null,
+      mode: 'auto' | 'scans' | 'scansWeighted' = 'scans',
+    ): string | null => {
       const sample = samples.find((s) => s.id === sampleId);
       if (!sample) return null;
       const linesEntry = linesFileId
@@ -863,9 +867,11 @@ export default function App() {
           fileName: built.fileName,
           folderName: sample.folderName,
           sourceLabel:
-            built.method === 'scansAndLines'
-              ? `Built from ${built.scansUsed} scans + .lns`
-              : 'Built from WDF',
+            built.method === 'scansWeighted'
+              ? `Weighted fit (${built.scansUsed} scans + .lns)`
+              : built.method === 'scansAndLines'
+                ? `Unweighted fit (${built.scansUsed} scans + .lns)`
+                : 'Built from WDF',
           calInfo: built.calInfo,
           isBuilt: true,
           buildMethod: built.method,
@@ -1437,6 +1443,7 @@ export default function App() {
               wdf={activeSample.wdf}
               fileName={activeSample.fileName}
               calInfoFiles={calInfoFiles}
+              registryFiles={registryFiles}
               onOpenCalInfoClick={() => calInfoFileInputRef.current?.click()}
               onBuildCalInfo={handleBuildCalInfoForSample}
               onDownloadCalInfo={handleDownloadCalInfo}
