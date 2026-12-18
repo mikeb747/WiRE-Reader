@@ -8,10 +8,12 @@ import {
   buildCalInfoFromWdfScansAndLines,
   computeAbsWavenumberAtPixel,
   computeCalInfoErrorScatterStats,
+  computePerBandCalibrationSummary,
   convertPixelsWithGratingCal,
   decodeCalInfoTextBytes,
   deriveBuiltCalInfoFileName,
   detectPeaks,
+  evaluateCalInfoWithOverrides,
   findSpectrumIndexForMotorStep,
   formatGratingCalInfoText,
   getSpectrum,
@@ -922,6 +924,87 @@ test('weighted scans+.lns model compensates for band count and dispersion scalin
   assert.equal(viaUnified.method, 'scansWeighted');
   assert.equal(viaUnified.calInfo.rmsDeviation, weighted.calInfo.rmsDeviation);
 });
+
+test('computePerBandCalibrationSummary calculates Found, Expected, Missing counts and per-band RMS accurately', () => {
+  const cal660 = parseGratingCalInfo(fs.readFileSync(CAL_INFO_660_PATH, 'utf8'), '660nm_1500_CalInfo.txt');
+  const lns660 = parseCalibrationLines(fs.readFileSync(LNS_660_PATH, 'utf8'), 'Virsa_660_1500.lns');
+
+  const summary = computePerBandCalibrationSummary(cal660, {
+    linesFile: lns660,
+    pixelMin: 0,
+    pixelMax: 1039,
+    laserWavenumberCm1: 1e7 / 660,
+  });
+
+  assert.ok(summary.length >= 23, `Expected at least 23 calibration bands, got ${summary.length}`);
+  const totalFound = summary.reduce((acc, row) => acc + row.foundCount, 0);
+  assert.equal(totalFound, cal660.errorRows.length, 'Total found across bands must match CalInfo errorRows');
+
+  for (const row of summary) {
+    assert.ok(row.expectedCount >= row.foundCount, `expectedCount (${row.expectedCount}) >= foundCount (${row.foundCount})`);
+    assert.equal(row.expectedCount - row.foundCount, row.missingCount);
+    assert.ok(row.ramanShiftCm1 !== null && Number.isFinite(row.ramanShiftCm1));
+    if (row.foundCount > 0) {
+      assert.ok(row.rmsErrorCm1 !== null && Number.isFinite(row.rmsErrorCm1));
+      assert.ok(row.worstErrorStep !== null);
+    }
+    if (row.missingCount > 0) {
+      assert.ok(row.firstMissingStep !== null);
+    }
+  }
+
+  // Inject a synthetic .lns band right in the middle of the sweep that is never found in errorRows
+  const syntheticLns = {
+    ...lns660,
+    lines: [...lns660.lines, { wavenumberCm1: 13200.0, expectedIntensity: 5000 }].sort(
+      (a, b) => a.wavenumberCm1 - b.wavenumberCm1,
+    ),
+  };
+  const summaryWithMissing = computePerBandCalibrationSummary(cal660, {
+    linesFile: syntheticLns,
+    pixelMin: 0,
+    pixelMax: 1039,
+  });
+  const missingBand = summaryWithMissing.find((r) => Math.abs(r.lineCm1 - 13200) < 0.01);
+  assert.ok(missingBand, 'Synthetic completely missing .lns band should appear in summary');
+  assert.equal(missingBand.foundCount, 0);
+  assert.ok(missingBand.expectedCount > 0);
+  assert.equal(missingBand.missingCount, missingBand.expectedCount);
+  assert.equal(missingBand.detectionRatePct, 0);
+  assert.ok(missingBand.firstMissingStep !== null);
+  assert.equal(missingBand.rmsErrorCm1, null);
+});
+
+test('evaluateCalInfoWithOverrides preserves exact base RMS with empty overrides and updates residuals live', () => {
+  const cal660 = parseGratingCalInfo(fs.readFileSync(CAL_INFO_660_PATH, 'utf8'), '660nm_1500_CalInfo.txt');
+
+  const unchanged = evaluateCalInfoWithOverrides(cal660, {});
+  assert.equal(unchanged.isModified, false);
+  assert.equal(unchanged.deltaRmsCm1, 0);
+  assert.equal(unchanged.calInfo, cal660);
+
+  // Perturbing focal length by +2 mm should increase RMS noticeably and recompute every error row
+  const perturbed = evaluateCalInfoWithOverrides(cal660, {
+    focalLengthMm: cal660.focalLengthMm + 2.0,
+  });
+  assert.equal(perturbed.isModified, true);
+  assert.equal(perturbed.calInfo.focalLengthMm, cal660.focalLengthMm + 2.0);
+  assert.equal(perturbed.calInfo.errorRows.length, cal660.errorRows.length);
+  assert.ok(perturbed.rmsDeviation !== null && perturbed.baseRmsDeviation !== null);
+  assert.ok(
+    perturbed.rmsDeviation > perturbed.baseRmsDeviation + 0.5,
+    `Expected +2mm focal length shift to raise RMS > base+0.5, got ${perturbed.rmsDeviation} vs ${perturbed.baseRmsDeviation}`,
+  );
+  assert.ok(perturbed.deltaRmsCm1 !== null && perturbed.deltaRmsCm1 > 0.5);
+
+  // Perturbing zeroOffsetDeg by +0.02 deg should shift all residuals systematically
+  const shiftedZero = evaluateCalInfoWithOverrides(cal660, {
+    zeroOffsetDeg: cal660.zeroOffsetDeg + 0.02,
+  });
+  assert.equal(shiftedZero.isModified, true);
+  assert.ok(shiftedZero.rmsDeviation !== null && shiftedZero.rmsDeviation > shiftedZero.baseRmsDeviation! + 1);
+});
+
 
 
 

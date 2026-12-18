@@ -11,10 +11,16 @@ import {
   GripHorizontal,
   GripVertical,
   Ruler,
+  Search,
   Trash2,
   Upload,
   X,
 } from 'lucide-react';
+import {
+  collectAvailableExplorerLasers,
+  filterExplorerFiles,
+  type ExplorerFileTypeFilter,
+} from '../lib/explorerFilter';
 import { stripWdfExtension } from '../lib/format';
 import { findMostRecentRrgIds } from '../lib/registryBackup';
 import type { BuiltCalInfoMethod, CalibrationLinesFile, GratingCalInfo, WdfFile } from '../lib/wdf';
@@ -197,6 +203,9 @@ export function Sidebar({
   const [customListHeight, setCustomListHeight] = useState<number | null>(null);
   const [isResizingWidth, setIsResizingWidth] = useState(false);
   const [isResizingList, setIsResizingList] = useState(false);
+  const [explorerQuery, setExplorerQuery] = useState('');
+  const [explorerTypeFilter, setExplorerTypeFilter] = useState<ExplorerFileTypeFilter>('all');
+  const [explorerLaserFilter, setExplorerLaserFilter] = useState<string>('all');
   const listContainerRef = useRef<HTMLDivElement | null>(null);
 
   const active = samples.find((s) => s.id === selectedId) ?? null;
@@ -209,6 +218,49 @@ export function Sidebar({
   const allVisible = samples.length > 0 && visibleCount === samples.length;
   const totalLoadedCount =
     samples.length + registryFiles.length + calInfoFiles.length + calLinesFiles.length;
+
+  const availableLasers = useMemo(
+    () =>
+      collectAvailableExplorerLasers({
+        samples,
+        registryFiles,
+        calInfoFiles,
+        calLinesFiles,
+      }),
+    [samples, registryFiles, calInfoFiles, calLinesFiles],
+  );
+
+  const effectiveLaserFilter =
+    explorerLaserFilter === 'all' || availableLasers.includes(explorerLaserFilter)
+      ? explorerLaserFilter
+      : 'all';
+
+  const filteredExplorer = useMemo(
+    () =>
+      filterExplorerFiles(
+        { samples, registryFiles, calInfoFiles, calLinesFiles },
+        {
+          query: explorerQuery,
+          fileType: explorerTypeFilter,
+          laser: effectiveLaserFilter,
+        },
+      ),
+    [
+      samples,
+      registryFiles,
+      calInfoFiles,
+      calLinesFiles,
+      explorerQuery,
+      explorerTypeFilter,
+      effectiveLaserFilter,
+    ],
+  );
+
+  const resetExplorerFilters = () => {
+    setExplorerQuery('');
+    setExplorerTypeFilter('all');
+    setExplorerLaserFilter('all');
+  };
 
   // Prune any unloaded sample IDs from multi-selection automatically
   const activeMultiSelectedIds = useMemo(() => {
@@ -250,7 +302,7 @@ export function Sidebar({
       }
     >();
 
-    for (const sample of samples) {
+    for (const sample of filteredExplorer.samples) {
       if (!sample.folderName) {
         ungroupedWdf.push(sample);
       } else {
@@ -263,7 +315,7 @@ export function Sidebar({
       }
     }
 
-    for (const reg of registryFiles) {
+    for (const reg of filteredExplorer.registryFiles) {
       if (!reg.folderName) {
         ungroupedReg.push(reg);
       } else {
@@ -276,7 +328,7 @@ export function Sidebar({
       }
     }
 
-    for (const cal of calInfoFiles) {
+    for (const cal of filteredExplorer.calInfoFiles) {
       if (!cal.folderName) {
         ungroupedCal.push(cal);
       } else {
@@ -289,7 +341,7 @@ export function Sidebar({
       }
     }
 
-    for (const lns of calLinesFiles) {
+    for (const lns of filteredExplorer.calLinesFiles) {
       if (!lns.folderName) {
         ungroupedLns.push(lns);
       } else {
@@ -315,7 +367,7 @@ export function Sidebar({
         calLines: group.calLines,
       })),
     };
-  }, [samples, registryFiles, calInfoFiles, calLinesFiles]);
+  }, [filteredExplorer]);
 
   // Identify the most recent dated .rrg backup (<Serial>_YYYYMMDD_sys.rrg / _use.rrg) per folder
   const mostRecentRrgMap = useMemo(() => findMostRecentRrgIds(registryFiles), [registryFiles]);
@@ -324,14 +376,14 @@ export function Sidebar({
   const orderedVisibleFileIds = useMemo(() => {
     const ids: string[] = ungroupedSamples.map((s) => s.id);
     for (const group of folderGroups) {
-      if (expandedFolders[group.folderName]) {
+      if (expandedFolders[group.folderName] || filteredExplorer.isFilterActive) {
         for (const item of group.items) {
           ids.push(item.id);
         }
       }
     }
     return ids;
-  }, [ungroupedSamples, folderGroups, expandedFolders]);
+  }, [ungroupedSamples, folderGroups, expandedFolders, filteredExplorer.isFilterActive]);
 
   const selectedBatchSamples = useMemo(
     () => samples.filter((s) => multiSelectedSet.has(s.id)),
@@ -947,6 +999,110 @@ export function Sidebar({
             )}
           </div>
 
+          {/* Compact Explorer Filter Bar (Search + File Type + Laser) */}
+          {totalLoadedCount > 0 && (
+            <div data-testid="explorer-filter-bar" className="mb-2 space-y-1.5">
+              <div className="flex items-center gap-1.5">
+                <div className="relative flex-1 min-w-0">
+                  <Search
+                    className="w-3.5 h-3.5 text-slate-400 absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none"
+                    aria-hidden="true"
+                  />
+                  <input
+                    type="text"
+                    data-testid="explorer-search-input"
+                    value={explorerQuery}
+                    onChange={(e) => setExplorerQuery(e.target.value)}
+                    placeholder="Filter files, folders, serial…"
+                    aria-label="Filter Explorer files"
+                    className="w-full pl-7 pr-6 py-1 rounded border border-slate-200 bg-slate-50/70 focus:bg-white focus:border-blue-400 focus:outline-none text-[11px] text-slate-800 placeholder:text-slate-400"
+                  />
+                  {explorerQuery && (
+                    <button
+                      type="button"
+                      onClick={() => setExplorerQuery('')}
+                      aria-label="Clear search query"
+                      className="absolute right-1.5 top-1/2 -translate-y-1/2 p-0.5 text-slate-400 hover:text-slate-700 cursor-pointer"
+                    >
+                      <X className="w-3 h-3" aria-hidden="true" />
+                    </button>
+                  )}
+                </div>
+
+                {availableLasers.length > 0 && (
+                  <select
+                    data-testid="explorer-laser-filter"
+                    aria-label="Filter Explorer by laser"
+                    value={effectiveLaserFilter}
+                    onChange={(e) => setExplorerLaserFilter(e.target.value)}
+                    className={`w-[104px] shrink-0 px-1.5 py-1 rounded border text-[11px] font-mono cursor-pointer focus:outline-none focus:border-blue-400 ${
+                      effectiveLaserFilter !== 'all'
+                        ? 'border-indigo-300 bg-indigo-50 text-indigo-900 font-medium'
+                        : 'border-slate-200 bg-slate-50/70 text-slate-700'
+                    }`}
+                  >
+                    <option value="all">All lasers</option>
+                    {availableLasers.map((laser) => (
+                      <option key={laser} value={laser}>
+                        {laser}
+                      </option>
+                    ))}
+                  </select>
+                )}
+              </div>
+
+              <div className="flex items-center justify-between gap-1">
+                <div
+                  role="group"
+                  aria-label="Filter Explorer by file type"
+                  data-testid="explorer-type-filter"
+                  className="inline-flex items-center rounded border border-slate-200 bg-slate-50/80 p-0.5 gap-0.5"
+                >
+                  {(
+                    [
+                      { id: 'all', label: 'All', count: totalLoadedCount },
+                      { id: 'wdf', label: 'WDF', count: samples.length },
+                      { id: 'reg', label: 'REG', count: registryFiles.length },
+                      { id: 'cal', label: 'CAL', count: calInfoFiles.length },
+                      { id: 'lns', label: 'LNS', count: calLinesFiles.length },
+                    ] as const
+                  )
+                    .filter((opt) => opt.id === 'all' || opt.count > 0)
+                    .map((opt) => {
+                      const activeType = explorerTypeFilter === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          data-testid={`explorer-type-${opt.id}`}
+                          aria-pressed={activeType}
+                          onClick={() => setExplorerTypeFilter(opt.id)}
+                          className={`px-1.5 py-0.5 rounded-xs text-[10px] font-mono font-medium transition-colors cursor-pointer ${
+                            activeType
+                              ? 'bg-white text-blue-700 border border-slate-200 shadow-2xs'
+                              : 'text-slate-600 hover:text-slate-900 border border-transparent'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                </div>
+
+                {filteredExplorer.isFilterActive && (
+                  <button
+                    type="button"
+                    data-testid="explorer-clear-filters"
+                    onClick={resetExplorerFilters}
+                    className="text-[10px] font-mono text-blue-600 hover:text-blue-800 cursor-pointer whitespace-nowrap"
+                  >
+                    {filteredExplorer.totalMatched}/{totalLoadedCount} · Reset
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
           {/* Batch Action Bar when multiple files are selected via Shift+Click or Ctrl/Cmd+Click */}
           {isMultiSelectActive && (
             <div
@@ -1021,6 +1177,20 @@ export function Sidebar({
               <div className="py-4 px-3 rounded border border-dashed border-slate-200 bg-slate-50/70 text-center text-xs text-slate-500">
                 No files loaded yet. Open .wdf, .reg, or .rrg files below.
               </div>
+            ) : filteredExplorer.totalMatched === 0 ? (
+              <div
+                data-testid="explorer-empty-filter"
+                className="py-4 px-3 rounded border border-dashed border-slate-200 bg-slate-50/70 text-center text-xs text-slate-500 space-y-1.5"
+              >
+                <div>No files match the current filter.</div>
+                <button
+                  type="button"
+                  onClick={resetExplorerFilters}
+                  className="text-blue-600 hover:text-blue-700 font-medium cursor-pointer"
+                >
+                  Clear filters
+                </button>
+              </div>
             ) : (
               <>
                 {/* Standalone / Demo WDF Spectra */}
@@ -1035,9 +1205,10 @@ export function Sidebar({
                 {/* Standalone Calibration Line Reference Files (.lns) */}
                 {ungroupedCalLines.map((lns) => renderCalLinesRow(lns))}
 
-                {/* Folder-Grouped Files (collapsed by default) */}
+                {/* Folder-Grouped Files (auto-expanded when filter is active) */}
                 {folderGroups.map(({ folderName, items, registries, calInfos, calLines }) => {
-                  const isExpanded = Boolean(expandedFolders[folderName]);
+                  const isExpanded =
+                    filteredExplorer.isFilterActive || Boolean(expandedFolders[folderName]);
                   const visibleInFolder = items.filter((item) => item.visible).length;
                   const allInFolderVisible = items.length > 0 && visibleInFolder === items.length;
                   const someInFolderVisible = visibleInFolder > 0 && !allInFolderVisible;

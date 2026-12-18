@@ -1,21 +1,51 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
-import { ArrowLeft, ChevronDown, ChevronRight, Download, RotateCcw, Ruler, SlidersHorizontal } from 'lucide-react';
+import {
+  ArrowDown,
+  ArrowLeft,
+  ArrowUp,
+  ChevronDown,
+  ChevronRight,
+  Download,
+  RotateCcw,
+  Ruler,
+  SlidersHorizontal,
+  Table2,
+  Wrench,
+} from 'lucide-react';
 import {
   computeCalInfoErrorScatterStats,
+  computePerBandCalibrationSummary,
   computeXPositionDensityProfile,
+  evaluateCalInfoWithOverrides,
   lookupXDensityAt,
   mapRelativeDensityToColor,
   resolveCalibrationLaserWavenumber,
   type BuiltCalInfoMethod,
+  type CalibrationLinesFile,
+  type CalibrationParameterOverrides,
   type GratingCalErrorRow,
   type GratingCalInfo,
+  type PerBandCalibrationSummaryRow,
 } from '../lib/wdf';
 
 export type ScatterXAxisUnit = 'wavenumber' | 'ramanShift';
 
+type BandSortKey =
+  | 'lineCm1'
+  | 'foundCount'
+  | 'missingCount'
+  | 'detectionRatePct'
+  | 'meanErrorCm1'
+  | 'rmsErrorCm1'
+  | 'maxAbsErrorCm1';
+
 interface CalInfoScatterPlotProps {
   calInfo: GratingCalInfo;
   fileName: string;
+  /** Optional reference .lns file for Expected / Missing per-band detection analysis */
+  linesFile?: CalibrationLinesFile | null;
+  /** Optional detector pixel range [minPixel, maxPixel] from the companion WDF */
+  pixelRange?: [number, number] | null;
   /** Excitation laser wavenumber (cm^-1) resolved from the WDF filename / header for Raman Shift X-axis */
   laserWavenumberCm1?: number | null;
   /** Excitation laser wavelength (nm) corresponding to laserWavenumberCm1 */
@@ -34,8 +64,8 @@ interface CalInfoScatterPlotProps {
   /** True when synthesized from GratingCalData WDF / .lns rather than uploaded */
   isBuilt?: boolean;
   buildMethod?: BuiltCalInfoMethod;
-  /** Export the active CalInfo as a downloadable Renishaw *_CalInfo.txt file */
-  onDownloadCalInfo?: () => void;
+  /** Export the active CalInfo (or live-tuned override) as a downloadable Renishaw *_CalInfo.txt file */
+  onDownloadCalInfo?: (calInfoOverride?: GratingCalInfo) => void;
 }
 
 const DEFAULT_WIDTH = 960;
@@ -82,6 +112,8 @@ function formatSignedError(val: number): string {
 export function CalInfoScatterPlot({
   calInfo,
   fileName,
+  linesFile = null,
+  pixelRange = null,
   laserWavenumberCm1 = null,
   laserWavelengthNm = null,
   activeMotorStep = null,
@@ -96,6 +128,12 @@ export function CalInfoScatterPlot({
 }: CalInfoScatterPlotProps) {
   const [collapsed, setCollapsed] = useState(defaultCollapsed);
   const [showParams, setShowParams] = useState(standalone);
+  const [showTuner, setShowTuner] = useState(false);
+  const [showBandSummary, setShowBandSummary] = useState(false);
+  const [bandFilterMissingOnly, setBandFilterMissingOnly] = useState(false);
+  const [bandSortKey, setBandSortKey] = useState<BandSortKey>('lineCm1');
+  const [bandSortDir, setBandSortDir] = useState<'asc' | 'desc'>('asc');
+  const [paramOverrides, setParamOverrides] = useState<CalibrationParameterOverrides>({});
   const [showXDensity, setShowXDensity] = useState(true);
   const [xAxisUnit, setXAxisUnit] = useState<ScatterXAxisUnit>('wavenumber');
   const [zoomRange, setZoomRange] = useState<[number, number] | null>(null);
@@ -112,6 +150,17 @@ export function CalInfoScatterPlot({
   const plotContainerRef = useRef<HTMLDivElement | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
 
+  // Reset live parameter overrides whenever the underlying CalInfo or file changes
+  useEffect(() => {
+    setParamOverrides({});
+  }, [calInfo, fileName]);
+
+  const evaluatedCal = useMemo(
+    () => evaluateCalInfoWithOverrides(calInfo, paramOverrides),
+    [calInfo, paramOverrides],
+  );
+  const activeCalInfo = evaluatedCal.calInfo;
+
   const resolvedLaser = useMemo(() => {
     if (laserWavenumberCm1 !== null && Number.isFinite(laserWavenumberCm1) && laserWavenumberCm1 > 0) {
       return {
@@ -123,13 +172,13 @@ export function CalInfoScatterPlot({
       };
     }
     const fallback = resolveCalibrationLaserWavenumber({
-      calInfo,
+      calInfo: activeCalInfo,
       calInfoFileName: fileName,
     });
     return fallback
       ? { wavenumberCm1: fallback.wavenumberCm1, wavelengthNm: fallback.wavelengthNm }
       : null;
-  }, [laserWavenumberCm1, laserWavelengthNm, calInfo, fileName]);
+  }, [laserWavenumberCm1, laserWavelengthNm, activeCalInfo, fileName]);
 
   const effectiveXAxisUnit: ScatterXAxisUnit =
     xAxisUnit === 'ramanShift' && resolvedLaser ? 'ramanShift' : 'wavenumber';
@@ -161,7 +210,83 @@ export function CalInfoScatterPlot({
     return () => ro.disconnect();
   }, [collapsed]);
 
-  const stats = useMemo(() => computeCalInfoErrorScatterStats(calInfo), [calInfo]);
+  const stats = useMemo(() => computeCalInfoErrorScatterStats(activeCalInfo), [activeCalInfo]);
+
+  const perBandSummary = useMemo(
+    () =>
+      computePerBandCalibrationSummary(activeCalInfo, {
+        linesFile,
+        pixelMin: pixelRange?.[0],
+        pixelMax: pixelRange?.[1],
+        laserWavenumberCm1: resolvedLaser?.wavenumberCm1 ?? null,
+      }),
+    [activeCalInfo, linesFile, pixelRange, resolvedLaser],
+  );
+
+  const perBandTotals = useMemo(() => {
+    let totalFound = 0;
+    let totalExpected = 0;
+    let totalMissing = 0;
+    let bandsWithMissing = 0;
+    let completelyMissingBands = 0;
+    for (const row of perBandSummary) {
+      totalFound += row.foundCount;
+      totalExpected += row.expectedCount;
+      totalMissing += row.missingCount;
+      if (row.missingCount > 0) bandsWithMissing += 1;
+      if (row.foundCount === 0 && row.expectedCount > 0) completelyMissingBands += 1;
+    }
+    return {
+      bandCount: perBandSummary.length,
+      totalFound,
+      totalExpected,
+      totalMissing,
+      bandsWithMissing,
+      completelyMissingBands,
+    };
+  }, [perBandSummary]);
+
+  const sortedBandRows = useMemo(() => {
+    const base = bandFilterMissingOnly
+      ? perBandSummary.filter((r) => r.missingCount > 0)
+      : perBandSummary;
+    const mult = bandSortDir === 'asc' ? 1 : -1;
+    const getVal = (r: PerBandCalibrationSummaryRow): number => {
+      switch (bandSortKey) {
+        case 'lineCm1':
+          return effectiveXAxisUnit === 'ramanShift' && r.ramanShiftCm1 !== null
+            ? r.ramanShiftCm1
+            : r.lineCm1;
+        case 'foundCount':
+          return r.foundCount;
+        case 'missingCount':
+          return r.missingCount;
+        case 'detectionRatePct':
+          return r.detectionRatePct ?? -1;
+        case 'meanErrorCm1':
+          return r.meanErrorCm1 ?? (bandSortDir === 'asc' ? Infinity : -Infinity);
+        case 'rmsErrorCm1':
+          return r.rmsErrorCm1 ?? (bandSortDir === 'asc' ? Infinity : -Infinity);
+        case 'maxAbsErrorCm1':
+          return r.maxAbsErrorCm1 ?? (bandSortDir === 'asc' ? Infinity : -Infinity);
+      }
+    };
+    return [...base].sort((a, b) => {
+      const av = getVal(a);
+      const bv = getVal(b);
+      if (av !== bv) return (av - bv) * mult;
+      return a.lineCm1 - b.lineCm1;
+    });
+  }, [perBandSummary, bandFilterMissingOnly, bandSortKey, bandSortDir, effectiveXAxisUnit]);
+
+  const toggleBandSort = (key: BandSortKey) => {
+    if (bandSortKey === key) {
+      setBandSortDir((prev) => (prev === 'asc' ? 'desc' : 'asc'));
+    } else {
+      setBandSortKey(key);
+      setBandSortDir(key === 'lineCm1' || key === 'detectionRatePct' ? 'asc' : 'desc');
+    }
+  };
 
   const chartHeight = standalone ? 420 : 310;
 
@@ -195,16 +320,16 @@ export function CalInfoScatterPlot({
   // Rolling 10%-window unique-X density profile computed strictly over the full calibration X-axis range
   // (independent of Y values, point multiplicity, zoom window, and mouse movement)
   const densityProfile = useMemo(() => {
-    if (calInfo.errorRows.length === 0) {
+    if (activeCalInfo.errorRows.length === 0) {
       return computeXPositionDensityProfile([], fullDomain.xMin, fullDomain.xMax);
     }
-    const xValues = calInfo.errorRows.map((row) =>
+    const xValues = activeCalInfo.errorRows.map((row) =>
       effectiveXAxisUnit === 'ramanShift' && resolvedLaser
         ? resolvedLaser.wavenumberCm1 - row.lineCm1
         : row.lineCm1,
     );
     return computeXPositionDensityProfile(xValues, fullDomain.xMin, fullDomain.xMax);
-  }, [calInfo.errorRows, fullDomain.xMin, fullDomain.xMax, effectiveXAxisUnit, resolvedLaser]);
+  }, [activeCalInfo.errorRows, fullDomain.xMin, fullDomain.xMax, effectiveXAxisUnit, resolvedLaser]);
 
   const heatmapGradientStops = useMemo(() => {
     if (!densityProfile.enabled) return [];
@@ -217,16 +342,16 @@ export function CalInfoScatterPlot({
   const isHeatmapActive = showXDensity && densityProfile.enabled && heatmapGradientStops.length > 0;
 
   const visibleRows = useMemo(() => {
-    if (!zoomRange) return calInfo.errorRows;
+    if (!zoomRange) return activeCalInfo.errorRows;
     const [zMin, zMax] = zoomRange;
-    return calInfo.errorRows.filter((r) => {
+    return activeCalInfo.errorRows.filter((r) => {
       const x =
         effectiveXAxisUnit === 'ramanShift' && resolvedLaser
           ? resolvedLaser.wavenumberCm1 - r.lineCm1
           : r.lineCm1;
       return x >= zMin && x <= zMax;
     });
-  }, [calInfo.errorRows, zoomRange, effectiveXAxisUnit, resolvedLaser]);
+  }, [activeCalInfo.errorRows, zoomRange, effectiveXAxisUnit, resolvedLaser]);
 
   const viewDomain = useMemo(() => {
     if (!zoomRange) return fullDomain;
@@ -415,7 +540,7 @@ export function CalInfoScatterPlot({
     setDragCurrSvgX(null);
   };
 
-  const rmsValue = calInfo.rmsDeviation ?? stats?.computedRmsCm1 ?? null;
+  const rmsValue = activeCalInfo.rmsDeviation ?? stats?.computedRmsCm1 ?? null;
   const zeroY = mapY(0);
   const showZeroLine = zeroY >= MARGIN_TOP && zeroY <= MARGIN_TOP + plotH;
   const plusRmsY = rmsValue !== null ? mapY(rmsValue) : null;
@@ -598,6 +723,43 @@ export function CalInfoScatterPlot({
 
             <button
               type="button"
+              data-testid="toggle-param-tuner"
+              onClick={() => setShowTuner((prev) => !prev)}
+              aria-pressed={showTuner}
+              title="Interactively adjust optical calibration parameters and preview RMS and residuals live"
+              className={`inline-flex items-center gap-1 px-2 py-1 rounded border text-[11px] font-medium cursor-pointer whitespace-nowrap transition-colors ${
+                showTuner
+                  ? 'bg-amber-50 border-amber-300 text-amber-900'
+                  : evaluatedCal.isModified
+                    ? 'bg-amber-50/70 border-amber-300 text-amber-800 hover:bg-amber-100/70'
+                    : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              <Wrench className="w-3 h-3" aria-hidden="true" />
+              <span>{evaluatedCal.isModified ? 'Tune (Live)' : 'Tune'}</span>
+            </button>
+
+            <button
+              type="button"
+              data-testid="toggle-band-summary"
+              onClick={() => setShowBandSummary((prev) => !prev)}
+              aria-pressed={showBandSummary}
+              disabled={perBandSummary.length === 0}
+              title="Inspect per-band residual errors and Found vs Missing sweep counts"
+              className={`inline-flex items-center gap-1 px-2 py-1 rounded border text-[11px] font-medium cursor-pointer whitespace-nowrap transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
+                showBandSummary
+                  ? 'bg-blue-50 border-blue-300 text-blue-900'
+                  : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              <Table2 className="w-3 h-3" aria-hidden="true" />
+              <span>
+                Bands{perBandSummary.length > 0 ? ` (${perBandSummary.length})` : ''}
+              </span>
+            </button>
+
+            <button
+              type="button"
               onClick={() => setShowParams((prev) => !prev)}
               aria-pressed={showParams}
               className={`inline-flex items-center gap-1 px-2 py-1 rounded border text-[11px] font-medium cursor-pointer whitespace-nowrap transition-colors ${
@@ -614,8 +776,14 @@ export function CalInfoScatterPlot({
               <button
                 type="button"
                 data-testid="download-calinfo-scatter-btn"
-                onClick={onDownloadCalInfo}
-                title={`Download ${fileName}`}
+                onClick={() =>
+                  onDownloadCalInfo(evaluatedCal.isModified ? activeCalInfo : undefined)
+                }
+                title={
+                  evaluatedCal.isModified
+                    ? `Download ${fileName} with live-tuned parameters`
+                    : `Download ${fileName}`
+                }
                 className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-300 bg-white hover:bg-slate-50 text-[11px] font-medium text-slate-700 cursor-pointer whitespace-nowrap transition-colors"
               >
                 <Download className="w-3 h-3" aria-hidden="true" />
@@ -638,6 +806,198 @@ export function CalInfoScatterPlot({
 
         {!collapsed && (
           <>
+            {/* Interactive Parameter Tuner Panel (Live RMS & Scatter Preview) */}
+            {showTuner && (
+              <div
+                data-testid="calinfo-param-tuner"
+                className="px-4 py-3 bg-amber-50/40 border-b border-amber-200/80 space-y-2.5 text-xs"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                    <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-700">
+                      Interactive Optical Parameter Tuner
+                    </span>
+                    <span
+                      data-testid="tuner-live-rms"
+                      className="font-mono tabular-nums text-[11px] text-slate-700 flex flex-wrap items-center gap-1.5"
+                    >
+                      <span>
+                        Base RMS:{' '}
+                        <strong className="font-semibold text-slate-900">
+                          {evaluatedCal.baseRmsDeviation !== null
+                            ? `${evaluatedCal.baseRmsDeviation.toFixed(4)}`
+                            : '—'}
+                        </strong>
+                      </span>
+                      <span className="text-slate-400">→</span>
+                      <span>
+                        Live RMS:{' '}
+                        <strong
+                          className={`font-semibold ${
+                            !evaluatedCal.isModified
+                              ? 'text-slate-900'
+                              : evaluatedCal.deltaRmsCm1 !== null && evaluatedCal.deltaRmsCm1 < -1e-4
+                                ? 'text-emerald-700'
+                                : 'text-amber-900'
+                          }`}
+                        >
+                          {evaluatedCal.rmsDeviation !== null
+                            ? `${evaluatedCal.rmsDeviation.toFixed(4)} cm⁻¹`
+                            : '—'}
+                        </strong>
+                      </span>
+                      {evaluatedCal.isModified && evaluatedCal.deltaRmsCm1 !== null && (
+                        <span
+                          className={`px-1.5 py-0.5 rounded font-semibold text-[10px] ${
+                            evaluatedCal.deltaRmsCm1 < -1e-4
+                              ? 'bg-emerald-100 text-emerald-800'
+                              : evaluatedCal.deltaRmsCm1 > 1e-4
+                                ? 'bg-rose-100 text-rose-800'
+                                : 'bg-slate-200 text-slate-700'
+                          }`}
+                        >
+                          Δ {evaluatedCal.deltaRmsCm1 >= 0 ? '+' : ''}
+                          {evaluatedCal.deltaRmsCm1.toFixed(4)} cm⁻¹
+                        </span>
+                      )}
+                    </span>
+                  </div>
+
+                  <button
+                    type="button"
+                    data-testid="tuner-reset-btn"
+                    disabled={!evaluatedCal.isModified}
+                    onClick={() => setParamOverrides({})}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-slate-300 bg-white hover:bg-slate-50 text-[11px] font-medium text-slate-700 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+                  >
+                    <RotateCcw className="w-3 h-3" aria-hidden="true" />
+                    <span>Reset to base</span>
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
+                  {(
+                    [
+                      {
+                        key: 'zeroOffsetDeg' as const,
+                        label: 'Zero Offset (°)',
+                        base: calInfo.zeroOffsetDeg,
+                        value: activeCalInfo.zeroOffsetDeg,
+                        min: calInfo.zeroOffsetDeg - 0.15,
+                        max: calInfo.zeroOffsetDeg + 0.15,
+                        step: 0.0005,
+                        digits: 5,
+                      },
+                      {
+                        key: 'includedAngleDeg' as const,
+                        label: 'Included Angle (°)',
+                        base: calInfo.includedAngleDeg,
+                        value: activeCalInfo.includedAngleDeg,
+                        min: calInfo.includedAngleDeg - 1.5,
+                        max: calInfo.includedAngleDeg + 1.5,
+                        step: 0.005,
+                        digits: 4,
+                      },
+                      {
+                        key: 'focalLengthMm' as const,
+                        label: 'Focal Length (mm)',
+                        base: calInfo.focalLengthMm,
+                        value: activeCalInfo.focalLengthMm,
+                        min: Math.max(10, calInfo.focalLengthMm - 10),
+                        max: calInfo.focalLengthMm + 10,
+                        step: 0.05,
+                        digits: 2,
+                      },
+                      {
+                        key: 'focalLengthCorrection' as const,
+                        label: 'Focal Correction',
+                        base: calInfo.focalLengthCorrection,
+                        value: activeCalInfo.focalLengthCorrection,
+                        min: calInfo.focalLengthCorrection - 0.001,
+                        max: calInfo.focalLengthCorrection + 0.001,
+                        step: 0.000005,
+                        digits: 6,
+                      },
+                      {
+                        key: 'lensCorrection0' as const,
+                        label: 'Lens 0th Order (c₀)',
+                        base: calInfo.lensCorrection[0],
+                        value: activeCalInfo.lensCorrection[0],
+                        min: calInfo.lensCorrection[0] - 25,
+                        max: calInfo.lensCorrection[0] + 25,
+                        step: 0.05,
+                        digits: 3,
+                      },
+                    ] as const
+                  ).map((param) => {
+                    const changed = Math.abs(param.value - param.base) > 1e-12;
+                    return (
+                      <div
+                        key={param.key}
+                        className={`p-2 rounded border bg-white space-y-1.5 min-w-0 ${
+                          changed ? 'border-amber-300' : 'border-slate-200'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-1.5 min-w-0">
+                          <label
+                            htmlFor={`tuner-${param.key}-${svgUid}`}
+                            className="text-[11px] font-medium text-slate-700 whitespace-nowrap"
+                          >
+                            {param.label}
+                          </label>
+                          {changed && (
+                            <span className="text-[10px] font-mono tabular-nums text-amber-700 font-medium whitespace-nowrap">
+                              {param.value - param.base >= 0 ? '+' : ''}
+                              {(param.value - param.base).toFixed(param.digits)}
+                            </span>
+                          )}
+                        </div>
+                        <input
+                          type="number"
+                          aria-label={`${param.label} value`}
+                          data-testid={`tuner-input-${param.key}`}
+                          step={param.step}
+                          value={Number(param.value.toFixed(param.digits))}
+                          onChange={(e) => {
+                            const parsed = Number(e.target.value);
+                            if (Number.isFinite(parsed)) {
+                              setParamOverrides((prev) => ({
+                                ...prev,
+                                [param.key]: parsed,
+                              }));
+                            }
+                          }}
+                          className="w-full px-2 py-0.5 rounded border border-slate-200 bg-slate-50/70 text-[11px] font-mono tabular-nums text-right text-slate-900 focus:outline-none focus:bg-white focus:border-amber-500"
+                        />
+                        <input
+                          id={`tuner-${param.key}-${svgUid}`}
+                          type="range"
+                          data-testid={`tuner-slider-${param.key}`}
+                          min={param.min}
+                          max={param.max}
+                          step={param.step}
+                          value={Math.max(param.min, Math.min(param.max, param.value))}
+                          onChange={(e) => {
+                            const nextVal = Number(e.target.value);
+                            if (Number.isFinite(nextVal)) {
+                              setParamOverrides((prev) => ({
+                                ...prev,
+                                [param.key]: nextVal,
+                              }));
+                            }
+                          }}
+                          className="w-full accent-amber-600 cursor-pointer"
+                        />
+                        <div className="text-[10px] font-mono tabular-nums text-slate-400">
+                          Base {param.base.toFixed(param.digits)}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
             {/* Optional WiRE-style Calibration Parameters Panel */}
             {showParams && (
               <div
@@ -653,23 +1013,29 @@ export function CalInfoScatterPlot({
                     <dl className="space-y-1 font-mono tabular-nums text-[11px]">
                       <div className="flex justify-between gap-2">
                         <dt className="text-slate-500 font-sans">Offset (deg)</dt>
-                        <dd className="text-slate-900">{calInfo.zeroOffsetDeg.toFixed(6)}</dd>
+                        <dd className="text-slate-900">{activeCalInfo.zeroOffsetDeg.toFixed(6)}</dd>
                       </div>
                       <div className="flex justify-between gap-2">
                         <dt className="text-slate-500 font-sans">Motor step size</dt>
-                        <dd className="text-slate-900">{calInfo.motorStepSizeStepsPerDeg.toFixed(2)}</dd>
+                        <dd className="text-slate-900">
+                          {activeCalInfo.motorStepSizeStepsPerDeg.toFixed(2)}
+                        </dd>
                       </div>
                       <div className="flex justify-between gap-2">
                         <dt className="text-slate-500 font-sans">Included angle (deg)</dt>
-                        <dd className="text-slate-900">{calInfo.includedAngleDeg.toFixed(4)}</dd>
+                        <dd className="text-slate-900">
+                          {activeCalInfo.includedAngleDeg.toFixed(4)}
+                        </dd>
                       </div>
                       <div className="flex justify-between gap-2">
                         <dt className="text-slate-500 font-sans">Focal length (mm)</dt>
-                        <dd className="text-slate-900">{calInfo.focalLengthMm.toFixed(2)}</dd>
+                        <dd className="text-slate-900">{activeCalInfo.focalLengthMm.toFixed(2)}</dd>
                       </div>
                       <div className="flex justify-between gap-2">
                         <dt className="text-slate-500 font-sans">Focal correction</dt>
-                        <dd className="text-slate-900">{formatSciOrFixed(calInfo.focalLengthCorrection, 8)}</dd>
+                        <dd className="text-slate-900">
+                          {formatSciOrFixed(activeCalInfo.focalLengthCorrection, 8)}
+                        </dd>
                       </div>
                       <div className="flex justify-between gap-2 pt-1 border-t border-slate-200/80">
                         <dt className="text-slate-800 font-sans font-semibold">RMS Deviation</dt>
@@ -677,19 +1043,19 @@ export function CalInfoScatterPlot({
                           {rmsValue !== null ? `${rmsValue.toFixed(4)} cm⁻¹` : '—'}
                         </dd>
                       </div>
-                      {calInfo.weightedRmsDeviation != null && (
+                      {activeCalInfo.weightedRmsDeviation != null && (
                         <div className="flex justify-between gap-2">
                           <dt className="text-violet-700 font-sans font-medium">Weighted RMS</dt>
                           <dd className="text-violet-900 font-semibold">
-                            {calInfo.weightedRmsDeviation.toFixed(4)} cm⁻¹
+                            {activeCalInfo.weightedRmsDeviation.toFixed(4)} cm⁻¹
                           </dd>
                         </div>
                       )}
-                      {calInfo.equalBandRmsDeviation != null && (
+                      {activeCalInfo.equalBandRmsDeviation != null && (
                         <div className="flex justify-between gap-2">
                           <dt className="text-slate-500 font-sans">Equal-Band RMS</dt>
                           <dd className="text-slate-800">
-                            {calInfo.equalBandRmsDeviation.toFixed(4)} cm⁻¹
+                            {activeCalInfo.equalBandRmsDeviation.toFixed(4)} cm⁻¹
                           </dd>
                         </div>
                       )}
@@ -712,7 +1078,9 @@ export function CalInfoScatterPlot({
                       ].map((label, idx) => (
                         <div key={label} className="flex justify-between gap-2">
                           <dt className="text-slate-500 font-sans">{label}</dt>
-                          <dd className="text-slate-900">{formatSciOrFixed(calInfo.lensCorrection[idx], 6)}</dd>
+                          <dd className="text-slate-900">
+                            {formatSciOrFixed(activeCalInfo.lensCorrection[idx], 6)}
+                          </dd>
                         </div>
                       ))}
                     </dl>
@@ -724,51 +1092,59 @@ export function CalInfoScatterPlot({
                       Calibration Metadata
                     </div>
                     <dl className="space-y-1 font-mono tabular-nums text-[11px]">
-                      {calInfo.sourceDetail && (
+                      {activeCalInfo.sourceDetail && (
                         <div className="flex justify-between gap-2">
                           <dt className="text-slate-500 font-sans shrink-0">Parameter Source</dt>
-                          <dd className="text-slate-900 truncate" title={calInfo.sourceDetail}>
-                            {calInfo.sourceDetail}
+                          <dd className="text-slate-900 truncate" title={activeCalInfo.sourceDetail}>
+                            {activeCalInfo.sourceDetail}
                           </dd>
                         </div>
                       )}
                       <div className="flex justify-between gap-2">
                         <dt className="text-slate-500 font-sans">Date / Time</dt>
-                        <dd className="text-slate-900 truncate">{calInfo.dateTime ?? '—'}</dd>
+                        <dd className="text-slate-900 truncate">{activeCalInfo.dateTime ?? '—'}</dd>
                       </div>
                       <div className="flex justify-between gap-2">
                         <dt className="text-slate-500 font-sans">Instrument / Camera</dt>
                         <dd className="text-slate-900 truncate">
-                          {[calInfo.instrumentSerial, calInfo.cameraSerial].filter(Boolean).join(' · ') || '—'}
+                          {[activeCalInfo.instrumentSerial, activeCalInfo.cameraSerial]
+                            .filter(Boolean)
+                            .join(' · ') || '—'}
                         </dd>
                       </div>
                       <div className="flex justify-between gap-2">
                         <dt className="text-slate-500 font-sans">Sweep Range</dt>
                         <dd className="text-slate-900">
-                          {calInfo.wavenumberStart !== null && calInfo.wavenumberEnd !== null
-                            ? `${calInfo.wavenumberStart}–${calInfo.wavenumberEnd} cm⁻¹${calInfo.wavenumberStep ? ` (Δ${calInfo.wavenumberStep})` : ''}`
+                          {activeCalInfo.wavenumberStart !== null &&
+                          activeCalInfo.wavenumberEnd !== null
+                            ? `${activeCalInfo.wavenumberStart}–${activeCalInfo.wavenumberEnd} cm⁻¹${activeCalInfo.wavenumberStep ? ` (Δ${activeCalInfo.wavenumberStep})` : ''}`
                             : '—'}
                         </dd>
                       </div>
                       <div className="flex justify-between gap-2">
                         <dt className="text-slate-500 font-sans">Slit / Order</dt>
                         <dd className="text-slate-900">
-                          {calInfo.slitWidth !== null ? `${calInfo.slitWidth} µm` : '—'} · Order {calInfo.spectralOrder}
+                          {activeCalInfo.slitWidth !== null ? `${activeCalInfo.slitWidth} µm` : '—'}{' '}
+                          · Order {activeCalInfo.spectralOrder}
                         </dd>
                       </div>
                       {stats && (
                         <div className="flex justify-between gap-2">
                           <dt className="text-slate-500 font-sans">Error Min / Max</dt>
                           <dd className="text-slate-900">
-                            {formatSignedError(stats.minErrorCm1)} / {formatSignedError(stats.maxErrorCm1)} cm⁻¹
+                            {formatSignedError(stats.minErrorCm1)} /{' '}
+                            {formatSignedError(stats.maxErrorCm1)} cm⁻¹
                           </dd>
                         </div>
                       )}
-                      {calInfo.linesFile && (
+                      {activeCalInfo.linesFile && (
                         <div className="flex justify-between gap-2">
                           <dt className="text-slate-500 font-sans shrink-0">Lines File</dt>
-                          <dd className="text-slate-700 truncate" title={calInfo.linesFile}>
-                            {calInfo.linesFile.split(/[\\/]/).pop()}
+                          <dd
+                            className="text-slate-700 truncate"
+                            title={activeCalInfo.linesFile}
+                          >
+                            {activeCalInfo.linesFile.split(/[\\/]/).pop()}
                           </dd>
                         </div>
                       )}
@@ -778,7 +1154,209 @@ export function CalInfoScatterPlot({
               </div>
             )}
 
-            {calInfo.errorRows.length === 0 ? (
+            {/* Per-Band Error & Found vs Missing Summary Table */}
+            {showBandSummary && perBandSummary.length > 0 && (
+              <div
+                data-testid="calinfo-band-summary"
+                className="border-b border-slate-200 bg-white text-xs"
+              >
+                <div className="px-4 py-2 bg-slate-50/70 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                    <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-700">
+                      Per-Band Detection &amp; Residual Summary
+                    </span>
+                    <span className="font-mono tabular-nums text-[11px] text-slate-600">
+                      <strong className="font-semibold text-slate-900">
+                        {perBandTotals.bandCount}
+                      </strong>{' '}
+                      bands · Found{' '}
+                      <strong className="font-semibold text-blue-700">
+                        {perBandTotals.totalFound}
+                      </strong>{' '}
+                      / {perBandTotals.totalExpected} expected
+                      {perBandTotals.totalMissing > 0 && (
+                        <>
+                          {' · '}
+                          <strong className="font-semibold text-rose-700">
+                            {perBandTotals.totalMissing} missing
+                          </strong>{' '}
+                          across {perBandTotals.bandsWithMissing}{' '}
+                          {perBandTotals.bandsWithMissing === 1 ? 'band' : 'bands'}
+                        </>
+                      )}
+                    </span>
+                  </div>
+
+                  {perBandTotals.bandsWithMissing > 0 && (
+                    <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-700 select-none cursor-pointer">
+                      <input
+                        type="checkbox"
+                        data-testid="band-summary-missing-only"
+                        checked={bandFilterMissingOnly}
+                        onChange={(e) => setBandFilterMissingOnly(e.target.checked)}
+                        className="rounded border-slate-300 text-rose-600 focus:ring-rose-500"
+                      />
+                      <span>Missing only ({perBandTotals.bandsWithMissing})</span>
+                    </label>
+                  )}
+                </div>
+
+                <div className="max-h-64 overflow-auto">
+                  <table className="w-full text-left border-collapse">
+                    <thead className="sticky top-0 z-10 bg-slate-50 border-b border-slate-200 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+                      <tr>
+                        {(
+                          [
+                            {
+                              key: 'lineCm1' as const,
+                              label:
+                                effectiveXAxisUnit === 'ramanShift'
+                                  ? 'Band (Shift cm⁻¹)'
+                                  : 'Band (Abs. cm⁻¹)',
+                              align: 'left',
+                            },
+                            { key: 'foundCount' as const, label: 'Found / Exp', align: 'right' },
+                            { key: 'missingCount' as const, label: 'Missing', align: 'right' },
+                            { key: 'detectionRatePct' as const, label: 'Rate', align: 'right' },
+                            { key: 'meanErrorCm1' as const, label: 'Mean Err', align: 'right' },
+                            { key: 'rmsErrorCm1' as const, label: 'Band RMS', align: 'right' },
+                            { key: 'maxAbsErrorCm1' as const, label: 'Max |Err|', align: 'right' },
+                          ] as const
+                        ).map((col) => {
+                          const active = bandSortKey === col.key;
+                          return (
+                            <th
+                              key={col.key}
+                              className={`px-3 py-1.5 whitespace-nowrap ${
+                                col.align === 'right' ? 'text-right' : 'text-left'
+                              }`}
+                            >
+                              <button
+                                type="button"
+                                onClick={() => toggleBandSort(col.key)}
+                                className={`inline-flex items-center gap-0.5 hover:text-slate-900 cursor-pointer ${
+                                  active ? 'text-slate-900' : ''
+                                }`}
+                              >
+                                <span>{col.label}</span>
+                                {active &&
+                                  (bandSortDir === 'asc' ? (
+                                    <ArrowUp className="w-2.5 h-2.5" aria-hidden="true" />
+                                  ) : (
+                                    <ArrowDown className="w-2.5 h-2.5" aria-hidden="true" />
+                                  ))}
+                              </button>
+                            </th>
+                          );
+                        })}
+                        {onSelectMotorStep && (
+                          <th className="px-3 py-1.5 text-right whitespace-nowrap">Inspect</th>
+                        )}
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 font-mono tabular-nums text-[11px]">
+                      {sortedBandRows.map((row) => {
+                        const rate = row.detectionRatePct;
+                        const rateTone =
+                          row.foundCount === 0
+                            ? 'bg-rose-50 border-rose-200 text-rose-700'
+                            : row.missingCount > 0
+                              ? 'bg-amber-50 border-amber-200 text-amber-800'
+                              : 'bg-blue-50 border-blue-200 text-blue-700';
+                        const highRms =
+                          row.rmsErrorCm1 !== null &&
+                          rmsValue !== null &&
+                          row.rmsErrorCm1 > rmsValue * 1.25;
+                        const displayBand =
+                          effectiveXAxisUnit === 'ramanShift' && row.ramanShiftCm1 !== null
+                            ? row.ramanShiftCm1
+                            : row.lineCm1;
+
+                        return (
+                          <tr
+                            key={row.lineCm1}
+                            data-testid="band-summary-row"
+                            className="hover:bg-slate-50/90 transition-colors"
+                          >
+                            <td className="px-3 py-1.5 text-slate-900 font-medium whitespace-nowrap">
+                              {displayBand.toFixed(2)}
+                              {effectiveXAxisUnit === 'ramanShift' && row.ramanShiftCm1 !== null && (
+                                <span className="ml-1.5 text-[10px] text-slate-400 font-normal">
+                                  ({row.lineCm1.toFixed(1)})
+                                </span>
+                              )}
+                            </td>
+                            <td className="px-3 py-1.5 text-right text-slate-700 whitespace-nowrap">
+                              <span className="font-semibold text-slate-900">{row.foundCount}</span>
+                              <span className="text-slate-400"> / {row.expectedCount}</span>
+                            </td>
+                            <td className="px-3 py-1.5 text-right whitespace-nowrap">
+                              {row.missingCount > 0 ? (
+                                <span className="font-semibold text-rose-700">
+                                  {row.missingCount}
+                                </span>
+                              ) : (
+                                <span className="text-slate-400">0</span>
+                              )}
+                            </td>
+                            <td className="px-3 py-1.5 text-right whitespace-nowrap">
+                              <span
+                                className={`inline-block px-1.5 py-0.5 rounded border text-[10px] font-semibold ${rateTone}`}
+                              >
+                                {rate !== null ? `${Math.round(rate)}%` : '—'}
+                              </span>
+                            </td>
+                            <td className="px-3 py-1.5 text-right text-slate-700 whitespace-nowrap">
+                              {row.meanErrorCm1 !== null ? formatSignedError(row.meanErrorCm1) : '—'}
+                            </td>
+                            <td
+                              className={`px-3 py-1.5 text-right whitespace-nowrap ${
+                                highRms ? 'text-rose-700 font-semibold' : 'text-slate-900'
+                              }`}
+                            >
+                              {row.rmsErrorCm1 !== null ? row.rmsErrorCm1.toFixed(4) : '—'}
+                            </td>
+                            <td className="px-3 py-1.5 text-right text-slate-700 whitespace-nowrap">
+                              {row.maxAbsErrorCm1 !== null ? row.maxAbsErrorCm1.toFixed(3) : '—'}
+                            </td>
+                            {onSelectMotorStep && (
+                              <td className="px-3 py-1.5 text-right whitespace-nowrap">
+                                <div className="inline-flex items-center justify-end gap-1 font-sans">
+                                  {row.worstErrorStep !== null && (
+                                    <button
+                                      type="button"
+                                      data-testid="band-jump-worst"
+                                      onClick={() => onSelectMotorStep(row.worstErrorStep!)}
+                                      title={`Jump to step ${row.worstErrorStep} (worst error ${formatSignedError(row.worstErrorCm1 ?? 0)} cm⁻¹)`}
+                                      className="px-1.5 py-0.5 rounded border border-slate-200 bg-white hover:bg-blue-50 hover:border-blue-300 hover:text-blue-700 text-[10px] font-medium text-slate-700 cursor-pointer transition-colors"
+                                    >
+                                      Worst
+                                    </button>
+                                  )}
+                                  {row.firstMissingStep !== null && (
+                                    <button
+                                      type="button"
+                                      data-testid="band-jump-missing"
+                                      onClick={() => onSelectMotorStep(row.firstMissingStep!)}
+                                      title={`Jump to step ${row.firstMissingStep} (first missing step for ${row.lineCm1.toFixed(2)} cm⁻¹)`}
+                                      className="px-1.5 py-0.5 rounded border border-rose-200 bg-rose-50/70 hover:bg-rose-100 text-[10px] font-medium text-rose-700 cursor-pointer transition-colors"
+                                    >
+                                      Missing
+                                    </button>
+                                  )}
+                                </div>
+                              </td>
+                            )}
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+
+            {activeCalInfo.errorRows.length === 0 ? (
               <div className="p-6 text-center text-xs text-slate-500">
                 No Error data points were recorded in this calibration file.
               </div>

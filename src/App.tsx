@@ -1389,14 +1389,43 @@ export default function App() {
                 calInfo: activeCalInfoFile.calInfo,
                 calInfoFileName: activeCalInfoFile.fileName,
               });
+              const matchedLinesId = matchedWdfSample
+                ? matchLinesFileToWdf(
+                    matchedWdfSample.wdf,
+                    matchedWdfSample.fileName,
+                    matchedWdfSample.folderName,
+                    activeCalInfoFile.calInfo,
+                    calLinesFiles,
+                  )
+                : null;
+              const matchedLinesFile = matchedLinesId
+                ? (calLinesFiles.find((l) => l.id === matchedLinesId)?.linesFile ?? null)
+                : null;
               return (
                 <CalInfoScatterPlot
                   standalone
                   calInfo={activeCalInfoFile.calInfo}
                   fileName={activeCalInfoFile.fileName}
+                  linesFile={matchedLinesFile}
+                  pixelRange={
+                    matchedWdfSample?.wdf.xAxis && matchedWdfSample.wdf.xAxis.values.length >= 2
+                      ? [
+                          matchedWdfSample.wdf.xAxis.values[0],
+                          matchedWdfSample.wdf.xAxis.values[
+                            matchedWdfSample.wdf.xAxis.values.length - 1
+                          ],
+                        ]
+                      : null
+                  }
                   isBuilt={activeCalInfoFile.isBuilt}
                   buildMethod={activeCalInfoFile.buildMethod}
-                  onDownloadCalInfo={() => handleDownloadCalInfo(activeCalInfoFile)}
+                  onDownloadCalInfo={(overrideCal) =>
+                    handleDownloadCalInfo(
+                      overrideCal
+                        ? { ...activeCalInfoFile, calInfo: overrideCal }
+                        : activeCalInfoFile,
+                    )
+                  }
                   laserWavenumberCm1={standaloneLaser?.wavenumberCm1 ?? null}
                   laserWavelengthNm={standaloneLaser?.wavelengthNm ?? null}
                   onBackToSpectrum={activeSample ? () => setExplorerSelectionKind('wdf') : undefined}

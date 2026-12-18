@@ -670,6 +670,7 @@ export function SpectrumView({
   const [peakPickingMode, setPeakPickingMode] = useState(false);
   const [snapToLocalPeak, setSnapToLocalPeak] = useState(true);
   const [pickedPeaks, setPickedPeaks] = useState<PickedPeakEntry[]>([]);
+  const [showAllGratingTools, setShowAllGratingTools] = useState(false);
   const [integrationWindow, setIntegrationWindow] = useState<ActiveIntegrationWindow | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
   const plotAreaRef = useRef<HTMLDivElement | null>(null);
@@ -2203,107 +2204,111 @@ export function SpectrumView({
             </div>
 
             {/* Remove Noise (Savitzky-Golay Smoothing) Toggle + Strength */}
-            <button
-              type="button"
-              onClick={onToggleSmooth}
-              aria-pressed={smoothEnabled}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded border text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
-                smoothEnabled
-                  ? 'bg-blue-600 border-blue-600 text-white'
-                  : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50 hover:border-slate-300'
-              }`}
-              title="Apply Savitzky-Golay smoothing to reduce high-frequency spectral noise while preserving peaks and steep edges"
-            >
-              <Waves className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>Remove Noise</span>
-            </button>
+            {(!isActiveGratingCalData || isMultiOverlay || showAllGratingTools) && (
+              <>
+                <button
+                  type="button"
+                  onClick={onToggleSmooth}
+                  aria-pressed={smoothEnabled}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded border text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
+                    smoothEnabled
+                      ? 'bg-blue-600 border-blue-600 text-white'
+                      : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50 hover:border-slate-300'
+                  }`}
+                  title="Apply Savitzky-Golay smoothing to reduce high-frequency spectral noise while preserving peaks and steep edges"
+                >
+                  <Waves className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Remove Noise</span>
+                </button>
 
-            {smoothEnabled && (
-              <select
-                aria-label="Noise removal strength"
-                value={smoothStrength}
-                onChange={(e) => onChangeSmoothStrength(e.target.value as SmoothStrength)}
-                className="px-2 py-1.5 rounded border border-slate-200 bg-white text-xs text-slate-700 focus:outline-none focus:border-blue-600 cursor-pointer"
-              >
-                <option value="auto">
-                  {primaryTrace.smoothWindowSize
-                    ? `Auto (${primaryTrace.smoothWindowSize} pts)`
-                    : 'Auto (Detected)'}
-                </option>
-                <option value="light">{MANUAL_SMOOTH_CONFIG.light.label}</option>
-                <option value="medium">{MANUAL_SMOOTH_CONFIG.medium.label}</option>
-                <option value="strong">{MANUAL_SMOOTH_CONFIG.strong.label}</option>
-                <option value="veryStrong">{MANUAL_SMOOTH_CONFIG.veryStrong.label}</option>
-              </select>
+                {smoothEnabled && (
+                  <select
+                    aria-label="Noise removal strength"
+                    value={smoothStrength}
+                    onChange={(e) => onChangeSmoothStrength(e.target.value as SmoothStrength)}
+                    className="px-2 py-1.5 rounded border border-slate-200 bg-white text-xs text-slate-700 focus:outline-none focus:border-blue-600 cursor-pointer"
+                  >
+                    <option value="auto">
+                      {primaryTrace.smoothWindowSize
+                        ? `Auto (${primaryTrace.smoothWindowSize} pts)`
+                        : 'Auto (Detected)'}
+                    </option>
+                    <option value="light">{MANUAL_SMOOTH_CONFIG.light.label}</option>
+                    <option value="medium">{MANUAL_SMOOTH_CONFIG.medium.label}</option>
+                    <option value="strong">{MANUAL_SMOOTH_CONFIG.strong.label}</option>
+                    <option value="veryStrong">{MANUAL_SMOOTH_CONFIG.veryStrong.label}</option>
+                  </select>
+                )}
+
+                {/* Auto-Baseline Toggle + Adaptive / Manual Mode */}
+                <button
+                  type="button"
+                  onClick={onToggleBaseline}
+                  aria-pressed={baselineEnabled}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded border text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
+                    baselineEnabled
+                      ? 'bg-blue-600 border-blue-600 text-white'
+                      : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50 hover:border-slate-300'
+                  }`}
+                  title="Automatically detect spectral background & fluorescence and adjust the baseline to reveal subtle Raman features"
+                >
+                  <SlidersHorizontal className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Auto-Baseline</span>
+                </button>
+
+                {baselineEnabled && (
+                  <select
+                    aria-label="Baseline mode"
+                    value={baselineStrength}
+                    onChange={(e) => onChangeBaselineStrength(e.target.value as BaselineStrength)}
+                    className="px-2 py-1.5 rounded border border-slate-200 bg-white text-xs text-slate-700 focus:outline-none focus:border-blue-600 cursor-pointer"
+                  >
+                    <option value="auto">
+                      {primaryTrace.autoBaselineProfile
+                        ? `Auto (${primaryTrace.autoBaselineProfile})`
+                        : 'Auto (Detected)'}
+                    </option>
+                    <option value="gentle">Gentle (λ=10⁶)</option>
+                    <option value="standard">Standard (λ=10⁵)</option>
+                    <option value="aggressive">Aggressive (λ=10⁴)</option>
+                  </select>
+                )}
+
+                {/* Overlay Comparison Toggle */}
+                <button
+                  type="button"
+                  onClick={() => onSetAllVisible(!allVisible && !isMultiOverlay)}
+                  disabled={samples.length < 2}
+                  aria-pressed={isMultiOverlay}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded border text-xs font-medium whitespace-nowrap transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                    isMultiOverlay
+                      ? 'bg-blue-600 border-blue-600 text-white'
+                      : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50 hover:border-slate-300'
+                  }`}
+                  title="Overlay two or more loaded WDF spectra on the same chart"
+                >
+                  <Layers className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>{isMultiOverlay ? `Overlay (${traces.length})` : 'Overlay Mode'}</span>
+                </button>
+
+                {/* Auto-Offset Stacked Spectra Toggle */}
+                <button
+                  type="button"
+                  onClick={handleToggleAutoOffset}
+                  disabled={samples.length < 2}
+                  aria-pressed={isAutoOffsetActive}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded border text-xs font-medium whitespace-nowrap transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                    isAutoOffsetActive
+                      ? 'bg-blue-600 border-blue-600 text-white'
+                      : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50 hover:border-slate-300'
+                  }`}
+                  title="Vertically stack multiple selected spectra along the Y-axis so individual Raman features do not overlap"
+                >
+                  <Rows3 className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Auto-Offset</span>
+                </button>
+              </>
             )}
-
-            {/* Auto-Baseline Toggle + Adaptive / Manual Mode */}
-            <button
-              type="button"
-              onClick={onToggleBaseline}
-              aria-pressed={baselineEnabled}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded border text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
-                baselineEnabled
-                  ? 'bg-blue-600 border-blue-600 text-white'
-                  : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50 hover:border-slate-300'
-              }`}
-              title="Automatically detect spectral background & fluorescence and adjust the baseline to reveal subtle Raman features"
-            >
-              <SlidersHorizontal className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>Auto-Baseline</span>
-            </button>
-
-            {baselineEnabled && (
-              <select
-                aria-label="Baseline mode"
-                value={baselineStrength}
-                onChange={(e) => onChangeBaselineStrength(e.target.value as BaselineStrength)}
-                className="px-2 py-1.5 rounded border border-slate-200 bg-white text-xs text-slate-700 focus:outline-none focus:border-blue-600 cursor-pointer"
-              >
-                <option value="auto">
-                  {primaryTrace.autoBaselineProfile
-                    ? `Auto (${primaryTrace.autoBaselineProfile})`
-                    : 'Auto (Detected)'}
-                </option>
-                <option value="gentle">Gentle (λ=10⁶)</option>
-                <option value="standard">Standard (λ=10⁵)</option>
-                <option value="aggressive">Aggressive (λ=10⁴)</option>
-              </select>
-            )}
-
-            {/* Overlay Comparison Toggle */}
-            <button
-              type="button"
-              onClick={() => onSetAllVisible(!allVisible && !isMultiOverlay)}
-              disabled={samples.length < 2}
-              aria-pressed={isMultiOverlay}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded border text-xs font-medium whitespace-nowrap transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
-                isMultiOverlay
-                  ? 'bg-blue-600 border-blue-600 text-white'
-                  : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50 hover:border-slate-300'
-              }`}
-              title="Overlay two or more loaded WDF spectra on the same chart"
-            >
-              <Layers className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>{isMultiOverlay ? `Overlay (${traces.length})` : 'Overlay Mode'}</span>
-            </button>
-
-            {/* Auto-Offset Stacked Spectra Toggle */}
-            <button
-              type="button"
-              onClick={handleToggleAutoOffset}
-              disabled={samples.length < 2}
-              aria-pressed={isAutoOffsetActive}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded border text-xs font-medium whitespace-nowrap transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
-                isAutoOffsetActive
-                  ? 'bg-blue-600 border-blue-600 text-white'
-                  : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50 hover:border-slate-300'
-              }`}
-              title="Vertically stack multiple selected spectra along the Y-axis so individual Raman features do not overlap"
-            >
-              <Rows3 className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>Auto-Offset</span>
-            </button>
 
             {/* Interactive Peak Picking Toggle */}
             <button
@@ -2326,7 +2331,7 @@ export function SpectrumView({
             </button>
 
             {/* Data Arithmetic Modal Trigger */}
-            {onCreateDerivedSample && (
+            {onCreateDerivedSample && (!isActiveGratingCalData || isMultiOverlay || showAllGratingTools) && (
               <button
                 type="button"
                 onClick={() => setArithmeticModalOpen(true)}
@@ -2336,6 +2341,29 @@ export function SpectrumView({
               >
                 <Calculator className="w-3.5 h-3.5" aria-hidden="true" />
                 <span>Data Arithmetic</span>
+              </button>
+            )}
+
+            {/* Simplified GratingCalData Mode: reveal Raman processing tools on demand */}
+            {!isMultiOverlay && isActiveGratingCalData && (
+              <button
+                type="button"
+                data-testid="toggle-grating-more-tools"
+                aria-expanded={showAllGratingTools}
+                onClick={() => setShowAllGratingTools((prev) => !prev)}
+                className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded border text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
+                  showAllGratingTools
+                    ? 'bg-slate-100 border-slate-300 text-slate-800 hover:bg-slate-200/70'
+                    : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50 hover:text-slate-900'
+                }`}
+                title={
+                  showAllGratingTools
+                    ? 'Hide Raman processing tools to keep the GratingCalData toolbar focused'
+                    : 'Show additional Raman processing tools (Noise, Baseline, Curve Fit, Overlay, Arithmetic)'
+                }
+              >
+                <SlidersHorizontal className="w-3 h-3" aria-hidden="true" />
+                <span>{showAllGratingTools ? 'Fewer tools' : 'More tools'}</span>
               </button>
             )}
           </div>
@@ -2380,79 +2408,83 @@ export function SpectrumView({
               </label>
             )}
 
-            {/* Adaptive Curve Fit Toggle Switch (default ON) + Fit Method Selector */}
-            <div className="inline-flex items-center gap-1.5">
-              <button
-                type="button"
-                role="switch"
-                aria-checked={curveFitEnabled}
-                onClick={() => setCurveFitEnabled((prev) => !prev)}
-                className={`inline-flex items-center gap-2 px-2.5 py-1 rounded border text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
-                  curveFitEnabled
-                    ? 'bg-orange-50 border-orange-300 text-orange-900 hover:bg-orange-100/80'
-                    : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50 hover:border-slate-300'
-                }`}
-                title="Toggle adaptive sub-pixel peak curve fit overlay"
-              >
-                <span
-                  aria-hidden="true"
-                  className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors ${
-                    curveFitEnabled ? 'bg-orange-600' : 'bg-slate-300'
-                  }`}
-                >
-                  <span
-                    className={`inline-block h-3 w-3 rounded-full bg-white shadow-xs transition-transform ${
-                      curveFitEnabled ? 'translate-x-3.5' : 'translate-x-0.5'
+            {(!isActiveGratingCalData || isMultiOverlay || showAllGratingTools) && (
+              <>
+                {/* Adaptive Curve Fit Toggle Switch (default ON) + Fit Method Selector */}
+                <div className="inline-flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={curveFitEnabled}
+                    onClick={() => setCurveFitEnabled((prev) => !prev)}
+                    className={`inline-flex items-center gap-2 px-2.5 py-1 rounded border text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
+                      curveFitEnabled
+                        ? 'bg-orange-50 border-orange-300 text-orange-900 hover:bg-orange-100/80'
+                        : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50 hover:border-slate-300'
                     }`}
-                  />
-                </span>
-                <span>Curve Fit</span>
-              </button>
+                    title="Toggle adaptive sub-pixel peak curve fit overlay"
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors ${
+                        curveFitEnabled ? 'bg-orange-600' : 'bg-slate-300'
+                      }`}
+                    >
+                      <span
+                        className={`inline-block h-3 w-3 rounded-full bg-white shadow-xs transition-transform ${
+                          curveFitEnabled ? 'translate-x-3.5' : 'translate-x-0.5'
+                        }`}
+                      />
+                    </span>
+                    <span>Curve Fit</span>
+                  </button>
 
-              {curveFitEnabled && (
-                <select
-                  aria-label="Curve fit method"
-                  data-testid="curve-fit-method-select"
-                  value={curveFitMethod}
-                  onChange={(e) => setCurveFitMethod(e.target.value as CurveFitMethod)}
-                  className="px-2 py-1 rounded border border-orange-200 bg-white text-xs text-slate-700 focus:outline-none focus:border-orange-500 cursor-pointer"
-                  title="Select curve fitting model (Auto adapts to peak FWHM)"
+                  {curveFitEnabled && (
+                    <select
+                      aria-label="Curve fit method"
+                      data-testid="curve-fit-method-select"
+                      value={curveFitMethod}
+                      onChange={(e) => setCurveFitMethod(e.target.value as CurveFitMethod)}
+                      className="px-2 py-1 rounded border border-orange-200 bg-white text-xs text-slate-700 focus:outline-none focus:border-orange-500 cursor-pointer"
+                      title="Select curve fitting model (Auto adapts to peak FWHM)"
+                    >
+                      {CURVE_FIT_METHOD_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                </div>
+
+                <label
+                  className="inline-flex items-center gap-1.5 text-xs text-slate-700 select-none cursor-pointer whitespace-nowrap"
+                  title={
+                    curveFitEnabled
+                      ? 'Normalize discrete data and fitted curve relative to fitted peak crest (100%)'
+                      : 'Normalize intensity to 0–100%'
+                  }
                 >
-                  {CURVE_FIT_METHOD_OPTIONS.map((opt) => (
-                    <option key={opt.value} value={opt.value}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </select>
-              )}
-            </div>
+                  <input
+                    type="checkbox"
+                    checked={normalizeOverlay}
+                    onChange={(e) => setNormalizeOverlay(e.target.checked)}
+                    className="rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                  />
+                  <span>Normalize (%)</span>
+                </label>
 
-            <label
-              className="inline-flex items-center gap-1.5 text-xs text-slate-700 select-none cursor-pointer whitespace-nowrap"
-              title={
-                curveFitEnabled
-                  ? 'Normalize discrete data and fitted curve relative to fitted peak crest (100%)'
-                  : 'Normalize intensity to 0–100%'
-              }
-            >
-              <input
-                type="checkbox"
-                checked={normalizeOverlay}
-                onChange={(e) => setNormalizeOverlay(e.target.checked)}
-                className="rounded border-slate-300 text-blue-600 focus:ring-blue-500"
-              />
-              <span>Normalize (%)</span>
-            </label>
-
-            <label className="inline-flex items-center gap-1.5 text-xs text-slate-700 select-none cursor-pointer whitespace-nowrap">
-              <input
-                type="checkbox"
-                checked={showPeaks}
-                onChange={(e) => setShowPeaks(e.target.checked)}
-                className="rounded border-slate-300 text-blue-600 focus:ring-blue-500"
-              />
-              <span>Peak labels</span>
-            </label>
+                <label className="inline-flex items-center gap-1.5 text-xs text-slate-700 select-none cursor-pointer whitespace-nowrap">
+                  <input
+                    type="checkbox"
+                    checked={showPeaks}
+                    onChange={(e) => setShowPeaks(e.target.checked)}
+                    className="rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                  />
+                  <span>Peak labels</span>
+                </label>
+              </>
+            )}
 
             <label className="inline-flex items-center gap-1.5 text-xs text-slate-700 select-none cursor-pointer whitespace-nowrap">
               <input
@@ -4043,10 +4075,21 @@ export function SpectrumView({
           <CalInfoScatterPlot
             calInfo={activeCalInfoFile.calInfo}
             fileName={activeCalInfoFile.fileName}
+            linesFile={activeCalLinesFile?.linesFile ?? null}
+            pixelRange={
+              wdf.xAxis && wdf.xAxis.values.length >= 2
+                ? [wdf.xAxis.values[0], wdf.xAxis.values[wdf.xAxis.values.length - 1]]
+                : null
+            }
             isBuilt={activeCalInfoFile.isBuilt}
             buildMethod={activeCalInfoFile.buildMethod}
             onDownloadCalInfo={
-              onDownloadCalInfo ? () => onDownloadCalInfo(activeCalInfoFile) : undefined
+              onDownloadCalInfo
+                ? (overrideCal) =>
+                    onDownloadCalInfo(
+                      overrideCal ? { ...activeCalInfoFile, calInfo: overrideCal } : activeCalInfoFile,
+                    )
+                : undefined
             }
             laserWavenumberCm1={resolvedCalLaser?.wavenumberCm1 ?? null}
             laserWavelengthNm={resolvedCalLaser?.wavelengthNm ?? null}

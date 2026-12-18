@@ -3024,4 +3024,363 @@ export function formatGratingCalInfoText(cal: GratingCalInfo): string {
   return `${out.join('\r\n')}\r\n`;
 }
 
+/* -------------------------------------------------------------------------- */
+/* Per-Band Found vs Missing Summary & Live Interactive Parameter Evaluation  */
+/* -------------------------------------------------------------------------- */
+
+export interface PerBandCalibrationSummaryRow {
+  lineCm1: number;
+  /** Optional Raman shift (cm^-1) when laserWavenumberCm1 is provided */
+  ramanShiftCm1: number | null;
+  /** Expected relative lamp intensity from .lns file if available */
+  expectedIntensity: number | null;
+  /** True when this calibration band is listed in the loaded .lns file */
+  inLinesFile: boolean;
+  /** Number of sweep steps where this band was found in CalInfo errorRows */
+  foundCount: number;
+  /** Number of sweep steps where the optical model predicts this band falls on the CCD */
+  expectedCount: number;
+  /** Number of sweep steps where this band was expected on-CCD but not found */
+  missingCount: number;
+  /** Percentage of expected sweep steps where the band was found (0..100) */
+  detectionRatePct: number | null;
+  meanErrorCm1: number | null;
+  rmsErrorCm1: number | null;
+  maxAbsErrorCm1: number | null;
+  /** Motor step with the largest absolute residual error for this band */
+  worstErrorStep: number | null;
+  /** Signed error (cm^-1) at worstErrorStep */
+  worstErrorCm1: number | null;
+  /** First sweep motor step where this band was expected on-CCD but missing */
+  firstMissingStep: number | null;
+}
+
+export interface ComputePerBandSummaryOptions {
+  linesFile?: CalibrationLinesFile | null;
+  pixelMin?: number;
+  pixelMax?: number;
+  laserWavenumberCm1?: number | null;
+}
+
+/**
+ * Summarize per-band residual errors and Found vs Missing counts across all calibration
+ * sweep steps by combining `calInfo.errorRows` with an optional `.lns` reference lines file.
+ */
+export function computePerBandCalibrationSummary(
+  calInfo: GratingCalInfo,
+  options?: ComputePerBandSummaryOptions,
+): PerBandCalibrationSummaryRow[] {
+  const rows = calInfo.errorRows;
+  const linesEntries = options?.linesFile?.lines ?? [];
+  if (rows.length === 0 && linesEntries.length === 0) return [];
+
+  // Infer CCD pixel window bounds for expected-on-detector checks
+  let inferredMaxPx = 0;
+  for (const r of rows) {
+    if (r.pixel > inferredMaxPx) inferredMaxPx = r.pixel;
+  }
+  const hasExplicitRange =
+    typeof options?.pixelMin === 'number' &&
+    typeof options?.pixelMax === 'number' &&
+    Number.isFinite(options.pixelMin) &&
+    Number.isFinite(options.pixelMax) &&
+    options.pixelMax > options.pixelMin;
+
+  const rawPxMin = hasExplicitRange ? options!.pixelMin! : 0;
+  const rawPxMax = hasExplicitRange
+    ? options!.pixelMax!
+    : inferredMaxPx > 600
+      ? 1040
+      : inferredMaxPx > 300
+        ? 512
+        : Math.max(1040, Math.ceil(inferredMaxPx + 10));
+  const edgeMargin = Math.max(6, Math.round((rawPxMax - rawPxMin) * 0.008));
+  const innerPxMin = rawPxMin + edgeMargin;
+  const innerPxMax = rawPxMax - edgeMargin;
+
+  // Group errorRows by calibration band wavenumber (within 0.15 cm^-1 tolerance)
+  interface BandBucket {
+    lineCm1: number;
+    expectedIntensity: number | null;
+    inLinesFile: boolean;
+    rows: GratingCalErrorRow[];
+  }
+  const buckets: BandBucket[] = [];
+
+  for (const row of rows) {
+    let match: BandBucket | null = null;
+    for (const b of buckets) {
+      if (Math.abs(b.lineCm1 - row.lineCm1) <= 0.15) {
+        match = b;
+        break;
+      }
+    }
+    if (match) {
+      match.rows.push(row);
+    } else {
+      buckets.push({
+        lineCm1: row.lineCm1,
+        expectedIntensity: null,
+        inLinesFile: false,
+        rows: [row],
+      });
+    }
+  }
+
+  // Merge .lns reference lines (matching existing bands within 0.25 cm^-1, or adding missing bands)
+  for (const entry of linesEntries) {
+    let match: BandBucket | null = null;
+    let bestDist = 0.251;
+    for (const b of buckets) {
+      const d = Math.abs(b.lineCm1 - entry.wavenumberCm1);
+      if (d < bestDist) {
+        bestDist = d;
+        match = b;
+      }
+    }
+    if (match) {
+      match.inLinesFile = true;
+      if (match.expectedIntensity === null) {
+        match.expectedIntensity = entry.expectedIntensity;
+      }
+    } else {
+      buckets.push({
+        lineCm1: entry.wavenumberCm1,
+        expectedIntensity: entry.expectedIntensity,
+        inLinesFile: true,
+        rows: [],
+      });
+    }
+  }
+
+  const laserWn =
+    typeof options?.laserWavenumberCm1 === 'number' &&
+    Number.isFinite(options.laserWavenumberCm1) &&
+    options.laserWavenumberCm1 > 0
+      ? options.laserWavenumberCm1
+      : null;
+
+  const uniqueSteps = calInfo.uniqueSteps;
+  const summary: PerBandCalibrationSummaryRow[] = [];
+
+  for (const bucket of buckets) {
+    const foundStepSet = new Set<number>();
+    let sumErr = 0;
+    let sumSqErr = 0;
+    let maxAbsErr = -1;
+    let worstStep: number | null = null;
+    let worstErr: number | null = null;
+
+    for (const r of bucket.rows) {
+      foundStepSet.add(r.step);
+      sumErr += r.errorCm1;
+      sumSqErr += r.errorCm1 * r.errorCm1;
+      const absErr = Math.abs(r.errorCm1);
+      if (absErr > maxAbsErr) {
+        maxAbsErr = absErr;
+        worstStep = r.step;
+        worstErr = r.errorCm1;
+      }
+    }
+
+    const foundCount = bucket.rows.length;
+    let expectedCount = 0;
+    let missingCount = 0;
+    let firstMissingStep: number | null = null;
+
+    for (const step of uniqueSteps) {
+      const wasFound = foundStepSet.has(step);
+      if (wasFound) {
+        expectedCount += 1;
+        continue;
+      }
+      const predPx = solvePixelForAbsWavenumber(bucket.lineCm1, step, calInfo);
+      if (Number.isFinite(predPx) && predPx >= innerPxMin && predPx <= innerPxMax) {
+        expectedCount += 1;
+        missingCount += 1;
+        if (firstMissingStep === null) {
+          firstMissingStep = step;
+        }
+      }
+    }
+
+    // Ensure foundCount never exceeds expectedCount (e.g. if uniqueSteps was empty)
+    if (expectedCount < foundCount) {
+      expectedCount = foundCount;
+    }
+
+    // Skip .lns reference lines that never fall inside the sweep range at all
+    if (foundCount === 0 && expectedCount === 0) {
+      continue;
+    }
+
+    const detectionRatePct =
+      expectedCount > 0 ? Math.min(100, (foundCount / expectedCount) * 100) : null;
+
+    summary.push({
+      lineCm1: Math.round(bucket.lineCm1 * 100) / 100,
+      ramanShiftCm1: laserWn !== null ? Math.round((laserWn - bucket.lineCm1) * 100) / 100 : null,
+      expectedIntensity: bucket.expectedIntensity,
+      inLinesFile: bucket.inLinesFile,
+      foundCount,
+      expectedCount,
+      missingCount,
+      detectionRatePct,
+      meanErrorCm1: foundCount > 0 ? sumErr / foundCount : null,
+      rmsErrorCm1: foundCount > 0 ? Math.sqrt(sumSqErr / foundCount) : null,
+      maxAbsErrorCm1: foundCount > 0 ? maxAbsErr : null,
+      worstErrorStep: worstStep,
+      worstErrorCm1: worstErr,
+      firstMissingStep,
+    });
+  }
+
+  summary.sort((a, b) => a.lineCm1 - b.lineCm1);
+  return summary;
+}
+
+export interface CalibrationParameterOverrides {
+  zeroOffsetDeg?: number;
+  includedAngleDeg?: number;
+  focalLengthMm?: number;
+  focalLengthCorrection?: number;
+  lensCorrection0?: number;
+}
+
+export interface EvaluatedCalInfoResult {
+  calInfo: GratingCalInfo;
+  rmsDeviation: number | null;
+  baseRmsDeviation: number | null;
+  deltaRmsCm1: number | null;
+  isModified: boolean;
+}
+
+/**
+ * Re-evaluate a `GratingCalInfo` dataset under live optical parameter overrides
+ * (Zero Offset, Included Angle, Focal Length, Focal Correction, Lens 0th Order)
+ * for instant interactive scatter-plot & RMS preview.
+ */
+export function evaluateCalInfoWithOverrides(
+  calInfo: GratingCalInfo,
+  overrides: CalibrationParameterOverrides | null | undefined,
+): EvaluatedCalInfoResult {
+  const computeRms = (rows: GratingCalErrorRow[]): number | null => {
+    if (rows.length === 0) return null;
+    let sse = 0;
+    for (const r of rows) sse += r.errorCm1 * r.errorCm1;
+    return Math.sqrt(sse / rows.length);
+  };
+
+  const baseRmsDeviation = calInfo.rmsDeviation ?? computeRms(calInfo.errorRows);
+
+  if (!overrides) {
+    return {
+      calInfo,
+      rmsDeviation: baseRmsDeviation,
+      baseRmsDeviation,
+      deltaRmsCm1: 0,
+      isModified: false,
+    };
+  }
+
+  const nextZeroOffset =
+    typeof overrides.zeroOffsetDeg === 'number' && Number.isFinite(overrides.zeroOffsetDeg)
+      ? overrides.zeroOffsetDeg
+      : calInfo.zeroOffsetDeg;
+  const nextIncludedAngle =
+    typeof overrides.includedAngleDeg === 'number' && Number.isFinite(overrides.includedAngleDeg)
+      ? overrides.includedAngleDeg
+      : calInfo.includedAngleDeg;
+  const nextFocalLength =
+    typeof overrides.focalLengthMm === 'number' && Number.isFinite(overrides.focalLengthMm)
+      ? overrides.focalLengthMm
+      : calInfo.focalLengthMm;
+  const nextFocalCorr =
+    typeof overrides.focalLengthCorrection === 'number' &&
+    Number.isFinite(overrides.focalLengthCorrection)
+      ? overrides.focalLengthCorrection
+      : calInfo.focalLengthCorrection;
+  const nextLens0 =
+    typeof overrides.lensCorrection0 === 'number' && Number.isFinite(overrides.lensCorrection0)
+      ? overrides.lensCorrection0
+      : calInfo.lensCorrection[0];
+
+  const isModified =
+    Math.abs(nextZeroOffset - calInfo.zeroOffsetDeg) > 1e-12 ||
+    Math.abs(nextIncludedAngle - calInfo.includedAngleDeg) > 1e-12 ||
+    Math.abs(nextFocalLength - calInfo.focalLengthMm) > 1e-12 ||
+    Math.abs(nextFocalCorr - calInfo.focalLengthCorrection) > 1e-12 ||
+    Math.abs(nextLens0 - calInfo.lensCorrection[0]) > 1e-12;
+
+  if (!isModified) {
+    return {
+      calInfo,
+      rmsDeviation: baseRmsDeviation,
+      baseRmsDeviation,
+      deltaRmsCm1: 0,
+      isModified: false,
+    };
+  }
+
+  const nextLens: [number, number, number, number, number, number] = [
+    nextLens0,
+    calInfo.lensCorrection[1],
+    calInfo.lensCorrection[2],
+    calInfo.lensCorrection[3],
+    calInfo.lensCorrection[4],
+    calInfo.lensCorrection[5],
+  ];
+
+  const overriddenModel: GratingCalInfo = {
+    ...calInfo,
+    zeroOffsetDeg: nextZeroOffset,
+    includedAngleDeg: nextIncludedAngle,
+    focalLengthMm: nextFocalLength,
+    focalLengthCorrection: nextFocalCorr,
+    lensCorrection: nextLens,
+  };
+
+  let sse = 0;
+  const nextRows: GratingCalErrorRow[] = calInfo.errorRows.map((row) => {
+    const basePred = computeAbsWavenumberAtPixel(row.pixel, row.step, calInfo);
+    const nextPred = computeAbsWavenumberAtPixel(row.pixel, row.step, overriddenModel);
+    const nextErr =
+      Number.isFinite(basePred) && Number.isFinite(nextPred)
+        ? row.errorCm1 + (nextPred - basePred)
+        : Number.isFinite(nextPred)
+          ? nextPred - row.lineCm1
+          : row.errorCm1;
+    sse += nextErr * nextErr;
+    return {
+      lineCm1: row.lineCm1,
+      pixel: row.pixel,
+      step: row.step,
+      errorCm1: Math.round(nextErr * 10000) / 10000,
+    };
+  });
+
+  const nextRms = nextRows.length > 0 ? Math.sqrt(sse / nextRows.length) : null;
+  const nextEqualBandRms = computeEqualBandRms(nextRows);
+  const deltaRmsCm1 =
+    nextRms !== null && baseRmsDeviation !== null ? nextRms - baseRmsDeviation : null;
+
+  return {
+    calInfo: {
+      ...overriddenModel,
+      rmsDeviation: nextRms,
+      weightedRmsDeviation: null,
+      equalBandRmsDeviation: nextEqualBandRms,
+      sourceDetail: calInfo.sourceDetail
+        ? `${calInfo.sourceDetail} · Live Tuned`
+        : 'Live Tuned Parameters',
+      errorRows: nextRows,
+    },
+    rmsDeviation: nextRms,
+    baseRmsDeviation,
+    deltaRmsCm1,
+    isModified: true,
+  };
+}
+
+
 
