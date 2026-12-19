@@ -1081,7 +1081,7 @@ export function Sidebar({
         </div>
 
         {isExpanded && (
-          <div className="ml-2.5 pl-2 border-l border-slate-200/90 mt-0.5 space-y-0.5">
+          <div className="ml-px pl-0.5 border-l border-slate-200/90 mt-0.5 space-y-0.5">
             {node.subfolders.map((child) => renderFolderNode(child))}
             {node.samples.map((sample) => renderSampleRow(sample))}
             {node.registries.map((reg) => renderRegistryRow(reg))}
