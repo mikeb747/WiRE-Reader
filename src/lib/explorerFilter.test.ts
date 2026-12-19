@@ -108,14 +108,43 @@ test('filterExplorerFiles filters multi-system WDF, REG, CAL, and LNS files by t
     },
   ];
 
-  const input = { samples, registryFiles, calInfoFiles, calLinesFiles };
+  const imageFiles = [
+    {
+      id: 'img-1',
+      fileName: '660nm_BeamSpot.bmp',
+      folderName: 'SystemA',
+      sourceLabel: 'SystemA/660nm_BeamSpot.bmp',
+      format: 'BMP' as const,
+      mimeType: 'image/bmp' as const,
+      byteLength: 921_654,
+      width: 640,
+      height: 480,
+      bitDepth: 24,
+      objectUrl: 'blob:test-bmp',
+    },
+    {
+      id: 'img-2',
+      fileName: 'WhiteLight_Objective.jpg',
+      folderName: 'SystemB',
+      sourceLabel: 'SystemB/WhiteLight_Objective.jpg',
+      format: 'JPEG' as const,
+      mimeType: 'image/jpeg' as const,
+      byteLength: 145_200,
+      width: 1280,
+      height: 960,
+      bitDepth: 24,
+      objectUrl: 'blob:test-jpg',
+    },
+  ];
+
+  const input = { samples, registryFiles, calInfoFiles, calLinesFiles, imageFiles };
 
   const availableLasers = collectAvailableExplorerLasers(input);
   assert.ok(availableLasers.includes('405 nm'));
   assert.ok(availableLasers.includes('660 nm'));
   assert.ok(availableLasers.includes('785 nm'));
 
-  // Filter by laser = 660 nm -> keeps 660 WDF, 660 CalInfo, 660 LNS, excludes 405 WDF
+  // Filter by laser = 660 nm -> keeps 660 WDF, 660 CalInfo, 660 LNS, 660 BMP, excludes 405 WDF & WhiteLight JPG
   const only660 = filterExplorerFiles(input, { query: '', fileType: 'all', laser: '660 nm' });
   assert.equal(only660.isFilterActive, true);
   assert.deepEqual(
@@ -130,6 +159,10 @@ test('filterExplorerFiles filters multi-system WDF, REG, CAL, and LNS files by t
     only660.calLinesFiles.map((l) => l.id),
     ['lns-660'],
   );
+  assert.deepEqual(
+    only660.imageFiles.map((i) => i.id),
+    ['img-1'],
+  );
 
   // Filter by fileType = 'cal' -> returns only CalInfo
   const onlyCal = filterExplorerFiles(input, { query: '', fileType: 'cal', laser: 'all' });
@@ -137,6 +170,22 @@ test('filterExplorerFiles filters multi-system WDF, REG, CAL, and LNS files by t
   assert.equal(onlyCal.registryFiles.length, 0);
   assert.equal(onlyCal.calInfoFiles.length, 1);
   assert.equal(onlyCal.calLinesFiles.length, 0);
+  assert.equal(onlyCal.imageFiles.length, 0);
+
+  // Filter by fileType = 'img' -> returns only images
+  const onlyImg = filterExplorerFiles(input, { query: '', fileType: 'img', laser: 'all' });
+  assert.equal(onlyImg.samples.length, 0);
+  assert.deepEqual(
+    onlyImg.imageFiles.map((i) => i.id),
+    ['img-1', 'img-2'],
+  );
+
+  // Query by format or filename
+  const byImgQuery = filterExplorerFiles(input, { query: 'systemb jpeg', fileType: 'all', laser: 'all' });
+  assert.deepEqual(
+    byImgQuery.imageFiles.map((i) => i.id),
+    ['img-2'],
+  );
 
   // Multi-token query matches folder + serial/grating
   const byQuery = filterExplorerFiles(input, { query: 'systemb 2400', fileType: 'all', laser: 'all' });

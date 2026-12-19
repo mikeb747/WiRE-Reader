@@ -4,8 +4,9 @@ import type {
   LoadedRegistryFile,
   LoadedSample,
 } from '../components/Sidebar';
+import type { LoadedImageFile } from './imageFiles';
 
-export type ExplorerFileTypeFilter = 'all' | 'wdf' | 'reg' | 'cal' | 'lns';
+export type ExplorerFileTypeFilter = 'all' | 'wdf' | 'reg' | 'cal' | 'lns' | 'img';
 
 export interface ExplorerFilterCriteria {
   query: string;
@@ -18,6 +19,7 @@ export interface ExplorerFilterInput {
   registryFiles: readonly LoadedRegistryFile[];
   calInfoFiles: readonly LoadedCalInfoFile[];
   calLinesFiles: readonly LoadedCalibrationLinesFile[];
+  imageFiles?: readonly LoadedImageFile[];
 }
 
 export interface ExplorerFilterResult {
@@ -25,6 +27,7 @@ export interface ExplorerFilterResult {
   registryFiles: LoadedRegistryFile[];
   calInfoFiles: LoadedCalInfoFile[];
   calLinesFiles: LoadedCalibrationLinesFile[];
+  imageFiles: LoadedImageFile[];
   totalMatched: number;
   isFilterActive: boolean;
 }
@@ -136,6 +139,13 @@ export function getCalLinesLaserLabels(lns: LoadedCalibrationLinesFile): string[
   return extractLaserLabelsFromText(lns.fileName);
 }
 
+export function getImageLaserLabels(img: LoadedImageFile): string[] {
+  const labels = new Set<string>();
+  for (const l of extractLaserLabelsFromText(img.fileName)) labels.add(l);
+  for (const l of extractLaserLabelsFromText(img.folderName)) labels.add(l);
+  return Array.from(labels);
+}
+
 function parseLaserSortOrder(label: string): number {
   const n = Number.parseFloat(label);
   return Number.isFinite(n) ? n : 99999;
@@ -159,6 +169,9 @@ export function collectAvailableExplorerLasers(input: ExplorerFilterInput): stri
   for (const lns of input.calLinesFiles) {
     for (const l of getCalLinesLaserLabels(lns)) set.add(l);
   }
+  for (const img of input.imageFiles ?? []) {
+    for (const l of getImageLaserLabels(img)) set.add(l);
+  }
   return Array.from(set).sort((a, b) => parseLaserSortOrder(a) - parseLaserSortOrder(b));
 }
 
@@ -174,8 +187,8 @@ function matchesTextQuery(haystacks: Array<string | null | undefined>, normalize
 }
 
 /**
- * Filter all Explorer collections (WDF, REG/RRG, CalInfo, .lns) by text query, file type,
- * and laser wavelength.
+ * Filter all Explorer collections (WDF, REG/RRG, CalInfo, .lns, BMP/JPEG images) by text query,
+ * file type, and laser wavelength.
  */
 export function filterExplorerFiles(
   input: ExplorerFilterInput,
@@ -257,12 +270,30 @@ export function filterExplorerFiles(
         })
       : [];
 
+  const imageFiles =
+    fileType === 'all' || fileType === 'img'
+      ? (input.imageFiles ?? []).filter((img) => {
+          const laserLabels = getImageLaserLabels(img);
+          if (isLaserFiltered && !laserLabels.includes(laser)) return false;
+          return matchesTextQuery(
+            [img.fileName, img.folderName, img.format, ...laserLabels],
+            normalizedQuery,
+          );
+        })
+      : [];
+
   return {
     samples,
     registryFiles,
     calInfoFiles,
     calLinesFiles,
-    totalMatched: samples.length + registryFiles.length + calInfoFiles.length + calLinesFiles.length,
+    imageFiles,
+    totalMatched:
+      samples.length +
+      registryFiles.length +
+      calInfoFiles.length +
+      calLinesFiles.length +
+      imageFiles.length,
     isFilterActive,
   };
 }
