@@ -1,0 +1,165 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import type { LoadedSample } from '../components/Sidebar';
+import type { LoadedImageFile } from './imageFiles';
+import {
+  buildExplorerTree,
+  collectVisibleTreeSampleIds,
+  isFolderNodeExpanded,
+  isFolderOrDescendant,
+  normalizeFolderPath,
+} from './explorerTree.ts';
+
+function fakeSample(id: string, folderName: string | null, visible = false): LoadedSample {
+  return {
+    id,
+    fileName: `${id}.wdf`,
+    folderName,
+    sourceLabel: folderName ? `${folderName}/${id}.wdf` : `${id}.wdf`,
+    bytes: new Uint8Array(0),
+    wdf: {} as LoadedSample['wdf'],
+    visible,
+    color: '#2563eb',
+  };
+}
+
+function fakeImage(id: string, folderName: string | null): LoadedImageFile {
+  return {
+    id,
+    fileName: `${id}.jpg`,
+    folderName,
+    sourceLabel: folderName ? `${folderName}/${id}.jpg` : `${id}.jpg`,
+    format: 'JPEG',
+    mimeType: 'image/jpeg',
+    byteLength: 1024,
+    width: 640,
+    height: 480,
+    bitDepth: 24,
+    objectUrl: `blob:${id}`,
+  };
+}
+
+describe('explorerTree', () => {
+  it('builds a nested single-segment folder tree with folder-only parents expanded and file-holding folders collapsed', () => {
+    const root = 'C3EX03_VIRSA1025-04_GMBH DEMO';
+    const tree = buildExplorerTree({
+      samples: [
+        fakeSample('s532', `${root}/Customer data/532 nm_532 grating`, true),
+        fakeSample('s785', `${root}/Customer data/785 nm_785 grating`, false),
+        fakeSample('extra', `${root}/Internal data/Extra Data`, false),
+      ],
+      registryFiles: [],
+      calInfoFiles: [],
+      calLinesFiles: [],
+      imageFiles: [fakeImage('pic1', `${root}/Customer data/System Pictures`)],
+    });
+
+    assert.equal(tree.rootFolders.length, 1);
+    const sysNode = tree.rootFolders[0];
+    assert.equal(sysNode.name, root);
+    assert.equal(sysNode.fullPath, root);
+    assert.equal(sysNode.hasDirectFiles, false);
+    assert.equal(sysNode.defaultExpanded, true);
+    assert.equal(sysNode.totalSamples, 3);
+    assert.equal(sysNode.visibleSamples, 1);
+    assert.equal(sysNode.totalImages, 1);
+    assert.equal(sysNode.totalFileCount, 4);
+
+    assert.deepEqual(
+      sysNode.subfolders.map((f) => f.name),
+      ['Customer data', 'Internal data'],
+    );
+
+    const customer = sysNode.subfolders[0];
+    assert.equal(customer.fullPath, `${root}/Customer data`);
+    assert.equal(customer.defaultExpanded, true);
+    assert.equal(customer.hasDirectFiles, false);
+    assert.deepEqual(
+      customer.subfolders.map((f) => ({
+        name: f.name,
+        defaultExpanded: f.defaultExpanded,
+        hasDirectFiles: f.hasDirectFiles,
+      })),
+      [
+        { name: '532 nm_532 grating', defaultExpanded: false, hasDirectFiles: true },
+        { name: '785 nm_785 grating', defaultExpanded: false, hasDirectFiles: true },
+        { name: 'System Pictures', defaultExpanded: false, hasDirectFiles: true },
+      ],
+    );
+
+    const internal = sysNode.subfolders[1];
+    assert.equal(internal.defaultExpanded, true);
+    assert.equal(internal.subfolders[0].name, 'Extra Data');
+    assert.equal(internal.subfolders[0].defaultExpanded, false);
+  });
+
+  it('starts folders that hold both direct files and subfolders collapsed', () => {
+    const tree = buildExplorerTree({
+      samples: [
+        fakeSample('rootFile', 'SystemA'),
+        fakeSample('nestedFile', 'SystemA/Subfolder'),
+      ],
+      registryFiles: [],
+      calInfoFiles: [],
+      calLinesFiles: [],
+      imageFiles: [],
+    });
+
+    const sysA = tree.rootFolders[0];
+    assert.equal(sysA.hasDirectFiles, true);
+    assert.equal(sysA.defaultExpanded, false);
+    assert.equal(sysA.totalSamples, 2);
+  });
+
+  it('respects explicit user expansion overrides and forceExpandAll', () => {
+    const tree = buildExplorerTree({
+      samples: [
+        fakeSample('standalone', null),
+        fakeSample('a', 'Root/Parent/LeafA'),
+        fakeSample('b', 'Root/Parent/LeafB'),
+      ],
+      registryFiles: [],
+      calInfoFiles: [],
+      calLinesFiles: [],
+      imageFiles: [],
+    });
+
+    // Initially LeafA and LeafB are collapsed so only standalone sample is visible
+    assert.deepEqual(collectVisibleTreeSampleIds(tree, {}, false), ['standalone']);
+
+    // Expanding LeafA reveals 'a'
+    assert.deepEqual(
+      collectVisibleTreeSampleIds(tree, { 'Root/Parent/LeafA': true }, false),
+      ['standalone', 'a'],
+    );
+
+    // Collapsing Parent hides its children even if LeafA is overridden true
+    assert.deepEqual(
+      collectVisibleTreeSampleIds(
+        tree,
+        { 'Root/Parent': false, 'Root/Parent/LeafA': true },
+        false,
+      ),
+      ['standalone'],
+    );
+
+    // Force expand (e.g. active search filter) reveals everything
+    assert.deepEqual(collectVisibleTreeSampleIds(tree, { Root: false }, true), [
+      'standalone',
+      'a',
+      'b',
+    ]);
+
+    assert.equal(isFolderNodeExpanded(tree.rootFolders[0], { Root: false }, false), false);
+    assert.equal(isFolderNodeExpanded(tree.rootFolders[0], { Root: false }, true), true);
+  });
+
+  it('matches exact folder paths and descendants cleanly without prefix false positives', () => {
+    assert.equal(normalizeFolderPath('\\Root\\Customer data/'), 'Root/Customer data');
+    assert.equal(isFolderOrDescendant('Root/Customer data', 'Root'), true);
+    assert.equal(isFolderOrDescendant('Root/Customer data/532 nm', 'Root/Customer data'), true);
+    assert.equal(isFolderOrDescendant('Root/Customer data', 'Root/Customer data'), true);
+    assert.equal(isFolderOrDescendant('Root/Customer data 2', 'Root/Customer data'), false);
+    assert.equal(isFolderOrDescendant(null, 'Root'), false);
+  });
+});

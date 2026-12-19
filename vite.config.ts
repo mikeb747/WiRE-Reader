@@ -5,15 +5,136 @@ import path from 'path';
 import {defineConfig} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
 
+const DEFAULT_SYSTEM_ALLOWED_EXTS = new Set([
+  '.wdf',
+  '.reg',
+  '.rrg',
+  '.lns',
+  '.bmp',
+  '.jpg',
+  '.jpeg',
+  '.txt',
+]);
+
+interface DefaultSystemManifestEntry {
+  fileName: string;
+  folderName: string;
+  relativePath: string;
+  url: string;
+}
+
+function scanDefaultSystemFiles(systemRoot: string, base: string): DefaultSystemManifestEntry[] {
+  if (!fs.existsSync(systemRoot)) return [];
+  const normalizedBase = base.endsWith('/') ? base : `${base}/`;
+  const entries: DefaultSystemManifestEntry[] = [];
+
+  function walk(absDir: string, relDir: string) {
+    const dirents = fs.readdirSync(absDir, { withFileTypes: true });
+    dirents.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
+    for (const d of dirents) {
+      if (d.name.startsWith('.')) continue;
+      const absChild = path.join(absDir, d.name);
+      const relChild = relDir ? `${relDir}/${d.name}` : d.name;
+      if (d.isDirectory()) {
+        walk(absChild, relChild);
+      } else if (d.isFile()) {
+        const ext = path.extname(d.name).toLowerCase();
+        if (!DEFAULT_SYSTEM_ALLOWED_EXTS.has(ext)) continue;
+        const encodedUrlPath = relChild
+          .split('/')
+          .map((seg) => encodeURIComponent(seg))
+          .join('/');
+        entries.push({
+          fileName: d.name,
+          folderName: relDir,
+          relativePath: relChild,
+          url: `${normalizedBase}__aistudio_system__/${encodedUrlPath}`,
+        });
+      }
+    }
+  }
+
+  walk(systemRoot, '');
+  return entries;
+}
+
+function getSystemMimeType(filePath: string): string {
+  const ext = path.extname(filePath).toLowerCase();
+  if (ext === '.jpg' || ext === '.jpeg') return 'image/jpeg';
+  if (ext === '.bmp') return 'image/bmp';
+  if (ext === '.txt' || ext === '.lns') return 'text/plain; charset=utf-8';
+  return 'application/octet-stream';
+}
+
 export default defineConfig(() => {
   const base = process.env.GITHUB_PAGES_BASE || '/';
   const isPwaProdBuild = process.env.VITE_PWA_BUILD === 'true';
+  const systemRoot = path.resolve(__dirname, 'System');
+  const VIRTUAL_SYSTEM_ID = 'virtual:aistudio-default-system';
+  const RESOLVED_VIRTUAL_SYSTEM_ID = `\0${VIRTUAL_SYSTEM_ID}`;
 
   return {
     base,
     plugins: [
       react(),
       tailwindcss(),
+      {
+        name: 'aistudio-default-system',
+        resolveId(id: string) {
+          if (id === VIRTUAL_SYSTEM_ID) return RESOLVED_VIRTUAL_SYSTEM_ID;
+          return null;
+        },
+        load(id: string) {
+          if (id !== RESOLVED_VIRTUAL_SYSTEM_ID) return null;
+          const manifest = isPwaProdBuild ? [] : scanDefaultSystemFiles(systemRoot, base);
+          return `export const DEFAULT_SYSTEM_FILES = ${JSON.stringify(manifest)};`;
+        },
+        configureServer(server) {
+          if (isPwaProdBuild) return;
+          const prefix = '/__aistudio_system__/';
+          server.middlewares.use((req, res, next) => {
+            const rawUrl = req.url ?? '';
+            const qIdx = rawUrl.indexOf('?');
+            const urlPath = qIdx >= 0 ? rawUrl.slice(0, qIdx) : rawUrl;
+            const prefixIdx = urlPath.indexOf(prefix);
+            if (prefixIdx === -1) {
+              next();
+              return;
+            }
+            const relEncoded = urlPath.slice(prefixIdx + prefix.length);
+            let relDecoded: string;
+            try {
+              relDecoded = relEncoded
+                .split('/')
+                .map((seg) => decodeURIComponent(seg))
+                .join(path.sep);
+            } catch {
+              res.statusCode = 400;
+              res.end('Bad path encoding');
+              return;
+            }
+            const resolved = path.resolve(systemRoot, relDecoded);
+            if (!resolved.startsWith(systemRoot + path.sep) || !fs.existsSync(resolved)) {
+              res.statusCode = 404;
+              res.end('Not found');
+              return;
+            }
+            res.setHeader('Content-Type', getSystemMimeType(resolved));
+            fs.createReadStream(resolved).pipe(res);
+          });
+        },
+        closeBundle(error?: Error) {
+          if (error || isPwaProdBuild || !fs.existsSync(systemRoot)) return;
+          const distSystemDir = path.resolve(__dirname, 'dist/__aistudio_system__');
+          const manifest = scanDefaultSystemFiles(systemRoot, base);
+          for (const entry of manifest) {
+            const srcFile = path.join(systemRoot, ...entry.relativePath.split('/'));
+            const destFile = path.join(distSystemDir, ...entry.relativePath.split('/'));
+            fs.mkdirSync(path.dirname(destFile), { recursive: true });
+            fs.copyFileSync(srcFile, destFile);
+          }
+        },
+      },
       VitePWA({
         registerType: 'autoUpdate',
         includeAssets: [
@@ -59,7 +180,9 @@ export default defineConfig(() => {
           globPatterns: isPwaProdBuild
             ? ['**/*.{js,css,html,ico,png,svg,woff,woff2}']
             : ['**/*.{js,css,html,ico,png,svg,woff,woff2,txt,wdf}'],
-          globIgnores: isPwaProdBuild ? ['**/assets/aistudio/**'] : [],
+          globIgnores: isPwaProdBuild
+            ? ['**/assets/aistudio/**', '**/__aistudio_system__/**']
+            : ['**/__aistudio_system__/**'],
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
           runtimeCaching: [
             {
@@ -108,6 +231,10 @@ export default defineConfig(() => {
           const demoAssetsDir = path.resolve(__dirname, 'dist/assets/aistudio');
           if (fs.existsSync(demoAssetsDir)) {
             fs.rmSync(demoAssetsDir, {recursive: true, force: true});
+          }
+          const demoSystemDir = path.resolve(__dirname, 'dist/__aistudio_system__');
+          if (fs.existsSync(demoSystemDir)) {
+            fs.rmSync(demoSystemDir, {recursive: true, force: true});
           }
         },
       },

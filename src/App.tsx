@@ -19,9 +19,11 @@ import {
 } from './components/Sidebar';
 import { SpectrumView, type BaselineStrength, type SmoothStrength } from './components/SpectrumView';
 import { TopBar, type ActiveTab } from './components/TopBar';
-import { TypeScriptExportView } from './components/TypeScriptExportView';
+import { DEFAULT_SYSTEM_FILES } from 'virtual:aistudio-default-system';
+import { isFolderOrDescendant } from './lib/explorerTree';
 import { stripWdfExtension } from './lib/format';
 import { detectSupportedImage, parseImageHeader } from './lib/imageFiles';
+import { findMostRecentRrgIds } from './lib/registryBackup';
 import {
   buildCalInfoFromWdf,
   decodeCalInfoTextBytes,
@@ -41,7 +43,6 @@ import {
   type SpectralTargetUnit,
   type WdfFile,
 } from './lib/wdf';
-import { buildStandaloneWdfReaderTs } from './lib/wdf/exportModule';
 import {
   parseRegistry,
   summarizeRegistry,
@@ -49,44 +50,7 @@ import {
   type RegistryAnalysisSummary,
 } from './registry';
 
-const BASE_URL = import.meta.env.BASE_URL || '/';
 const IS_PWA_BUILD = import.meta.env.VITE_PWA_BUILD === 'true';
-
-const BUNDLED_SAMPLES: Array<{ id: string; fileName: string; url: string }> = [
-  {
-    id: 'sample-si-520',
-    fileName: '532nm_1800_520scan.wdf',
-    url: `${BASE_URL}assets/aistudio/532nm_1800_520scan_62354700.txt`,
-  },
-  {
-    id: 'sample-pcl-17087',
-    fileName: '532nm_1800_17087 abs cm-1_PCL.wdf',
-    url: `${BASE_URL}assets/aistudio/532nm_1800_17087_abs_cm-1_PCL_e8762f36.txt`,
-  },
-  {
-    id: 'sample-streamline-2d',
-    fileName: '532nm_1800_StreamLine_image_acquisition.wdf',
-    url: `${BASE_URL}assets/aistudio/532nm_1800_StreamLine_image_acquisition_fba7f15f.txt`,
-  },
-];
-
-const BUNDLED_REGISTRIES: Array<{ id: string; fileName: string; url: string }> = [
-  {
-    id: 'reg-virsa-aj4f17',
-    fileName: 'AJ4F17_20250813_sys.rrg',
-    url: `${BASE_URL}assets/aistudio/AJ4F17_20250813_sys_47160748.txt`,
-  },
-  {
-    id: 'reg-invia-anj351',
-    fileName: 'ANJ351_AGENZIA_inVia.reg',
-    url: `${BASE_URL}assets/aistudio/ANJ351_AGENZIA_inVia_7988e490.txt`,
-  },
-  {
-    id: 'reg-invia-f8ue48',
-    fileName: 'F8UE48_20260407_sys.reg',
-    url: `${BASE_URL}assets/aistudio/F8UE48_20260407_sys_719b89e1.txt`,
-  },
-];
 
 interface IncomingFile {
   file: File;
@@ -354,75 +318,181 @@ export default function App() {
     return color;
   }, []);
 
-  // Load bundled Renishaw demo files only in AI Studio demo mode (excluded in GitHub PWA builds)
+  // Load default System/ folder only in AI Studio mode (excluded in GitHub PWA builds)
   useEffect(() => {
-    if (IS_PWA_BUILD) {
+    if (IS_PWA_BUILD || DEFAULT_SYSTEM_FILES.length === 0) {
       setIsLoadingSamples(false);
       return;
     }
 
     let cancelled = false;
-    async function loadBundled() {
-      const loaded: LoadedSample[] = [];
-      for (let i = 0; i < BUNDLED_SAMPLES.length; i++) {
-        const spec = BUNDLED_SAMPLES[i];
-        try {
-          const res = await fetch(spec.url);
-          if (!res.ok) continue;
-          const buf = await res.arrayBuffer();
-          const bytes = new Uint8Array(buf);
-          const wdf = parseWdf(bytes);
-          loaded.push({
-            id: spec.id,
-            fileName: spec.fileName,
-            folderName: null,
-            sourceLabel: 'Demo sample',
-            bytes,
-            wdf,
-            visible: i === 0,
-            color: TRACE_COLOR_PALETTE[i % TRACE_COLOR_PALETTE.length],
-          });
-        } catch (err) {
-          console.error(`Failed to parse bundled sample ${spec.fileName}:`, err);
-        }
-      }
-
+    async function loadDefaultSystem() {
+      const loadedSamples: LoadedSample[] = [];
       const loadedRegs: LoadedRegistryFile[] = [];
-      for (const spec of BUNDLED_REGISTRIES) {
-        try {
-          const res = await fetch(spec.url);
-          if (!res.ok) continue;
-          const buf = await res.arrayBuffer();
-          const bytes = new Uint8Array(buf);
-          const { parsed, summary } = parseRegistryBytes(bytes, spec.fileName);
-          loadedRegs.push({
-            id: spec.id,
-            fileName: spec.fileName,
-            folderName: null,
-            sourceLabel: 'Demo registry',
-            bytes,
-            parsed,
-            summary,
-          });
-        } catch (err) {
-          console.error(`Failed to parse bundled registry ${spec.fileName}:`, err);
+      const loadedCalInfos: LoadedCalInfoFile[] = [];
+      const loadedCalLines: LoadedCalibrationLinesFile[] = [];
+      const loadedImages: LoadedImageFile[] = [];
+      const createdUrls: string[] = [];
+      const utf8Decoder = new TextDecoder('utf-8');
+
+      // Fetch files in parallel batches for snappy startup while preserving deterministic order
+      const fetchedBytes: Array<Uint8Array | null> = new Array(DEFAULT_SYSTEM_FILES.length).fill(null);
+      const CONCURRENCY = 6;
+      let cursor = 0;
+
+      async function worker() {
+        while (!cancelled) {
+          const idx = cursor;
+          cursor += 1;
+          if (idx >= DEFAULT_SYSTEM_FILES.length) break;
+          const entry = DEFAULT_SYSTEM_FILES[idx];
+          try {
+            const res = await fetch(entry.url);
+            if (!res.ok) continue;
+            const buf = await res.arrayBuffer();
+            fetchedBytes[idx] = new Uint8Array(buf);
+          } catch (err) {
+            console.error(`Failed to fetch default system file ${entry.relativePath}:`, err);
+          }
         }
       }
 
-      if (!cancelled) {
-        nextColorIndexRef.current = loaded.length;
-        setSamples(loaded);
-        setRegistryFiles(loadedRegs);
-        if (loaded.length > 0) {
-          setSelectedId(loaded[0].id);
+      await Promise.all(
+        Array.from({ length: Math.min(CONCURRENCY, DEFAULT_SYSTEM_FILES.length) }, () => worker()),
+      );
+      if (cancelled) return;
+
+      for (let i = 0; i < DEFAULT_SYSTEM_FILES.length; i++) {
+        const entry = DEFAULT_SYSTEM_FILES[i];
+        const bytes = fetchedBytes[i];
+        if (!bytes) continue;
+
+        try {
+          const isWdf = hasWdf1Magic(bytes);
+          const isReg = !isWdf && (isRegistryFileName(entry.fileName) || hasRegistryHeaderSignature(bytes));
+          let isCalInfo = !isWdf && !isReg && hasGratingCalInfoSignature(bytes, entry.fileName);
+          if (!isWdf && !isReg && !isCalInfo && /\.txt$/i.test(entry.fileName)) {
+            const previewText = decodeCalInfoTextBytes(
+              bytes.subarray(0, Math.min(bytes.byteLength, 4096)),
+            );
+            isCalInfo = isGratingCalInfoText(previewText, entry.fileName);
+          }
+          let isCalLines = !isWdf && !isReg && !isCalInfo && hasCalibrationLinesSignature(bytes, entry.fileName);
+          if (!isWdf && !isReg && !isCalInfo && !isCalLines && /\.(lns|txt)$/i.test(entry.fileName)) {
+            isCalLines = isCalibrationLinesText(utf8Decoder.decode(bytes), entry.fileName);
+          }
+          const imageInfo =
+            !isWdf && !isReg && !isCalInfo && !isCalLines
+              ? parseImageHeader(bytes, entry.fileName)
+              : null;
+
+          if (isWdf) {
+            const wdf = parseWdf(bytes);
+            loadedSamples.push({
+              id: `sys-wdf-${i}`,
+              fileName: entry.fileName,
+              folderName: entry.folderName || null,
+              sourceLabel: entry.relativePath,
+              bytes,
+              wdf,
+              visible: false,
+              color: TRACE_COLOR_PALETTE[loadedSamples.length % TRACE_COLOR_PALETTE.length],
+            });
+          } else if (isReg) {
+            const { parsed, summary } = parseRegistryBytes(bytes, entry.fileName);
+            loadedRegs.push({
+              id: `sys-reg-${i}`,
+              fileName: entry.fileName,
+              folderName: entry.folderName || null,
+              sourceLabel: entry.relativePath,
+              bytes,
+              parsed,
+              summary,
+            });
+          } else if (isCalInfo) {
+            const calInfo = parseGratingCalInfo(decodeCalInfoTextBytes(bytes), entry.fileName);
+            loadedCalInfos.push({
+              id: `sys-cal-${i}`,
+              fileName: entry.fileName,
+              folderName: entry.folderName || null,
+              sourceLabel: entry.relativePath,
+              calInfo,
+            });
+          } else if (isCalLines) {
+            const linesFile = parseCalibrationLines(utf8Decoder.decode(bytes), entry.fileName);
+            loadedCalLines.push({
+              id: `sys-lns-${i}`,
+              fileName: entry.fileName,
+              folderName: entry.folderName || null,
+              sourceLabel: entry.relativePath,
+              linesFile,
+            });
+          } else if (imageInfo) {
+            const blob = new Blob([bytes.slice()], { type: imageInfo.mimeType });
+            const objectUrl = URL.createObjectURL(blob);
+            createdUrls.push(objectUrl);
+            loadedImages.push({
+              id: `sys-img-${i}`,
+              fileName: entry.fileName,
+              folderName: entry.folderName || null,
+              sourceLabel: entry.relativePath,
+              format: imageInfo.format,
+              mimeType: imageInfo.mimeType,
+              byteLength: bytes.byteLength,
+              width: imageInfo.width,
+              height: imageInfo.height,
+              bitDepth: imageInfo.bitDepth,
+              objectUrl,
+            });
+          }
+        } catch (err) {
+          console.error(`Failed to parse default system file ${entry.relativePath}:`, err);
         }
-        if (loadedRegs.length > 0) {
-          setSelectedRegistryId(loadedRegs[0].id);
-        }
-        setIsLoadingSamples(false);
       }
+
+      if (cancelled) {
+        for (const url of createdUrls) URL.revokeObjectURL(url);
+        return;
+      }
+
+      for (const url of createdUrls) {
+        activeImageUrlsRef.current.add(url);
+      }
+
+      // Show a clean representative initial spectrum (preferring 520 cm-1 Si scan if available)
+      if (loadedSamples.length > 0) {
+        const preferredIdx = loadedSamples.findIndex((s) => /520\s*cm-1/i.test(s.fileName));
+        const activeIdx = preferredIdx >= 0 ? preferredIdx : 0;
+        loadedSamples[activeIdx] = { ...loadedSamples[activeIdx], visible: true };
+        setSelectedId(loadedSamples[activeIdx].id);
+      }
+
+      if (loadedRegs.length > 0) {
+        const mostRecentMap = findMostRecentRrgIds(loadedRegs);
+        const preferredSysReg =
+          loadedRegs.find((r) => mostRecentMap.get(r.id)?.kind === 'sys') ??
+          loadedRegs.find((r) => /_sys\.(rrg|reg)$/i.test(r.fileName)) ??
+          loadedRegs[0];
+        setSelectedRegistryId(preferredSysReg.id);
+      }
+
+      if (loadedCalInfos.length > 0) {
+        setSelectedCalInfoId(loadedCalInfos[0].id);
+      }
+      if (loadedImages.length > 0) {
+        setSelectedImageId(loadedImages[0].id);
+      }
+
+      nextColorIndexRef.current = loadedSamples.length;
+      setSamples(loadedSamples);
+      setRegistryFiles(loadedRegs);
+      setCalInfoFiles(loadedCalInfos);
+      setCalLinesFiles(loadedCalLines);
+      setImageFiles(loadedImages);
+      setIsLoadingSamples(false);
     }
-    loadBundled();
+
+    void loadDefaultSystem();
     return () => {
       cancelled = true;
     };
@@ -1052,18 +1122,18 @@ export default function App() {
     );
   };
 
-  const handleToggleFolderVisible = (folderName: string) => {
+  const handleToggleFolderVisible = (folderPath: string) => {
     let firstInFolderId: string | null = null;
     let turningOn = false;
 
     setSamples((prev) => {
-      const folderItems = prev.filter((s) => s.folderName === folderName);
+      const folderItems = prev.filter((s) => isFolderOrDescendant(s.folderName, folderPath));
       if (folderItems.length === 0) return prev;
       firstInFolderId = folderItems[0].id;
       const allVisible = folderItems.every((s) => s.visible);
       turningOn = !allVisible;
       return prev.map((s) =>
-        s.folderName === folderName ? { ...s, visible: turningOn } : s,
+        isFolderOrDescendant(s.folderName, folderPath) ? { ...s, visible: turningOn } : s,
       );
     });
 
@@ -1162,16 +1232,16 @@ export default function App() {
     }
   };
 
-  const handleUnloadFolder = (folderName: string) => {
+  const handleUnloadFolder = (folderPath: string) => {
     setSamples((prev) => {
-      const remaining = prev.filter((s) => s.folderName !== folderName);
+      const remaining = prev.filter((s) => !isFolderOrDescendant(s.folderName, folderPath));
       if (selectedId && !remaining.some((s) => s.id === selectedId)) {
         setSelectedId(remaining[0]?.id ?? null);
       }
       return remaining;
     });
     setRegistryFiles((prev) => {
-      const remaining = prev.filter((r) => r.folderName !== folderName);
+      const remaining = prev.filter((r) => !isFolderOrDescendant(r.folderName, folderPath));
       if (selectedRegistryId && !remaining.some((r) => r.id === selectedRegistryId)) {
         setSelectedRegistryId(remaining[0]?.id ?? null);
       }
@@ -1181,7 +1251,7 @@ export default function App() {
       return remaining;
     });
     setCalInfoFiles((prev) => {
-      const remaining = prev.filter((c) => c.folderName !== folderName);
+      const remaining = prev.filter((c) => !isFolderOrDescendant(c.folderName, folderPath));
       if (selectedCalInfoId && !remaining.some((c) => c.id === selectedCalInfoId)) {
         setSelectedCalInfoId(remaining[0]?.id ?? null);
       }
@@ -1190,14 +1260,14 @@ export default function App() {
       }
       return remaining;
     });
-    setCalLinesFiles((prev) => prev.filter((c) => c.folderName !== folderName));
+    setCalLinesFiles((prev) => prev.filter((c) => !isFolderOrDescendant(c.folderName, folderPath)));
     setImageFiles((prev) => {
-      const removed = prev.filter((img) => img.folderName === folderName);
+      const removed = prev.filter((img) => isFolderOrDescendant(img.folderName, folderPath));
       for (const img of removed) {
         URL.revokeObjectURL(img.objectUrl);
         activeImageUrlsRef.current.delete(img.objectUrl);
       }
-      const remaining = prev.filter((img) => img.folderName !== folderName);
+      const remaining = prev.filter((img) => !isFolderOrDescendant(img.folderName, folderPath));
       if (selectedImageId && !remaining.some((img) => img.id === selectedImageId)) {
         setSelectedImageId(remaining[0]?.id ?? null);
       }
@@ -1250,16 +1320,9 @@ export default function App() {
     [allocateColor],
   );
 
-  const handleDownloadTsModule = () => {
-    const code = buildStandaloneWdfReaderTs();
-    triggerDownload(code, 'wdfReader.ts', 'text/typescript;charset=utf-8');
-  };
-
   // Ensure PWA build can never display hidden demo-only tabs
   const effectiveTab: ActiveTab =
-    IS_PWA_BUILD && (activeTab === 'blocks' || activeTab === 'export')
-      ? 'spectrum'
-      : activeTab;
+    IS_PWA_BUILD && activeTab === 'blocks' ? 'spectrum' : activeTab;
 
   const showImageMain =
     effectiveTab === 'spectrum' &&
@@ -1491,7 +1554,7 @@ export default function App() {
         >
           {isLoadingSamples ? (
             <div className="p-8 text-sm text-slate-500 font-mono">
-              Loading bundled Renishaw demo files…
+              Loading default Renishaw demo system…
             </div>
           ) : effectiveTab === 'registry' ? (
             <RegistryView
@@ -1519,8 +1582,6 @@ export default function App() {
               onOpenRegistryFileClick={() => registryFileInputRef.current?.click()}
               onOpenFolderClick={() => folderInputRef.current?.click()}
             />
-          ) : effectiveTab === 'export' ? (
-            <TypeScriptExportView onDownloadTsModule={handleDownloadTsModule} />
           ) : showImageMain && activeImageFile ? (
             <div className={`flex-1 min-h-0 flex flex-col ${showChartFullscreen ? 'p-2' : 'p-3'}`}>
               <ImageView

@@ -8,7 +8,6 @@ import {
   FileCode2,
   Folder,
   FolderOpen,
-  GripHorizontal,
   GripVertical,
   Image as ImageIcon,
   Ruler,
@@ -22,6 +21,13 @@ import {
   filterExplorerFiles,
   type ExplorerFileTypeFilter,
 } from '../lib/explorerFilter';
+import {
+  buildExplorerTree,
+  collectVisibleTreeSampleIds,
+  isFolderNodeExpanded,
+  isFolderOrDescendant,
+  type ExplorerFolderNode,
+} from '../lib/explorerTree';
 import { stripWdfExtension } from '../lib/format';
 import { formatImageByteSize, type LoadedImageFile } from '../lib/imageFiles';
 import { findMostRecentRrgIds } from '../lib/registryBackup';
@@ -117,9 +123,6 @@ type PendingUnload =
 const DEFAULT_SIDEBAR_WIDTH = 320;
 const MIN_SIDEBAR_WIDTH = 256;
 const MAX_SIDEBAR_WIDTH = 680;
-/** Default max height accommodates ~8 compact single-line file items before scrolling */
-const DEFAULT_MAX_FILES_LIST_HEIGHT = 276;
-const MIN_FILES_LIST_HEIGHT = 72;
 
 function formatTimestamp(iso: string | null): string {
   if (!iso) return '—';
@@ -211,13 +214,10 @@ export function Sidebar({
   const [selectionAnchorId, setSelectionAnchorId] = useState<string | null>(null);
   const [pendingUnload, setPendingUnload] = useState<PendingUnload | null>(null);
   const [sidebarWidth, setSidebarWidth] = useState<number>(DEFAULT_SIDEBAR_WIDTH);
-  const [customListHeight, setCustomListHeight] = useState<number | null>(null);
   const [isResizingWidth, setIsResizingWidth] = useState(false);
-  const [isResizingList, setIsResizingList] = useState(false);
   const [explorerQuery, setExplorerQuery] = useState('');
   const [explorerTypeFilter, setExplorerTypeFilter] = useState<ExplorerFileTypeFilter>('all');
   const [explorerLaserFilter, setExplorerLaserFilter] = useState<string>('all');
-  const listContainerRef = useRef<HTMLDivElement | null>(null);
 
   const active = samples.find((s) => s.id === selectedId) ?? null;
   const activeRegistry = registryFiles.find((r) => r.id === selectedRegistryId) ?? null;
@@ -305,112 +305,28 @@ export function Sidebar({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [pendingUnload, isMultiSelectActive]);
 
-  // Separate ungrouped files from folder-grouped files while preserving order (supports .wdf, .reg/.rrg, CalInfo.txt, .lns, and .bmp/.jpg images)
-  const {
-    ungroupedSamples,
-    ungroupedRegistries,
-    ungroupedCalInfos,
-    ungroupedCalLines,
-    ungroupedImages,
-    folderGroups,
-  } = useMemo(() => {
-    const ungroupedWdf: LoadedSample[] = [];
-    const ungroupedReg: LoadedRegistryFile[] = [];
-    const ungroupedCal: LoadedCalInfoFile[] = [];
-    const ungroupedLns: LoadedCalibrationLinesFile[] = [];
-    const ungroupedImg: LoadedImageFile[] = [];
-    const map = new Map<
-      string,
-      {
-        samples: LoadedSample[];
-        registries: LoadedRegistryFile[];
-        calInfos: LoadedCalInfoFile[];
-        calLines: LoadedCalibrationLinesFile[];
-        images: LoadedImageFile[];
-      }
-    >();
-
-    const getOrCreateFolder = (folderName: string) => {
-      let entry = map.get(folderName);
-      if (!entry) {
-        entry = { samples: [], registries: [], calInfos: [], calLines: [], images: [] };
-        map.set(folderName, entry);
-      }
-      return entry;
-    };
-
-    for (const sample of filteredExplorer.samples) {
-      if (!sample.folderName) {
-        ungroupedWdf.push(sample);
-      } else {
-        getOrCreateFolder(sample.folderName).samples.push(sample);
-      }
-    }
-
-    for (const reg of filteredExplorer.registryFiles) {
-      if (!reg.folderName) {
-        ungroupedReg.push(reg);
-      } else {
-        getOrCreateFolder(reg.folderName).registries.push(reg);
-      }
-    }
-
-    for (const cal of filteredExplorer.calInfoFiles) {
-      if (!cal.folderName) {
-        ungroupedCal.push(cal);
-      } else {
-        getOrCreateFolder(cal.folderName).calInfos.push(cal);
-      }
-    }
-
-    for (const lns of filteredExplorer.calLinesFiles) {
-      if (!lns.folderName) {
-        ungroupedLns.push(lns);
-      } else {
-        getOrCreateFolder(lns.folderName).calLines.push(lns);
-      }
-    }
-
-    for (const img of filteredExplorer.imageFiles) {
-      if (!img.folderName) {
-        ungroupedImg.push(img);
-      } else {
-        getOrCreateFolder(img.folderName).images.push(img);
-      }
-    }
-
-    return {
-      ungroupedSamples: ungroupedWdf,
-      ungroupedRegistries: ungroupedReg,
-      ungroupedCalInfos: ungroupedCal,
-      ungroupedCalLines: ungroupedLns,
-      ungroupedImages: ungroupedImg,
-      folderGroups: Array.from(map.entries()).map(([folderName, group]) => ({
-        folderName,
-        items: group.samples,
-        registries: group.registries,
-        calInfos: group.calInfos,
-        calLines: group.calLines,
-        images: group.images,
-      })),
-    };
-  }, [filteredExplorer]);
+  // Build hierarchical single-segment folder tree (folder-only parents start expanded; file-holding folders start collapsed)
+  const explorerTree = useMemo(
+    () =>
+      buildExplorerTree({
+        samples: filteredExplorer.samples,
+        registryFiles: filteredExplorer.registryFiles,
+        calInfoFiles: filteredExplorer.calInfoFiles,
+        calLinesFiles: filteredExplorer.calLinesFiles,
+        imageFiles: filteredExplorer.imageFiles,
+      }),
+    [filteredExplorer],
+  );
 
   // Identify the most recent dated .rrg backup (<Serial>_YYYYMMDD_sys.rrg / _use.rrg) per folder
   const mostRecentRrgMap = useMemo(() => findMostRecentRrgIds(registryFiles), [registryFiles]);
 
   // Visual top-to-bottom order of currently displayed WDF rows for Shift+Click range selection
-  const orderedVisibleFileIds = useMemo(() => {
-    const ids: string[] = ungroupedSamples.map((s) => s.id);
-    for (const group of folderGroups) {
-      if (expandedFolders[group.folderName] || filteredExplorer.isFilterActive) {
-        for (const item of group.items) {
-          ids.push(item.id);
-        }
-      }
-    }
-    return ids;
-  }, [ungroupedSamples, folderGroups, expandedFolders, filteredExplorer.isFilterActive]);
+  const orderedVisibleFileIds = useMemo(
+    () =>
+      collectVisibleTreeSampleIds(explorerTree, expandedFolders, filteredExplorer.isFilterActive),
+    [explorerTree, expandedFolders, filteredExplorer.isFilterActive],
+  );
 
   const selectedBatchSamples = useMemo(
     () => samples.filter((s) => multiSelectedSet.has(s.id)),
@@ -419,11 +335,16 @@ export function Sidebar({
   const anySelectedHidden = selectedBatchSamples.some((s) => !s.visible);
   const anySelectedVisible = selectedBatchSamples.some((s) => s.visible);
 
-  const toggleFolderExpanded = (folderName: string) => {
-    setExpandedFolders((prev) => ({
-      ...prev,
-      [folderName]: !prev[folderName],
-    }));
+  const toggleFolderExpanded = (folderPath: string, defaultExpanded: boolean) => {
+    setExpandedFolders((prev) => {
+      const current = Object.prototype.hasOwnProperty.call(prev, folderPath)
+        ? prev[folderPath]
+        : defaultExpanded;
+      return {
+        ...prev,
+        [folderPath]: !current,
+      };
+    });
   };
 
   const handleRowClick = (sampleId: string, e: React.MouseEvent) => {
@@ -488,8 +409,12 @@ export function Sidebar({
     } else {
       onUnloadFolder(pendingUnload.folderName);
       setExpandedFolders((prev) => {
-        const next = { ...prev };
-        delete next[pendingUnload.folderName];
+        const next: Record<string, boolean> = {};
+        for (const [key, val] of Object.entries(prev)) {
+          if (!isFolderOrDescendant(key, pendingUnload.folderName)) {
+            next[key] = val;
+          }
+        }
         return next;
       });
     }
@@ -513,32 +438,6 @@ export function Sidebar({
 
     const onUp = () => {
       setIsResizingWidth(false);
-      window.removeEventListener('pointermove', onMove);
-      window.removeEventListener('pointerup', onUp);
-      window.removeEventListener('pointercancel', onUp);
-    };
-
-    window.addEventListener('pointermove', onMove);
-    window.addEventListener('pointerup', onUp);
-    window.addEventListener('pointercancel', onUp);
-  };
-
-  // Drag handle: expand/shrink Explorer list vertically
-  const handleStartListResize = (e: React.PointerEvent<HTMLDivElement>) => {
-    e.preventDefault();
-    const startY = e.clientY;
-    const currentHeight =
-      customListHeight ?? listContainerRef.current?.getBoundingClientRect().height ?? 160;
-    setIsResizingList(true);
-
-    const onMove = (ev: PointerEvent) => {
-      const maxH = Math.max(260, window.innerHeight - 210);
-      const next = Math.max(MIN_FILES_LIST_HEIGHT, Math.min(maxH, currentHeight + (ev.clientY - startY)));
-      setCustomListHeight(next);
-    };
-
-    const onUp = () => {
-      setIsResizingList(false);
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', onUp);
@@ -1075,17 +974,140 @@ export function Sidebar({
     );
   };
 
+  const renderFolderNode = (node: ExplorerFolderNode) => {
+    const isExpanded = isFolderNodeExpanded(
+      node,
+      expandedFolders,
+      filteredExplorer.isFilterActive,
+    );
+    const allInFolderVisible = node.totalSamples > 0 && node.visibleSamples === node.totalSamples;
+    const someInFolderVisible = node.visibleSamples > 0 && !allInFolderVisible;
+
+    const countParts: string[] = [];
+    if (node.totalSamples > 0) countParts.push(`${node.visibleSamples}/${node.totalSamples}`);
+    if (node.totalRegistries > 0) countParts.push(`${node.totalRegistries} reg`);
+    if (node.totalCalInfos > 0) countParts.push(`${node.totalCalInfos} cal`);
+    if (node.totalCalLines > 0) countParts.push(`${node.totalCalLines} lns`);
+    if (node.totalImages > 0) countParts.push(`${node.totalImages} img`);
+
+    const fullCountSummary = countParts.join(' · ');
+    const compactCountLabel =
+      node.subfolders.length > 0 && countParts.length > 1
+        ? `${node.totalFileCount}`
+        : fullCountSummary;
+
+    return (
+      <div
+        key={node.fullPath}
+        data-explorer-folder-path={node.fullPath}
+        data-explorer-folder-depth={node.depth}
+        className="select-none"
+      >
+        <div
+          onClick={() => toggleFolderExpanded(node.fullPath, node.defaultExpanded)}
+          role="button"
+          tabIndex={0}
+          aria-expanded={isExpanded}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              toggleFolderExpanded(node.fullPath, node.defaultExpanded);
+            }
+          }}
+          className={`px-1.5 py-1 rounded flex items-center justify-between gap-1.5 transition-colors cursor-pointer ${
+            node.depth === 0
+              ? 'bg-slate-50/90 hover:bg-slate-100/90 border border-slate-200/80'
+              : 'hover:bg-slate-100/80'
+          }`}
+        >
+          <div className="flex items-center gap-1.5 min-w-0 flex-1">
+            <span className="text-slate-400 shrink-0">
+              {isExpanded ? (
+                <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />
+              ) : (
+                <ChevronRight className="w-3.5 h-3.5" aria-hidden="true" />
+              )}
+            </span>
+
+            {node.totalSamples > 0 && (
+              <FolderCheckbox
+                checked={allInFolderVisible}
+                indeterminate={someInFolderVisible}
+                folderName={node.name}
+                onChange={() => onToggleFolderVisible(node.fullPath)}
+              />
+            )}
+
+            {isExpanded ? (
+              <FolderOpen className="w-3.5 h-3.5 text-blue-600 shrink-0" aria-hidden="true" />
+            ) : (
+              <Folder className="w-3.5 h-3.5 text-slate-500 shrink-0" aria-hidden="true" />
+            )}
+
+            <span
+              className={`text-xs leading-5 truncate ${
+                node.depth === 0 ? 'font-semibold text-slate-900' : 'font-medium text-slate-800'
+              }`}
+              title={node.fullPath}
+            >
+              {node.name}
+            </span>
+          </div>
+
+          <div className="flex items-center gap-1 shrink-0">
+            <span
+              className="text-[10px] font-mono tabular-nums text-slate-500 whitespace-nowrap"
+              title={fullCountSummary}
+            >
+              {compactCountLabel}
+            </span>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                setPendingUnload({
+                  type: 'folder',
+                  folderName: node.fullPath,
+                  fileCount: node.totalFileCount,
+                });
+              }}
+              aria-label={`Unload folder ${node.name}`}
+              title={`Unload folder ${node.fullPath} and all its files`}
+              className="p-0.5 rounded text-slate-400 hover:text-red-600 hover:bg-red-50 transition-colors cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" aria-hidden="true" />
+            </button>
+          </div>
+        </div>
+
+        {isExpanded && (
+          <div className="ml-2.5 pl-2 border-l border-slate-200/90 mt-0.5 space-y-0.5">
+            {node.subfolders.map((child) => renderFolderNode(child))}
+            {node.samples.map((sample) => renderSampleRow(sample))}
+            {node.registries.map((reg) => renderRegistryRow(reg))}
+            {node.calInfos.map((cal) => renderCalInfoRow(cal))}
+            {node.calLines.map((lns) => renderCalLinesRow(lns))}
+            {node.images.map((img) => renderImageRow(img))}
+          </div>
+        )}
+      </div>
+    );
+  };
+
   return (
     <div
-      className={`relative flex shrink-0 w-full lg:w-[var(--sidebar-w)] ${
-        isResizingWidth || isResizingList ? 'select-none' : ''
+      className={`relative flex shrink-0 w-full lg:w-[var(--sidebar-w)] lg:h-full ${
+        isResizingWidth ? 'select-none' : ''
       }`}
       style={{ '--sidebar-w': `${sidebarWidth}px` } as CSSProperties}
     >
-      <aside className="w-full bg-white border-b lg:border-b-0 lg:border-r border-slate-200 flex flex-col min-w-0 lg:overflow-y-auto">
-        {/* Explorer Section */}
-        <section className="pt-3 px-3 pb-0 border-b border-slate-200">
-          <div className="flex items-center justify-between gap-2 mb-2">
+      <aside
+        data-testid="app-sidebar"
+        className="w-full lg:h-full bg-white border-b lg:border-b-0 lg:border-r border-slate-200 flex flex-col min-w-0 lg:overflow-hidden"
+      >
+        {/* Explorer Section (flex-1 so only the Tree View scrolls, pinning Summary to bottom) */}
+        <section className="flex-1 min-h-0 flex flex-col pt-3 px-3 pb-2.5">
+          <div className="shrink-0 flex items-center justify-between gap-2 mb-2">
             <div className="flex items-baseline gap-2 min-w-0 flex-1 overflow-hidden">
               <h2 className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 whitespace-nowrap shrink-0">
                 Explorer
@@ -1102,7 +1124,14 @@ export function Sidebar({
                   .filter(Boolean)
                   .join(' · ')}
               >
-                {samples.length > 0 ? `${visibleCount}/${samples.length} shown` : '0 spectra'}
+                {samples.length > 0
+                  ? registryFiles.length > 0 ||
+                    calInfoFiles.length > 0 ||
+                    calLinesFiles.length > 0 ||
+                    imageFiles.length > 0
+                    ? `${visibleCount}/${samples.length}`
+                    : `${visibleCount}/${samples.length} shown`
+                  : '0 spectra'}
                 {registryFiles.length > 0 ? ` · ${registryFiles.length} reg` : ''}
                 {calInfoFiles.length > 0 ? ` · ${calInfoFiles.length} cal` : ''}
                 {calLinesFiles.length > 0 ? ` · ${calLinesFiles.length} lns` : ''}
@@ -1123,7 +1152,7 @@ export function Sidebar({
 
           {/* Compact Explorer Filter Bar (Search + File Type + Laser) */}
           {totalLoadedCount > 0 && (
-            <div data-testid="explorer-filter-bar" className="mb-2 space-y-1.5">
+            <div data-testid="explorer-filter-bar" className="shrink-0 mb-2 space-y-1.5">
               <div className="flex items-center gap-1.5">
                 <div className="relative flex-1 min-w-0">
                   <Search
@@ -1231,7 +1260,7 @@ export function Sidebar({
             <div
               role="toolbar"
               aria-label="Batch selection actions"
-              className="mb-2 px-2 py-1.5 rounded border border-blue-200 bg-blue-50/80 flex items-center justify-between gap-1.5"
+              className="shrink-0 mb-2 px-2 py-1.5 rounded border border-blue-200 bg-blue-50/80 flex items-center justify-between gap-1.5"
             >
               <span className="text-[11px] font-mono font-semibold tabular-nums text-blue-800 whitespace-nowrap">
                 {activeMultiSelectedIds.length} selected
@@ -1283,15 +1312,10 @@ export function Sidebar({
             </div>
           )}
 
-          {/* Scrollable File & Folder Tree (auto-grows up to ~8 items, or user-dragged height) */}
+          {/* Independently Scrollable Hierarchical Tree View */}
           <div
-            ref={listContainerRef}
-            className="space-y-1 overflow-y-auto pr-0.5"
-            style={
-              customListHeight !== null
-                ? { height: `${customListHeight}px` }
-                : { maxHeight: `${DEFAULT_MAX_FILES_LIST_HEIGHT}px` }
-            }
+            data-testid="explorer-tree-scroll"
+            className="flex-1 min-h-0 overflow-y-auto pr-0.5 space-y-1 max-h-[55vh] lg:max-h-none"
             role="listbox"
             aria-multiselectable="true"
             aria-label="Explorer"
@@ -1316,132 +1340,29 @@ export function Sidebar({
               </div>
             ) : (
               <>
-                {/* Standalone / Demo WDF Spectra */}
-                {ungroupedSamples.map((sample) => renderSampleRow(sample))}
+                {/* Standalone WDF Spectra */}
+                {explorerTree.ungroupedSamples.map((sample) => renderSampleRow(sample))}
 
-                {/* Standalone / Demo Registry Files (.reg / .rrg) */}
-                {ungroupedRegistries.map((reg) => renderRegistryRow(reg))}
+                {/* Standalone Registry Files (.reg / .rrg) */}
+                {explorerTree.ungroupedRegistries.map((reg) => renderRegistryRow(reg))}
 
                 {/* Standalone Grating Calibration Files (*_CalInfo.txt) */}
-                {ungroupedCalInfos.map((cal) => renderCalInfoRow(cal))}
+                {explorerTree.ungroupedCalInfos.map((cal) => renderCalInfoRow(cal))}
 
                 {/* Standalone Calibration Line Reference Files (.lns) */}
-                {ungroupedCalLines.map((lns) => renderCalLinesRow(lns))}
+                {explorerTree.ungroupedCalLines.map((lns) => renderCalLinesRow(lns))}
 
                 {/* Standalone System / Microscope Images (.bmp / .jpg / .jpeg) */}
-                {ungroupedImages.map((img) => renderImageRow(img))}
+                {explorerTree.ungroupedImages.map((img) => renderImageRow(img))}
 
-                {/* Folder-Grouped Files (auto-expanded when filter is active) */}
-                {folderGroups.map(({ folderName, items, registries, calInfos, calLines, images }) => {
-                  const isExpanded =
-                    filteredExplorer.isFilterActive || Boolean(expandedFolders[folderName]);
-                  const visibleInFolder = items.filter((item) => item.visible).length;
-                  const allInFolderVisible = items.length > 0 && visibleInFolder === items.length;
-                  const someInFolderVisible = visibleInFolder > 0 && !allInFolderVisible;
-                  const totalInFolder =
-                    items.length +
-                    registries.length +
-                    calInfos.length +
-                    calLines.length +
-                    images.length;
-                  const countParts: string[] = [];
-                  if (items.length > 0) countParts.push(`${visibleInFolder}/${items.length}`);
-                  if (registries.length > 0) countParts.push(`${registries.length} reg`);
-                  if (calInfos.length > 0) countParts.push(`${calInfos.length} cal`);
-                  if (calLines.length > 0) countParts.push(`${calLines.length} lns`);
-                  if (images.length > 0) countParts.push(`${images.length} img`);
-
-                  return (
-                    <div
-                      key={folderName}
-                      className="rounded border border-slate-200 bg-slate-50/60 overflow-hidden"
-                    >
-                      <div
-                        onClick={() => toggleFolderExpanded(folderName)}
-                        role="button"
-                        tabIndex={0}
-                        aria-expanded={isExpanded}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter' || e.key === ' ') {
-                            e.preventDefault();
-                            toggleFolderExpanded(folderName);
-                          }
-                        }}
-                        className="px-2 py-1 flex items-center justify-between gap-1.5 hover:bg-slate-100/80 transition-colors cursor-pointer select-none"
-                      >
-                        <div className="flex items-center gap-1.5 min-w-0 flex-1">
-                          <span className="text-slate-400 shrink-0">
-                            {isExpanded ? (
-                              <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />
-                            ) : (
-                              <ChevronRight className="w-3.5 h-3.5" aria-hidden="true" />
-                            )}
-                          </span>
-
-                          {items.length > 0 && (
-                            <FolderCheckbox
-                              checked={allInFolderVisible}
-                              indeterminate={someInFolderVisible}
-                              folderName={folderName}
-                              onChange={() => onToggleFolderVisible(folderName)}
-                            />
-                          )}
-
-                          {isExpanded ? (
-                            <FolderOpen className="w-3.5 h-3.5 text-blue-600 shrink-0" aria-hidden="true" />
-                          ) : (
-                            <Folder className="w-3.5 h-3.5 text-slate-500 shrink-0" aria-hidden="true" />
-                          )}
-
-                          <span
-                            className="text-xs leading-5 font-semibold text-slate-800 truncate"
-                            title={folderName}
-                          >
-                            {folderName}
-                          </span>
-                        </div>
-
-                        <div className="flex items-center gap-1 shrink-0">
-                          <span className="text-[11px] font-mono tabular-nums text-slate-500 whitespace-nowrap">
-                            {countParts.join(' · ')}
-                          </span>
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setPendingUnload({
-                                type: 'folder',
-                                folderName,
-                                fileCount: totalInFolder,
-                              });
-                            }}
-                            aria-label={`Unload folder ${folderName}`}
-                            title={`Unload folder ${folderName} and all its files`}
-                            className="p-0.5 rounded text-slate-400 hover:text-red-600 hover:bg-red-50 transition-colors cursor-pointer"
-                          >
-                            <X className="w-3.5 h-3.5" aria-hidden="true" />
-                          </button>
-                        </div>
-                      </div>
-
-                      {isExpanded && (
-                        <div className="px-1.5 py-1 space-y-1 bg-white border-t border-slate-200/80">
-                          {items.map((sample) => renderSampleRow(sample))}
-                          {registries.map((reg) => renderRegistryRow(reg))}
-                          {calInfos.map((cal) => renderCalInfoRow(cal))}
-                          {calLines.map((lns) => renderCalLinesRow(lns))}
-                          {images.map((img) => renderImageRow(img))}
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
+                {/* Hierarchical Folder Tree */}
+                {explorerTree.rootFolders.map((folderNode) => renderFolderNode(folderNode))}
               </>
             )}
           </div>
 
           {/* File & Directory Loader Controls */}
-          <div className="mt-2.5 mb-1.5 grid grid-cols-2 gap-1.5">
+          <div className="shrink-0 mt-2.5 grid grid-cols-2 gap-1.5">
             <button
               type="button"
               onClick={onOpenFileClick}
@@ -1470,35 +1391,23 @@ export function Sidebar({
               <span>Open Folder</span>
             </button>
           </div>
-
-          {/* Vertical Drag Handle to expand Explorer down */}
-          <div
-            role="separator"
-            aria-orientation="horizontal"
-            aria-label="Drag to resize Explorer height"
-            title="Drag down to expand Explorer list (double-click to reset)"
-            onPointerDown={handleStartListResize}
-            onDoubleClick={() => setCustomListHeight(null)}
-            className={`-mx-3 h-3 flex items-center justify-center cursor-row-resize transition-colors group ${
-              isResizingList ? 'bg-blue-100/80' : 'hover:bg-slate-100/90'
-            }`}
-          >
-            <GripHorizontal
-              className={`w-4 h-3 transition-colors ${
-                isResizingList ? 'text-blue-600' : 'text-slate-300 group-hover:text-blue-600'
-              }`}
-              aria-hidden="true"
-            />
-          </div>
         </section>
 
-        {/* Collapsible Summary (Collapsed by default) */}
-        <section className="border-b border-slate-200">
+        {/* Bottom-Docked Collapsible Summary (starts at bottom; expands upward on click) */}
+        <section
+          data-testid="sidebar-summary-section"
+          className="shrink-0 border-t border-slate-200 bg-white flex flex-col max-h-[50%]"
+        >
           <button
             type="button"
+            data-testid="sidebar-summary-toggle"
             onClick={() => setSummaryExpanded((prev) => !prev)}
             aria-expanded={summaryExpanded}
-            className="w-full px-3 py-2.5 flex items-center justify-between gap-2 text-left hover:bg-slate-50 transition-colors cursor-pointer"
+            className={`shrink-0 w-full px-3 py-2.5 flex items-center justify-between gap-2 text-left transition-colors cursor-pointer ${
+              summaryExpanded
+                ? 'bg-slate-50/80 border-b border-slate-200/80 hover:bg-slate-100/80'
+                : 'hover:bg-slate-50'
+            }`}
           >
             <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-600">
               {summaryExpanded ? (
@@ -1530,7 +1439,7 @@ export function Sidebar({
           </button>
 
           {summaryExpanded && (
-            <div className="px-3 pb-3">
+            <div className="px-3 pb-3 pt-1 overflow-y-auto flex-1 min-h-0">
               {showRegistrySummary && activeRegistry ? (
                 <dl className="divide-y divide-slate-100 text-xs">
                   {registrySummaryRows.map((row) => (
