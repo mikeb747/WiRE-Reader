@@ -5,22 +5,12 @@ import path from 'path';
 import {defineConfig} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
 
-const DEFAULT_SYSTEM_ALLOWED_EXTS = new Set([
-  '.wdf',
-  '.reg',
-  '.rrg',
-  '.lns',
-  '.bmp',
-  '.jpg',
-  '.jpeg',
-  '.txt',
-]);
-
 interface DefaultSystemManifestEntry {
   fileName: string;
   folderName: string;
   relativePath: string;
   url: string;
+  byteLength: number;
 }
 
 function scanDefaultSystemFiles(systemRoot: string, base: string): DefaultSystemManifestEntry[] {
@@ -38,8 +28,7 @@ function scanDefaultSystemFiles(systemRoot: string, base: string): DefaultSystem
       if (d.isDirectory()) {
         walk(absChild, relChild);
       } else if (d.isFile()) {
-        const ext = path.extname(d.name).toLowerCase();
-        if (!DEFAULT_SYSTEM_ALLOWED_EXTS.has(ext)) continue;
+        const stat = fs.statSync(absChild);
         const encodedUrlPath = relChild
           .split('/')
           .map((seg) => encodeURIComponent(seg))
@@ -49,6 +38,7 @@ function scanDefaultSystemFiles(systemRoot: string, base: string): DefaultSystem
           folderName: relDir,
           relativePath: relChild,
           url: `${normalizedBase}__aistudio_system__/${encodedUrlPath}`,
+          byteLength: stat.size,
         });
       }
     }
@@ -62,7 +52,12 @@ function getSystemMimeType(filePath: string): string {
   const ext = path.extname(filePath).toLowerCase();
   if (ext === '.jpg' || ext === '.jpeg') return 'image/jpeg';
   if (ext === '.bmp') return 'image/bmp';
-  if (ext === '.txt' || ext === '.lns') return 'text/plain; charset=utf-8';
+  if (ext === '.txt' || ext === '.lns' || ext === '.log' || ext === '.csv' || ext === '.md') {
+    return 'text/plain; charset=utf-8';
+  }
+  if (ext === '.xlsm') return 'application/vnd.ms-excel.sheet.macroEnabled.12';
+  if (ext === '.xlsx') return 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+  if (ext === '.pdf') return 'application/pdf';
   return 'application/octet-stream';
 }
 

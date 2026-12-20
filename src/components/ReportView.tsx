@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import type { LoadedRegistryFile, LoadedSample } from './Sidebar';
 import {
+  CCD_FWHM_TARGET,
   DEFAULT_WIRE_MIF,
   EXPECTED_INGAAS_AREA,
   buildSystemSignOffReport,
@@ -150,11 +151,13 @@ export function ReportView({
   const streamLineCheck = report.checks.find((c) => c.id === 'streamline-mif')!;
   const inGaAsAreaCheck = report.checks.find((c) => c.id === 'ingaas-ccd-area')!;
   const inGaAsReadoutCheck = report.checks.find((c) => c.id === 'ingaas-readout-direction')!;
+  const ccdFwhmCheck = report.checks.find((c) => c.id === 'ccd-line-fwhm')!;
   const secondaryChecks = report.checks.filter(
     (c) =>
       c.id !== 'streamline-mif' &&
       c.id !== 'ingaas-ccd-area' &&
-      c.id !== 'ingaas-readout-direction',
+      c.id !== 'ingaas-readout-direction' &&
+      c.id !== 'ccd-line-fwhm',
   );
 
   const handleCopyReport = async () => {
@@ -733,7 +736,118 @@ export function ReportView({
         </div>
       </section>
 
-      {/* SECTION 3: Calibration & Registry QA Checks */}
+      {/* SECTION 3: CCD Line FWHM Check (Left / Centre / Right) */}
+      <section
+        data-testid="report-ccd-fwhm-section"
+        className="bg-white border border-slate-200 rounded-md overflow-hidden"
+      >
+        <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-xs font-semibold text-slate-900 uppercase tracking-wider">
+              3. CCD Line FWHM Check (Left / Centre / Right)
+            </h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Measures the dominant line FWHM in loaded &ldquo;CCD Left / Centre / Right&rdquo; or &ldquo;1st lens left / centre / right&rdquo; scans (spaces or underscores). Target: under{' '}
+              <span className="font-mono font-semibold text-slate-700">
+                {CCD_FWHM_TARGET.toFixed(1)}
+              </span>
+              .
+            </p>
+          </div>
+          <StatusBadge status={ccdFwhmCheck.status} />
+        </div>
+
+        <div className="p-4 space-y-4">
+          <p className="text-xs text-slate-700">{ccdFwhmCheck.summary}</p>
+          <FindingsList check={ccdFwhmCheck} />
+
+          {report.ccdFwhmRows.length > 0 && (
+            <div className="overflow-x-auto border border-slate-200 rounded">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold text-slate-600">
+                    <th className="py-2 px-3">Position</th>
+                    <th className="py-2 px-3">Scan File</th>
+                    <th className="py-2 px-3">Peak X</th>
+                    <th className="py-2 px-3">Fit Model</th>
+                    <th className="py-2 px-3">FWHM</th>
+                    <th className="py-2 px-3">Target</th>
+                    <th className="py-2 px-3 text-right">Result</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {report.ccdFwhmRows.map((row) => (
+                    <tr
+                      key={row.sampleId}
+                      className={
+                        row.status === 'fail' ? 'bg-red-50/60' : 'hover:bg-slate-50/70'
+                      }
+                    >
+                      <td className="py-2 px-3 font-medium text-slate-800 whitespace-nowrap">
+                        {row.positionLabel}
+                      </td>
+                      <td className="py-2 px-3 font-mono text-slate-800">
+                        <button
+                          type="button"
+                          onClick={() => onSelectSampleInSpectrum(row.sampleId)}
+                          className="inline-flex items-center gap-1 text-blue-600 hover:text-blue-800 hover:underline text-left cursor-pointer"
+                          title="Inspect scan in Spectrum view"
+                        >
+                          <span>{stripWdfExtension(row.fileName)}</span>
+                          <ExternalLink className="w-3 h-3 shrink-0" aria-hidden="true" />
+                        </button>
+                      </td>
+                      <td className="py-2 px-3 font-mono tabular-nums text-slate-600 whitespace-nowrap">
+                        {row.peakX !== null ? row.peakX.toFixed(2) : '—'}
+                      </td>
+                      <td className="py-2 px-3 text-slate-600 whitespace-nowrap">
+                        {row.fitModel ?? '—'}
+                        {row.rSquared !== null && (
+                          <span className="ml-1.5 font-mono text-[10px] text-slate-400">
+                            (R² {row.rSquared.toFixed(3)})
+                          </span>
+                        )}
+                      </td>
+                      <td
+                        className={`py-2 px-3 font-mono tabular-nums font-semibold whitespace-nowrap ${
+                          row.fwhm === null
+                            ? 'text-amber-700'
+                            : row.status === 'pass'
+                              ? 'text-emerald-700'
+                              : 'text-red-700'
+                        }`}
+                      >
+                        {row.fwhm !== null ? row.fwhm.toFixed(2) : '—'}
+                      </td>
+                      <td className="py-2 px-3 font-mono tabular-nums text-slate-500 whitespace-nowrap">
+                        &lt; {row.target.toFixed(1)}
+                      </td>
+                      <td className="py-2 px-3 text-right">
+                        <StatusBadge status={row.status} />
+                      </td>
+                    </tr>
+                  ))}
+                  {report.ccdFwhmMissingPositions.map((pos) => (
+                    <tr key={`missing-${pos}`} className="bg-amber-50/40">
+                      <td className="py-2 px-3 font-medium text-amber-800 whitespace-nowrap">
+                        {pos === 'left' ? 'Left' : pos === 'centre' ? 'Centre' : 'Right'}
+                      </td>
+                      <td className="py-2 px-3 text-amber-700 italic" colSpan={5}>
+                        No matching scan loaded
+                      </td>
+                      <td className="py-2 px-3 text-right">
+                        <StatusBadge status="warn" labelOverride="Missing" />
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      </section>
+
+      {/* SECTION 4: Calibration & Registry QA Checks */}
       <section
         data-testid="report-registry-qa-section"
         className="bg-white border border-slate-200 rounded-md overflow-hidden"
@@ -741,7 +855,7 @@ export function ReportView({
         <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex items-center justify-between gap-2">
           <div>
             <h2 className="text-xs font-semibold text-slate-900 uppercase tracking-wider">
-              3. System Calibration &amp; Registry Checks
+              4. System Calibration &amp; Registry Checks
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
               Supporting commissioning checks from the selected system registry.

@@ -13,7 +13,10 @@
  *      than the misconfigured `10, 256, 510` default.
  *   3. InGaAs Detector Readout Direction Check — if an InGaAs detector is
  *      configured, confirm `roPos` / `ReadoutPositiveDirn` is not set backwards (0).
- *   4. System Calibration & Laser Registry Checks — surface grating calibration
+ *   4. CCD Line FWHM Check — for loaded "CCD Left/Centre/Right" or
+ *      "1st lens left/centre/right" scans (spaces, underscores, or hyphens),
+ *      fit the dominant line FWHM and verify it is under 4.0.
+ *   5. System Calibration & Laser Registry Checks — surface grating calibration
  *      status, dark-current timestamp, and applicable WiRE/Virsa registry rules.
  */
 
@@ -30,10 +33,12 @@ import {
   type RegistryAnalysisSummary,
   type RuleResult,
 } from '../registry';
-import type { WdfFile } from './wdf';
+import { fitPeakCurve, getSpectrum, interpolateAxisAtPixel, type WdfFile } from './wdf';
 import { parseRrgBackupMeta } from './registryBackup';
 
 export const DEFAULT_WIRE_MIF = 800;
+
+export const CCD_FWHM_TARGET = 4.0;
 
 export const EXPECTED_INGAAS_AREA = {
   left: 1,
@@ -70,7 +75,7 @@ export interface SignOffFinding {
 export interface SignOffCheckResult {
   readonly id: string;
   readonly title: string;
-  readonly category: 'StreamLine' | 'Detector' | 'Calibration' | 'Registry';
+  readonly category: 'StreamLine' | 'Detector' | 'Optics' | 'Calibration' | 'Registry';
   readonly priority: 'critical' | 'standard';
   readonly status: SignOffCheckStatus;
   readonly summary: string;
@@ -153,6 +158,26 @@ export interface SignOffRegistryInput {
   readonly summary: RegistryAnalysisSummary;
 }
 
+export type CcdFwhmPosition = 'left' | 'centre' | 'right';
+
+export interface CcdFwhmRow {
+  readonly sampleId: string;
+  readonly fileName: string;
+  readonly title: string;
+  readonly position: CcdFwhmPosition;
+  readonly positionLabel: 'Left' | 'Centre' | 'Right';
+  readonly detectedWavelengthNm: number | null;
+  readonly peakPixel: number | null;
+  readonly peakX: number | null;
+  readonly xAxisUnits: string | null;
+  readonly fwhm: number | null;
+  readonly target: number;
+  readonly rSquared: number | null;
+  readonly fitModel: string | null;
+  readonly status: SignOffCheckStatus;
+  readonly note: string;
+}
+
 export interface SystemSignOffReport {
   readonly generatedAtIso: string;
   readonly registryFile: SignOffRegistryInput | null;
@@ -170,6 +195,8 @@ export interface SystemSignOffReport {
   readonly laserMifRows: readonly LaserMifOverviewRow[];
   readonly detectorRows: readonly DetectorSignOffRow[];
   readonly inGaAsDetected: boolean;
+  readonly ccdFwhmRows: readonly CcdFwhmRow[];
+  readonly ccdFwhmMissingPositions: readonly CcdFwhmPosition[];
   readonly totalWdfCount: number;
   readonly totalRegistryCount: number;
 }
@@ -801,7 +828,304 @@ function evaluateInGaAsChecks(summary: RegistryAnalysisSummary | null): {
 }
 
 // ---------------------------------------------------------------------------
-// 3. System Calibration & Registry QA Rules
+// 3. CCD Left / Centre / Right (1st Lens) Line FWHM Verification
+// ---------------------------------------------------------------------------
+
+const CCD_FWHM_POSITION_ORDER: Record<CcdFwhmPosition, number> = {
+  left: 0,
+  centre: 1,
+  right: 2,
+};
+
+const CCD_FWHM_POSITION_LABELS: Record<CcdFwhmPosition, 'Left' | 'Centre' | 'Right'> = {
+  left: 'Left',
+  centre: 'Centre',
+  right: 'Right',
+};
+
+const CCD_FWHM_MATCH_RE =
+  /(?:^|\b)(?:ccd|1st\s+lens|first\s+lens)\s+(?:[a-z0-9]+\s+){0,2}(left|centre|center|right)\b/i;
+
+function normalizeMatchText(raw: string): string {
+  return raw
+    .replace(/\.wdf$/i, '')
+    .replace(/[_-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function classifyCcdFwhmSample(
+  sample: Pick<SignOffSampleInput, 'fileName' | 'wdf'>,
+): CcdFwhmPosition | null {
+  const candidates = [sample.fileName, sample.wdf.header.title ?? ''];
+  for (const raw of candidates) {
+    if (!raw) continue;
+    const normalized = normalizeMatchText(raw);
+    const match = CCD_FWHM_MATCH_RE.exec(normalized);
+    if (match) {
+      const token = match[1].toLowerCase();
+      if (token === 'left') return 'left';
+      if (token === 'right') return 'right';
+      return 'centre';
+    }
+  }
+  return null;
+}
+
+function measureDominantLineFwhm(wdf: WdfFile): {
+  peakPixel: number | null;
+  peakX: number | null;
+  xAxisUnits: string | null;
+  fwhm: number | null;
+  rSquared: number | null;
+  fitModel: string | null;
+  errorNote: string | null;
+} {
+  const xAxisUnits = wdf.xAxis?.unitsName ?? null;
+  if (wdf.header.spectraCollected < 1 || wdf.header.pointsPerSpectrum < 3) {
+    return {
+      peakPixel: null,
+      peakX: null,
+      xAxisUnits,
+      fwhm: null,
+      rSquared: null,
+      fitModel: null,
+      errorNote: 'Spectrum contains fewer than 3 data points.',
+    };
+  }
+
+  const intensities = getSpectrum(wdf, 0);
+  if (!intensities || intensities.length < 3) {
+    return {
+      peakPixel: null,
+      peakX: null,
+      xAxisUnits,
+      fwhm: null,
+      rSquared: null,
+      fitModel: null,
+      errorNote: 'Unable to read spectrum intensities.',
+    };
+  }
+
+  let peakIdx = 0;
+  let maxVal = intensities[0];
+  let minVal = intensities[0];
+  for (let i = 1; i < intensities.length; i += 1) {
+    const v = intensities[i];
+    if (!Number.isFinite(v)) continue;
+    if (!Number.isFinite(maxVal) || v > maxVal) {
+      maxVal = v;
+      peakIdx = i;
+    }
+    if (!Number.isFinite(minVal) || v < minVal) {
+      minVal = v;
+    }
+  }
+
+  if (!Number.isFinite(maxVal) || !Number.isFinite(minVal) || maxVal - minVal <= 0) {
+    return {
+      peakPixel: null,
+      peakX: null,
+      xAxisUnits,
+      fwhm: null,
+      rSquared: null,
+      fitModel: null,
+      errorNote: 'Spectrum is flat — no peak detected.',
+    };
+  }
+
+  const xValues = wdf.xAxis?.values;
+  const fitOpts = xValues && xValues.length === intensities.length ? { xValues } : undefined;
+
+  let fit = fitPeakCurve(intensities, peakIdx, 'renishawWire', fitOpts);
+  if (fit.isFallback || fit.fwhm === null || !Number.isFinite(fit.fwhm)) {
+    const fallbackFit = fitPeakCurve(intensities, peakIdx, 'auto', fitOpts);
+    if (!fallbackFit.isFallback && fallbackFit.fwhm !== null && Number.isFinite(fallbackFit.fwhm)) {
+      fit = fallbackFit;
+    }
+  }
+
+  if (fit.isFallback || fit.fwhm === null || !Number.isFinite(fit.fwhm) || fit.fwhm <= 0) {
+    return {
+      peakPixel: peakIdx,
+      peakX: xValues && xValues.length === intensities.length ? interpolateAxisAtPixel(xValues, peakIdx) : peakIdx,
+      xAxisUnits,
+      fwhm: null,
+      rSquared: null,
+      fitModel: fit.modelLabel,
+      errorNote: 'Could not obtain a valid curve fit for the dominant line.',
+    };
+  }
+
+  const peakX =
+    xValues && xValues.length === intensities.length
+      ? interpolateAxisAtPixel(xValues, fit.xPeak)
+      : fit.xPeak;
+
+  return {
+    peakPixel: fit.xPeak,
+    peakX,
+    xAxisUnits,
+    fwhm: fit.fwhm,
+    rSquared: fit.wireFit?.rSquared ?? null,
+    fitModel: fit.modelLabel,
+    errorNote: null,
+  };
+}
+
+function evaluateCcdFwhmCheck(samples: readonly SignOffSampleInput[]): {
+  check: SignOffCheckResult;
+  rows: CcdFwhmRow[];
+  missingPositions: CcdFwhmPosition[];
+} {
+  const matched: Array<{ sample: SignOffSampleInput; position: CcdFwhmPosition }> = [];
+  for (const sample of samples) {
+    const position = classifyCcdFwhmSample(sample);
+    if (position) {
+      matched.push({ sample, position });
+    }
+  }
+
+  if (matched.length === 0) {
+    return {
+      check: {
+        id: 'ccd-line-fwhm',
+        title: `CCD Line FWHM (< ${CCD_FWHM_TARGET.toFixed(1)})`,
+        category: 'Optics',
+        priority: 'critical',
+        status: 'skipped',
+        summary: 'No CCD Left / Centre / Right (or 1st lens) .wdf scans loaded.',
+        findings: [],
+      },
+      rows: [],
+      missingPositions: ['left', 'centre', 'right'],
+    };
+  }
+
+  matched.sort((a, b) => {
+    const posDiff = CCD_FWHM_POSITION_ORDER[a.position] - CCD_FWHM_POSITION_ORDER[b.position];
+    if (posDiff !== 0) return posDiff;
+    return a.sample.fileName.localeCompare(b.sample.fileName);
+  });
+
+  const rows: CcdFwhmRow[] = [];
+  const findings: SignOffFinding[] = [];
+  const foundPositions = new Set<CcdFwhmPosition>();
+  let hasFail = false;
+  let hasWarn = false;
+
+  for (const { sample, position } of matched) {
+    foundPositions.add(position);
+    const positionLabel = CCD_FWHM_POSITION_LABELS[position];
+    const measured = measureDominantLineFwhm(sample.wdf);
+    const detectedWavelengthNm = inferSampleWavelengthNm(sample);
+
+    if (measured.fwhm === null) {
+      hasWarn = true;
+      rows.push({
+        sampleId: sample.id,
+        fileName: sample.fileName,
+        title: sample.wdf.header.title ?? '',
+        position,
+        positionLabel,
+        detectedWavelengthNm,
+        peakPixel: measured.peakPixel,
+        peakX: measured.peakX,
+        xAxisUnits: measured.xAxisUnits,
+        fwhm: null,
+        target: CCD_FWHM_TARGET,
+        rSquared: null,
+        fitModel: measured.fitModel,
+        status: 'warn',
+        note: measured.errorNote ?? 'Peak FWHM could not be measured.',
+      });
+      findings.push({
+        severity: 'warning',
+        message: `CCD ${positionLabel} scan "${sample.fileName}": ${measured.errorNote ?? 'could not fit dominant line FWHM.'}`,
+      });
+      continue;
+    }
+
+    const passed = measured.fwhm < CCD_FWHM_TARGET;
+    const status: SignOffCheckStatus = passed ? 'pass' : 'fail';
+    if (!passed) {
+      hasFail = true;
+      findings.push({
+        severity: 'error',
+        message: `CCD ${positionLabel} scan "${sample.fileName}" has FWHM = ${measured.fwhm.toFixed(2)} (must be under ${CCD_FWHM_TARGET.toFixed(1)}).`,
+        evidence: [
+          {
+            label: 'Measured FWHM',
+            actual: measured.fwhm.toFixed(2),
+            expected: `< ${CCD_FWHM_TARGET.toFixed(1)}`,
+          },
+          ...(measured.peakX !== null
+            ? [{ label: 'Peak X', actual: measured.peakX.toFixed(2) }]
+            : []),
+        ],
+      });
+    }
+
+    rows.push({
+      sampleId: sample.id,
+      fileName: sample.fileName,
+      title: sample.wdf.header.title ?? '',
+      position,
+      positionLabel,
+      detectedWavelengthNm,
+      peakPixel: measured.peakPixel,
+      peakX: measured.peakX,
+      xAxisUnits: measured.xAxisUnits,
+      fwhm: measured.fwhm,
+      target: CCD_FWHM_TARGET,
+      rSquared: measured.rSquared,
+      fitModel: measured.fitModel,
+      status,
+      note: passed
+        ? `Within target (< ${CCD_FWHM_TARGET.toFixed(1)})`
+        : `Exceeds target of < ${CCD_FWHM_TARGET.toFixed(1)}`,
+    });
+  }
+
+  const allPositions: readonly CcdFwhmPosition[] = ['left', 'centre', 'right'];
+  const missingPositions = allPositions.filter((p) => !foundPositions.has(p));
+  if (missingPositions.length > 0) {
+    hasWarn = true;
+    const missingLabels = missingPositions.map((p) => CCD_FWHM_POSITION_LABELS[p]).join(', ');
+    findings.push({
+      severity: 'warning',
+      message: `Missing CCD position scan(s): ${missingLabels}.`,
+    });
+  }
+
+  const failCount = rows.filter((r) => r.status === 'fail').length;
+  const passCount = rows.filter((r) => r.status === 'pass').length;
+  const status: SignOffCheckStatus = hasFail ? 'fail' : hasWarn ? 'warn' : 'pass';
+  const summary = hasFail
+    ? `${failCount} of ${rows.length} CCD line scan(s) exceed the FWHM < ${CCD_FWHM_TARGET.toFixed(1)} target.`
+    : missingPositions.length > 0
+      ? `${passCount} of ${rows.length} loaded CCD line scan(s) pass FWHM < ${CCD_FWHM_TARGET.toFixed(1)}; missing ${missingPositions.map((p) => CCD_FWHM_POSITION_LABELS[p]).join(', ')}.`
+      : hasWarn
+        ? `All measurable CCD line scans pass FWHM < ${CCD_FWHM_TARGET.toFixed(1)}, but one or more scans could not be fitted.`
+        : `All ${rows.length} CCD line scan(s) (Left, Centre, Right) have FWHM under ${CCD_FWHM_TARGET.toFixed(1)}.`;
+
+  return {
+    check: {
+      id: 'ccd-line-fwhm',
+      title: `CCD Line FWHM (< ${CCD_FWHM_TARGET.toFixed(1)})`,
+      category: 'Optics',
+      priority: 'critical',
+      status,
+      summary,
+      findings,
+    },
+    rows,
+    missingPositions,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 4. System Calibration & Registry QA Rules
 // ---------------------------------------------------------------------------
 
 function evaluateCalibrationCheck(summary: RegistryAnalysisSummary | null): SignOffCheckResult {
@@ -956,6 +1280,7 @@ export function buildSystemSignOffReport(
 
   const streamLineEval = evaluateStreamLineMif(options.samples, summary);
   const inGaAsEval = evaluateInGaAsChecks(summary);
+  const ccdFwhmEval = evaluateCcdFwhmCheck(options.samples);
   const calibrationCheck = evaluateCalibrationCheck(summary);
   const registryRuleChecks = evaluateRegistryQaRules(registryFile);
 
@@ -963,6 +1288,7 @@ export function buildSystemSignOffReport(
     streamLineEval.check,
     inGaAsEval.areaCheck,
     inGaAsEval.readoutCheck,
+    ccdFwhmEval.check,
     calibrationCheck,
     ...registryRuleChecks,
   ];
@@ -1005,6 +1331,8 @@ export function buildSystemSignOffReport(
     laserMifRows: streamLineEval.laserMifRows,
     detectorRows: inGaAsEval.detectorRows,
     inGaAsDetected: inGaAsEval.inGaAsDetected,
+    ccdFwhmRows: ccdFwhmEval.rows,
+    ccdFwhmMissingPositions: ccdFwhmEval.missingPositions,
     totalWdfCount: options.samples.length,
     totalRegistryCount: options.registryFiles.length,
   };
@@ -1068,6 +1396,22 @@ export function formatSignOffReportText(report: SystemSignOffReport): string {
           `    CCD\\${a.areaIndex}\\Areas\\${a.subAreaIndex}${ctx ? ` (${ctx})` : ''}: Left=${a.left ?? '?'}, Centre=${a.centre ?? '?'}, Right=${a.right ?? '?'}`,
         );
       }
+    }
+  }
+
+  if (report.ccdFwhmRows.length > 0) {
+    lines.push('', `CCD LINE FWHM CHECK (TARGET < ${CCD_FWHM_TARGET.toFixed(1)})`, '-----------------------------------');
+    for (const row of report.ccdFwhmRows) {
+      const fwhmText = row.fwhm !== null ? row.fwhm.toFixed(2) : 'N/A';
+      lines.push(
+        `[${row.status.toUpperCase()}] ${row.positionLabel.padEnd(6, ' ')} | ${row.fileName} | FWHM: ${fwhmText} (target < ${row.target.toFixed(1)})`,
+      );
+    }
+    if (report.ccdFwhmMissingPositions.length > 0) {
+      const missing = report.ccdFwhmMissingPositions
+        .map((p) => CCD_FWHM_POSITION_LABELS[p])
+        .join(', ');
+      lines.push(`Missing positions: ${missing}`);
     }
   }
 

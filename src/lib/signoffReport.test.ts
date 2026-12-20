@@ -3,9 +3,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import { parseRegistry, summarizeRegistry } from '../registry';
-import { parseWdf, WdfDataUnits, WdfMeasurementType, WdfScanType, type WdfFile } from './wdf';
+import { parseWdf, WdfDataType, WdfDataUnits, WdfMeasurementType, WdfScanType, type WdfFile } from './wdf';
 import {
   buildSystemSignOffReport,
+  CCD_FWHM_TARGET,
+  classifyCcdFwhmSample,
   formatSignOffReportCsv,
   formatSignOffReportText,
   selectDefaultSystemRegistry,
@@ -495,3 +497,147 @@ test('Evaluates real bundled F8UE48 registry + StreamLine WDF scan and formats t
   assert.match(csv, /^SystemSerial,RegistryFile,Category,Priority,Check,Status,Summary,Findings/);
   assert.match(csv, /StreamLine MIF Calibration,FAIL/);
 });
+
+function makeGaussianWdf(opts: { title?: string; fwhmPx: number; centerPx?: number; n?: number }): WdfFile {
+  const n = opts.n ?? 200;
+  const center = opts.centerPx ?? 100;
+  const sigma = opts.fwhmPx / (2 * Math.sqrt(2 * Math.log(2)));
+  const spectra = new Float32Array(n);
+  const xValues = new Float32Array(n);
+  for (let i = 0; i < n; i += 1) {
+    xValues[i] = i - center;
+    const dx = i - center;
+    spectra[i] = 1000 + 50000 * Math.exp(-(dx * dx) / (2 * sigma * sigma));
+  }
+  const base = makeMockWdf({ title: opts.title ?? '', laserWavelengthNm: 532 });
+  return {
+    ...base,
+    header: {
+      ...base.header,
+      pointsPerSpectrum: n,
+      xListCount: n,
+      spectraCollected: 1,
+    },
+    xAxis: {
+      dataType: WdfDataType.Spectral,
+      dataTypeName: 'Spectral',
+      units: WdfDataUnits.Wavenumber,
+      unitsName: 'Absolute Wavenumber',
+      unitsSymbol: 'cm⁻¹',
+      values: xValues,
+    },
+    spectra,
+  };
+}
+
+test('classifyCcdFwhmSample matches CCD and 1st lens variants with spaces, underscores, hyphens, and centre/center spelling', () => {
+  const cases: Array<[string, string, 'left' | 'centre' | 'right' | null]> = [
+    ['CCD Left.wdf', '', 'left'],
+    ['CCD_Left.wdf', '', 'left'],
+    ['CCD-left.wdf', '', 'left'],
+    ['CCD Centre.wdf', '', 'centre'],
+    ['CCD_Center.wdf', '', 'centre'],
+    ['CCD-center.wdf', '', 'centre'],
+    ['CCD Right.wdf', '', 'right'],
+    ['CCD_Right.wdf', '', 'right'],
+    ['1st lens left.wdf', '', 'left'],
+    ['1st_lens_left.wdf', '', 'left'],
+    ['1st lens centre.wdf', '', 'centre'],
+    ['1st_lens_center.wdf', '', 'centre'],
+    ['1st-lens-right.wdf', '', 'right'],
+    ['532nm_1st_lens_right.wdf', '', 'right'],
+    ['2400_scan_01.wdf', '1st_lens_centre', 'centre'],
+    ['532nm_si_520.wdf', 'Silicon 520 cm-1', null],
+    ['532nm_1800_StreamLine.wdf', 'StreamLine image acquisition', null],
+  ];
+  for (const [fileName, title, expected] of cases) {
+    assert.equal(
+      classifyCcdFwhmSample({ fileName, wdf: makeMockWdf({ title }) }),
+      expected,
+      `Expected ${fileName} (title="${title}") -> ${expected}`,
+    );
+  }
+});
+
+test('CCD line FWHM check enforces < 4.0 threshold and flags missing positions', () => {
+  const passSamples: SignOffSampleInput[] = [
+    { id: 'l', fileName: 'CCD_Left.wdf', wdf: makeGaussianWdf({ fwhmPx: 3.1, centerPx: 30 }) },
+    { id: 'c', fileName: 'CCD Center.wdf', wdf: makeGaussianWdf({ fwhmPx: 3.5, centerPx: 100 }) },
+    { id: 'r', fileName: 'CCD-Right.wdf', wdf: makeGaussianWdf({ fwhmPx: 3.8, centerPx: 170 }) },
+  ];
+  const passReport = buildSystemSignOffReport({ samples: passSamples, registryFiles: [] });
+  const passCheck = passReport.checks.find((c) => c.id === 'ccd-line-fwhm');
+  assert.ok(passCheck);
+  assert.equal(passCheck.status, 'pass');
+  assert.equal(passReport.ccdFwhmRows.length, 3);
+  assert.equal(passReport.ccdFwhmMissingPositions.length, 0);
+  for (const row of passReport.ccdFwhmRows) {
+    assert.ok(row.fwhm !== null && row.fwhm < CCD_FWHM_TARGET);
+    assert.equal(row.status, 'pass');
+  }
+
+  // Partial set (missing Right) -> warn
+  const partialReport = buildSystemSignOffReport({
+    samples: passSamples.slice(0, 2),
+    registryFiles: [],
+  });
+  const partialCheck = partialReport.checks.find((c) => c.id === 'ccd-line-fwhm');
+  assert.equal(partialCheck?.status, 'warn');
+  assert.deepEqual(partialReport.ccdFwhmMissingPositions, ['right']);
+
+  // Any scan >= 4.0 -> fail
+  const failReport = buildSystemSignOffReport({
+    samples: [
+      passSamples[0],
+      passSamples[1],
+      { id: 'r-bad', fileName: '1st_lens_right.wdf', wdf: makeGaussianWdf({ fwhmPx: 4.5, centerPx: 170 }) },
+    ],
+    registryFiles: [],
+  });
+  const failCheck = failReport.checks.find((c) => c.id === 'ccd-line-fwhm');
+  assert.equal(failCheck?.status, 'fail');
+  assert.equal(failReport.overallStatus, 'fail');
+  assert.equal(failReport.ccdFwhmRows.find((r) => r.position === 'right')?.status, 'fail');
+});
+
+test('Evaluates real 1st lens left/centre/right WDF scans against FWHM < 4.0 target', () => {
+  const dir = path.resolve('System/C3EX03_VIRSA1025-04_GMBH DEMO/Internal data/Extra Data');
+  const names = ['1st lens left.wdf', '1st lens centre.wdf', '1st lens right.wdf'];
+  const samples: SignOffSampleInput[] = names.map((fileName, idx) => ({
+    id: `lens-${idx}`,
+    fileName,
+    wdf: parseWdf(new Uint8Array(fs.readFileSync(path.join(dir, fileName)))),
+  }));
+
+  const report = buildSystemSignOffReport({
+    samples,
+    registryFiles: [],
+    generatedAtIso: '2026-12-20T00:00:00.000Z',
+  });
+
+  const check = report.checks.find((c) => c.id === 'ccd-line-fwhm');
+  assert.ok(check);
+  assert.equal(check.status, 'fail');
+  assert.equal(report.ccdFwhmRows.length, 3);
+  assert.equal(report.ccdFwhmMissingPositions.length, 0);
+
+  const left = report.ccdFwhmRows.find((r) => r.position === 'left')!;
+  const centre = report.ccdFwhmRows.find((r) => r.position === 'centre')!;
+  const right = report.ccdFwhmRows.find((r) => r.position === 'right')!;
+  assert.equal(left.status, 'fail');
+  assert.ok(left.fwhm !== null && left.fwhm > 4.2 && left.fwhm < 4.5);
+  assert.equal(centre.status, 'pass');
+  assert.ok(centre.fwhm !== null && centre.fwhm > 3.6 && centre.fwhm < 3.9);
+  assert.equal(right.status, 'pass');
+  assert.ok(right.fwhm !== null && right.fwhm > 3.7 && right.fwhm < 4.0);
+
+  const text = formatSignOffReportText(report);
+  assert.match(text, /CCD LINE FWHM CHECK \(TARGET < 4\.0\)/);
+  assert.match(text, /1st lens left\.wdf/);
+  assert.match(text, /1st lens centre\.wdf/);
+  assert.match(text, /1st lens right\.wdf/);
+
+  const csv = formatSignOffReportCsv(report);
+  assert.match(csv, /CCD Line FWHM \(< 4\.0\),FAIL/);
+});
+

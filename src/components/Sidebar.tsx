@@ -5,7 +5,10 @@ import {
   Crosshair,
   Eye,
   EyeOff,
+  File as FileIcon,
   FileCode2,
+  FileSpreadsheet,
+  FileText,
   Folder,
   FolderOpen,
   GripVertical,
@@ -29,13 +32,14 @@ import {
   type ExplorerFolderNode,
 } from '../lib/explorerTree';
 import { stripWdfExtension } from '../lib/format';
+import { formatGenericByteSize, type LoadedGenericFile } from '../lib/genericFiles';
 import { formatImageByteSize, type LoadedImageFile } from '../lib/imageFiles';
 import { findMostRecentRrgIds } from '../lib/registryBackup';
 import type { BuiltCalInfoMethod, CalibrationLinesFile, GratingCalInfo, WdfFile } from '../lib/wdf';
 import type { ParsedRegistry, RegistryAnalysisSummary } from '../registry';
 import { TRACE_COLOR_PALETTE, TraceColorPicker } from './TraceColorPicker';
 
-export { TRACE_COLOR_PALETTE, type LoadedImageFile };
+export { TRACE_COLOR_PALETTE, type LoadedGenericFile, type LoadedImageFile };
 
 export interface LoadedSample {
   id: string;
@@ -77,7 +81,7 @@ export interface LoadedCalibrationLinesFile {
   linesFile: CalibrationLinesFile;
 }
 
-export type ExplorerSelectionKind = 'wdf' | 'registry' | 'calInfo' | 'image';
+export type ExplorerSelectionKind = 'wdf' | 'registry' | 'calInfo' | 'image' | 'generic';
 
 interface SidebarProps {
   samples: LoadedSample[];
@@ -85,15 +89,18 @@ interface SidebarProps {
   calInfoFiles?: LoadedCalInfoFile[];
   calLinesFiles?: LoadedCalibrationLinesFile[];
   imageFiles?: LoadedImageFile[];
+  genericFiles?: LoadedGenericFile[];
   selectedId: string | null;
   selectedRegistryId: string | null;
   selectedCalInfoId?: string | null;
   selectedImageId?: string | null;
+  selectedGenericFileId?: string | null;
   activeSelectionKind: ExplorerSelectionKind;
   onSelectSample: (id: string) => void;
   onSelectRegistryFile: (id: string) => void;
   onSelectCalInfoFile?: (id: string) => void;
   onSelectImageFile?: (id: string) => void;
+  onSelectGenericFile?: (id: string) => void;
   onToggleSampleVisible: (id: string) => void;
   onToggleFolderVisible: (folderName: string) => void;
   onSetSamplesVisible: (ids: string[], visible: boolean) => void;
@@ -103,6 +110,7 @@ interface SidebarProps {
   onUnloadCalInfoFile?: (id: string) => void;
   onUnloadCalLinesFile?: (id: string) => void;
   onUnloadImageFile?: (id: string) => void;
+  onUnloadGenericFile?: (id: string) => void;
   onUnloadFolder: (folderName: string) => void;
   onSetAllVisible: (visible: boolean) => void;
   onChangeSampleColor: (id: string, color: string) => void;
@@ -117,6 +125,7 @@ type PendingUnload =
   | { type: 'calInfo'; id: string; label: string }
   | { type: 'calLines'; id: string; label: string }
   | { type: 'image'; id: string; label: string }
+  | { type: 'generic'; id: string; label: string }
   | { type: 'folder'; folderName: string; fileCount: number }
   | { type: 'batch'; ids: string[] };
 
@@ -182,15 +191,18 @@ export function Sidebar({
   calInfoFiles = [],
   calLinesFiles = [],
   imageFiles = [],
+  genericFiles = [],
   selectedId,
   selectedRegistryId,
   selectedCalInfoId = null,
   selectedImageId = null,
+  selectedGenericFileId = null,
   activeSelectionKind,
   onSelectSample,
   onSelectRegistryFile,
   onSelectCalInfoFile,
   onSelectImageFile,
+  onSelectGenericFile,
   onToggleSampleVisible,
   onToggleFolderVisible,
   onSetSamplesVisible,
@@ -200,6 +212,7 @@ export function Sidebar({
   onUnloadCalInfoFile,
   onUnloadCalLinesFile,
   onUnloadImageFile,
+  onUnloadGenericFile,
   onUnloadFolder,
   onSetAllVisible,
   onChangeSampleColor,
@@ -223,18 +236,23 @@ export function Sidebar({
   const activeRegistry = registryFiles.find((r) => r.id === selectedRegistryId) ?? null;
   const activeCalInfo = calInfoFiles.find((c) => c.id === selectedCalInfoId) ?? null;
   const activeImage = imageFiles.find((img) => img.id === selectedImageId) ?? null;
+  const activeGenericFile = genericFiles.find((gf) => gf.id === selectedGenericFileId) ?? null;
   const showRegistrySummary = activeSelectionKind === 'registry' && activeRegistry !== null;
   const showCalInfoSummary = activeSelectionKind === 'calInfo' && activeCalInfo !== null;
   const showImageSummary = activeSelectionKind === 'image' && activeImage !== null;
+  const showGenericSummary = activeSelectionKind === 'generic' && activeGenericFile !== null;
   const summary = active?.wdf.summary ?? null;
   const visibleCount = samples.filter((s) => s.visible).length;
   const allVisible = samples.length > 0 && visibleCount === samples.length;
+  const textFileCount = genericFiles.filter((gf) => gf.kind === 'text').length;
+  const otherFileCount = genericFiles.filter((gf) => gf.kind === 'unparsed').length;
   const totalLoadedCount =
     samples.length +
     registryFiles.length +
     calInfoFiles.length +
     calLinesFiles.length +
-    imageFiles.length;
+    imageFiles.length +
+    genericFiles.length;
 
   const availableLasers = useMemo(
     () =>
@@ -244,8 +262,9 @@ export function Sidebar({
         calInfoFiles,
         calLinesFiles,
         imageFiles,
+        genericFiles,
       }),
-    [samples, registryFiles, calInfoFiles, calLinesFiles, imageFiles],
+    [samples, registryFiles, calInfoFiles, calLinesFiles, imageFiles, genericFiles],
   );
 
   const effectiveLaserFilter =
@@ -256,7 +275,7 @@ export function Sidebar({
   const filteredExplorer = useMemo(
     () =>
       filterExplorerFiles(
-        { samples, registryFiles, calInfoFiles, calLinesFiles, imageFiles },
+        { samples, registryFiles, calInfoFiles, calLinesFiles, imageFiles, genericFiles },
         {
           query: explorerQuery,
           fileType: explorerTypeFilter,
@@ -269,6 +288,7 @@ export function Sidebar({
       calInfoFiles,
       calLinesFiles,
       imageFiles,
+      genericFiles,
       explorerQuery,
       explorerTypeFilter,
       effectiveLaserFilter,
@@ -305,7 +325,7 @@ export function Sidebar({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [pendingUnload, isMultiSelectActive]);
 
-  // Build hierarchical single-segment folder tree (folder-only parents start expanded; file-holding folders start collapsed)
+  // Build hierarchical single-segment folder tree (parent folders start expanded; leaf folders start collapsed)
   const explorerTree = useMemo(
     () =>
       buildExplorerTree({
@@ -314,6 +334,7 @@ export function Sidebar({
         calInfoFiles: filteredExplorer.calInfoFiles,
         calLinesFiles: filteredExplorer.calLinesFiles,
         imageFiles: filteredExplorer.imageFiles,
+        genericFiles: filteredExplorer.genericFiles,
       }),
     [filteredExplorer],
   );
@@ -402,6 +423,8 @@ export function Sidebar({
       onUnloadCalLinesFile?.(pendingUnload.id);
     } else if (pendingUnload.type === 'image') {
       onUnloadImageFile?.(pendingUnload.id);
+    } else if (pendingUnload.type === 'generic') {
+      onUnloadGenericFile?.(pendingUnload.id);
     } else if (pendingUnload.type === 'batch') {
       onUnloadSamples(pendingUnload.ids);
       setMultiSelectedIds([]);
@@ -628,6 +651,32 @@ export function Sidebar({
         },
         { label: 'File Size', value: formatImageByteSize(activeImage.byteLength), mono: true },
         { label: 'Folder', value: activeImage.folderName ?? 'Standalone' },
+      ]
+    : [];
+
+  const genericSummaryRows: Array<{ label: string; value: string; mono?: boolean }> = activeGenericFile
+    ? [
+        { label: 'File', value: activeGenericFile.fileName, mono: true },
+        { label: 'Type', value: activeGenericFile.extension, mono: true },
+        {
+          label: 'Status',
+          value:
+            activeGenericFile.kind === 'text'
+              ? `${activeGenericFile.lineCount} ${activeGenericFile.lineCount === 1 ? 'line' : 'lines'}`
+              : 'Not parsed yet',
+          mono: activeGenericFile.kind === 'text',
+        },
+        ...(activeGenericFile.extractedUrls.length > 0
+          ? [
+              {
+                label: 'Links',
+                value: `${activeGenericFile.extractedUrls.length} detected`,
+                mono: true,
+              },
+            ]
+          : []),
+        { label: 'File Size', value: formatGenericByteSize(activeGenericFile.byteLength), mono: true },
+        { label: 'Folder', value: activeGenericFile.folderName ?? 'Standalone' },
       ]
     : [];
 
@@ -974,6 +1023,100 @@ export function Sidebar({
     );
   };
 
+  const renderGenericFileRow = (gf: LoadedGenericFile) => {
+    const isSelected = activeSelectionKind === 'generic' && gf.id === selectedGenericFileId;
+    const isText = gf.kind === 'text';
+    const isSpreadsheet =
+      gf.extension === 'XLSM' || gf.extension === 'XLSX' || gf.extension === 'XLS';
+    const RowIcon = isText ? FileText : isSpreadsheet ? FileSpreadsheet : FileIcon;
+    const tooltip = [
+      gf.fileName,
+      gf.extension,
+      formatGenericByteSize(gf.byteLength),
+      isText
+        ? `${gf.lineCount} ${gf.lineCount === 1 ? 'line' : 'lines'} · Click to open`
+        : 'Preview not supported yet · Click for details & download',
+    ].join(' · ');
+
+    return (
+      <div
+        key={gf.id}
+        role="option"
+        aria-selected={isSelected}
+        data-explorer-generic-id={gf.id}
+        data-explorer-generic-kind={gf.kind}
+        onClick={() => {
+          setMultiSelectedIds([]);
+          onSelectGenericFile?.(gf.id);
+        }}
+        className={`w-full text-left px-2 py-1 rounded border transition-colors cursor-pointer select-none ${
+          isSelected
+            ? isText
+              ? 'bg-sky-50/90 border-blue-600 text-slate-900'
+              : 'bg-slate-100 border-blue-600 text-slate-900'
+            : isText
+              ? 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50 hover:border-slate-300'
+              : 'bg-slate-50/50 border-slate-200/80 text-slate-600 hover:bg-slate-50 hover:border-slate-300'
+        }`}
+      >
+        <div className="flex items-center justify-between gap-1.5">
+          <div className="flex items-center gap-2 min-w-0 flex-1">
+            <RowIcon
+              className={`w-3.5 h-3.5 shrink-0 ${
+                isSelected
+                  ? 'text-blue-600'
+                  : isText
+                    ? 'text-sky-600'
+                    : isSpreadsheet
+                      ? 'text-emerald-600/80'
+                      : 'text-slate-400'
+              }`}
+              aria-hidden="true"
+            />
+            <span
+              className={`text-xs leading-5 truncate ${
+                isSelected
+                  ? 'font-semibold text-slate-900'
+                  : isText
+                    ? 'font-medium text-slate-800'
+                    : 'font-normal text-slate-600'
+              }`}
+              title={tooltip}
+            >
+              {gf.fileName}
+            </span>
+          </div>
+
+          <div className="flex items-center gap-1 shrink-0">
+            <span
+              className={`font-mono text-[10px] font-medium border px-1 rounded-xs ${
+                isText
+                  ? 'text-sky-800 border-sky-200 bg-sky-50/70'
+                  : 'text-slate-600 border-slate-200 bg-slate-100/80'
+              }`}
+            >
+              {gf.extension}
+            </span>
+            {onUnloadGenericFile && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setPendingUnload({ type: 'generic', id: gf.id, label: gf.fileName });
+                }}
+                aria-label={`Unload ${gf.fileName}`}
+                title={`Unload ${gf.fileName}`}
+                className="p-0.5 rounded text-slate-400 hover:text-red-600 hover:bg-red-50 transition-colors cursor-pointer shrink-0"
+              >
+                <X className="w-3.5 h-3.5" aria-hidden="true" />
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  };
+
   const renderFolderNode = (node: ExplorerFolderNode) => {
     const isExpanded = isFolderNodeExpanded(
       node,
@@ -989,6 +1132,12 @@ export function Sidebar({
     if (node.totalCalInfos > 0) countParts.push(`${node.totalCalInfos} cal`);
     if (node.totalCalLines > 0) countParts.push(`${node.totalCalLines} lns`);
     if (node.totalImages > 0) countParts.push(`${node.totalImages} img`);
+    if (node.totalTextFiles > 0) countParts.push(`${node.totalTextFiles} txt`);
+    if (node.totalOtherFiles > 0) {
+      countParts.push(
+        node.totalOtherFiles === 1 ? '1 file' : `${node.totalOtherFiles} files`,
+      );
+    }
 
     const fullCountSummary = countParts.join(' · ');
     const compactCountLabel =
@@ -1088,6 +1237,7 @@ export function Sidebar({
             {node.calInfos.map((cal) => renderCalInfoRow(cal))}
             {node.calLines.map((lns) => renderCalLinesRow(lns))}
             {node.images.map((img) => renderImageRow(img))}
+            {node.genericFiles.map((gf) => renderGenericFileRow(gf))}
           </div>
         )}
       </div>
@@ -1115,27 +1265,24 @@ export function Sidebar({
               <span
                 className="text-[11px] font-mono tabular-nums text-slate-500 truncate min-w-0"
                 title={[
-                  samples.length > 0 ? `${visibleCount}/${samples.length} shown` : '0 spectra',
+                  samples.length > 0 ? `${visibleCount}/${samples.length} spectra shown` : '0 spectra',
                   registryFiles.length > 0 ? `${registryFiles.length} reg` : null,
                   calInfoFiles.length > 0 ? `${calInfoFiles.length} cal` : null,
                   calLinesFiles.length > 0 ? `${calLinesFiles.length} lns` : null,
                   imageFiles.length > 0 ? `${imageFiles.length} img` : null,
+                  textFileCount > 0 ? `${textFileCount} txt` : null,
+                  otherFileCount > 0 ? `${otherFileCount} other` : null,
                 ]
                   .filter(Boolean)
                   .join(' · ')}
               >
                 {samples.length > 0
-                  ? registryFiles.length > 0 ||
-                    calInfoFiles.length > 0 ||
-                    calLinesFiles.length > 0 ||
-                    imageFiles.length > 0
-                    ? `${visibleCount}/${samples.length}`
+                  ? totalLoadedCount > samples.length
+                    ? `${visibleCount}/${samples.length} · ${totalLoadedCount} files`
                     : `${visibleCount}/${samples.length} shown`
-                  : '0 spectra'}
-                {registryFiles.length > 0 ? ` · ${registryFiles.length} reg` : ''}
-                {calInfoFiles.length > 0 ? ` · ${calInfoFiles.length} cal` : ''}
-                {calLinesFiles.length > 0 ? ` · ${calLinesFiles.length} lns` : ''}
-                {imageFiles.length > 0 ? ` · ${imageFiles.length} img` : ''}
+                  : totalLoadedCount > 0
+                    ? `${totalLoadedCount} ${totalLoadedCount === 1 ? 'file' : 'files'}`
+                    : '0 files'}
               </span>
             </div>
 
@@ -1202,12 +1349,12 @@ export function Sidebar({
                 )}
               </div>
 
-              <div className="flex items-center justify-between gap-1">
+              <div className="flex items-center justify-between gap-1 flex-wrap">
                 <div
                   role="group"
                   aria-label="Filter Explorer by file type"
                   data-testid="explorer-type-filter"
-                  className="inline-flex items-center rounded border border-slate-200 bg-slate-50/80 p-0.5 gap-0.5"
+                  className="inline-flex flex-wrap items-center rounded border border-slate-200 bg-slate-50/80 p-0.5 gap-0.5"
                 >
                   {(
                     [
@@ -1217,6 +1364,8 @@ export function Sidebar({
                       { id: 'cal', label: 'CAL', count: calInfoFiles.length },
                       { id: 'lns', label: 'LNS', count: calLinesFiles.length },
                       { id: 'img', label: 'IMG', count: imageFiles.length },
+                      { id: 'txt', label: 'TXT', count: textFileCount },
+                      { id: 'other', label: 'Other', count: otherFileCount },
                     ] as const
                   )
                     .filter((opt) => opt.id === 'all' || opt.count > 0)
@@ -1355,6 +1504,9 @@ export function Sidebar({
                 {/* Standalone System / Microscope Images (.bmp / .jpg / .jpeg) */}
                 {explorerTree.ungroupedImages.map((img) => renderImageRow(img))}
 
+                {/* Standalone Text & Other Unparsed Files */}
+                {explorerTree.ungroupedGenericFiles.map((gf) => renderGenericFileRow(gf))}
+
                 {/* Hierarchical Folder Tree */}
                 {explorerTree.rootFolders.map((folderNode) => renderFolderNode(folderNode))}
               </>
@@ -1431,6 +1583,12 @@ export function Sidebar({
                   ? `${activeImage.width}×${activeImage.height}`
                   : activeImage.format}
               </span>
+            ) : showGenericSummary && activeGenericFile ? (
+              <span className="text-[11px] font-mono tabular-nums text-slate-500">
+                {activeGenericFile.kind === 'text'
+                  ? `${activeGenericFile.lineCount} ${activeGenericFile.lineCount === 1 ? 'line' : 'lines'}`
+                  : activeGenericFile.extension}
+              </span>
             ) : active ? (
               <span className="text-[11px] font-mono tabular-nums text-slate-500">
                 {active.wdf.blocks.length} blocks
@@ -1475,6 +1633,22 @@ export function Sidebar({
               ) : showImageSummary && activeImage ? (
                 <dl className="divide-y divide-slate-100 text-xs">
                   {imageSummaryRows.map((row) => (
+                    <div key={row.label} className="py-1.5 flex items-baseline justify-between gap-3">
+                      <dt className="text-slate-500 shrink-0">{row.label}</dt>
+                      <dd
+                        className={`text-slate-900 text-right truncate ${
+                          row.mono ? 'font-mono tabular-nums text-[11px]' : 'font-medium'
+                        }`}
+                        title={row.value}
+                      >
+                        {row.value}
+                      </dd>
+                    </div>
+                  ))}
+                </dl>
+              ) : showGenericSummary && activeGenericFile ? (
+                <dl className="divide-y divide-slate-100 text-xs">
+                  {genericSummaryRows.map((row) => (
                     <div key={row.label} className="py-1.5 flex items-baseline justify-between gap-3">
                       <dt className="text-slate-500 shrink-0">{row.label}</dt>
                       <dd

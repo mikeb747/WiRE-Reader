@@ -4,6 +4,7 @@ import type {
   LoadedRegistryFile,
   LoadedSample,
 } from '../components/Sidebar';
+import type { LoadedGenericFile } from './genericFiles';
 import type { LoadedImageFile } from './imageFiles';
 
 export interface ExplorerTreeInput {
@@ -12,6 +13,7 @@ export interface ExplorerTreeInput {
   calInfoFiles: readonly LoadedCalInfoFile[];
   calLinesFiles: readonly LoadedCalibrationLinesFile[];
   imageFiles: readonly LoadedImageFile[];
+  genericFiles?: readonly LoadedGenericFile[];
 }
 
 export interface ExplorerFolderNode {
@@ -29,9 +31,10 @@ export interface ExplorerFolderNode {
   calInfos: LoadedCalInfoFile[];
   calLines: LoadedCalibrationLinesFile[];
   images: LoadedImageFile[];
+  genericFiles: LoadedGenericFile[];
   /** True if this folder directly holds one or more files. */
   hasDirectFiles: boolean;
-  /** Folders that only contain subfolders start expanded; folders holding files start collapsed. */
+  /** Parent folders containing subfolders start expanded; leaf folders holding only files start collapsed. */
   defaultExpanded: boolean;
   /** Recursive counts across this folder and all descendant subfolders. */
   totalSamples: number;
@@ -40,6 +43,8 @@ export interface ExplorerFolderNode {
   totalCalInfos: number;
   totalCalLines: number;
   totalImages: number;
+  totalTextFiles: number;
+  totalOtherFiles: number;
   totalFileCount: number;
 }
 
@@ -49,6 +54,7 @@ export interface ExplorerTreeResult {
   ungroupedCalInfos: LoadedCalInfoFile[];
   ungroupedCalLines: LoadedCalibrationLinesFile[];
   ungroupedImages: LoadedImageFile[];
+  ungroupedGenericFiles: LoadedGenericFile[];
   rootFolders: ExplorerFolderNode[];
 }
 
@@ -82,6 +88,7 @@ interface MutableFolderNode {
   calInfos: LoadedCalInfoFile[];
   calLines: LoadedCalibrationLinesFile[];
   images: LoadedImageFile[];
+  genericFiles: LoadedGenericFile[];
 }
 
 function createMutableNode(name: string, fullPath: string, depth: number): MutableFolderNode {
@@ -95,6 +102,7 @@ function createMutableNode(name: string, fullPath: string, depth: number): Mutab
     calInfos: [],
     calLines: [],
     images: [],
+    genericFiles: [],
   };
 }
 
@@ -129,14 +137,23 @@ function finalizeFolderNode(mut: MutableFolderNode): ExplorerFolderNode {
     .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }))
     .map(finalizeFolderNode);
 
+  // Order text files before unparsed binary files, then alphabetically
+  const sortedGenericFiles = [...mut.genericFiles].sort((a, b) => {
+    if (a.kind !== b.kind) return a.kind === 'text' ? -1 : 1;
+    return a.fileName.localeCompare(b.fileName, undefined, { numeric: true, sensitivity: 'base' });
+  });
+
   const directFileCount =
     mut.samples.length +
     mut.registries.length +
     mut.calInfos.length +
     mut.calLines.length +
-    mut.images.length;
+    mut.images.length +
+    sortedGenericFiles.length;
   const hasDirectFiles = directFileCount > 0;
-  const defaultExpanded = !hasDirectFiles && subfolders.length > 0;
+  // Folders that contain subfolders start expanded so the directory hierarchy (and root files like CountryTarget.txt)
+  // are immediately visible, while leaf folders holding only files start collapsed.
+  const defaultExpanded = subfolders.length > 0;
 
   let totalSamples = mut.samples.length;
   let visibleSamples = mut.samples.filter((s) => s.visible).length;
@@ -144,6 +161,8 @@ function finalizeFolderNode(mut: MutableFolderNode): ExplorerFolderNode {
   let totalCalInfos = mut.calInfos.length;
   let totalCalLines = mut.calLines.length;
   let totalImages = mut.images.length;
+  let totalTextFiles = sortedGenericFiles.filter((f) => f.kind === 'text').length;
+  let totalOtherFiles = sortedGenericFiles.filter((f) => f.kind === 'unparsed').length;
 
   for (const child of subfolders) {
     totalSamples += child.totalSamples;
@@ -152,6 +171,8 @@ function finalizeFolderNode(mut: MutableFolderNode): ExplorerFolderNode {
     totalCalInfos += child.totalCalInfos;
     totalCalLines += child.totalCalLines;
     totalImages += child.totalImages;
+    totalTextFiles += child.totalTextFiles;
+    totalOtherFiles += child.totalOtherFiles;
   }
 
   return {
@@ -164,6 +185,7 @@ function finalizeFolderNode(mut: MutableFolderNode): ExplorerFolderNode {
     calInfos: mut.calInfos,
     calLines: mut.calLines,
     images: mut.images,
+    genericFiles: sortedGenericFiles,
     hasDirectFiles,
     defaultExpanded,
     totalSamples,
@@ -172,15 +194,23 @@ function finalizeFolderNode(mut: MutableFolderNode): ExplorerFolderNode {
     totalCalInfos,
     totalCalLines,
     totalImages,
+    totalTextFiles,
+    totalOtherFiles,
     totalFileCount:
-      totalSamples + totalRegistries + totalCalInfos + totalCalLines + totalImages,
+      totalSamples +
+      totalRegistries +
+      totalCalInfos +
+      totalCalLines +
+      totalImages +
+      totalTextFiles +
+      totalOtherFiles,
   };
 }
 
 /**
  * Convert flat Explorer file lists with slash-delimited `folderName` paths into a nested
  * hierarchical folder tree where each folder displays only its own single-segment name.
- * Folders containing only subfolders start expanded; folders holding files start collapsed.
+ * Parent folders containing subfolders start expanded; leaf folders holding files start collapsed.
  */
 export function buildExplorerTree(input: ExplorerTreeInput): ExplorerTreeResult {
   const ungroupedSamples: LoadedSample[] = [];
@@ -188,6 +218,7 @@ export function buildExplorerTree(input: ExplorerTreeInput): ExplorerTreeResult 
   const ungroupedCalInfos: LoadedCalInfoFile[] = [];
   const ungroupedCalLines: LoadedCalibrationLinesFile[] = [];
   const ungroupedImages: LoadedImageFile[] = [];
+  const ungroupedGenericFiles: LoadedGenericFile[] = [];
   const roots = new Map<string, MutableFolderNode>();
 
   for (const sample of input.samples) {
@@ -220,6 +251,12 @@ export function buildExplorerTree(input: ExplorerTreeInput): ExplorerTreeResult 
     else ungroupedImages.push(img);
   }
 
+  for (const gf of input.genericFiles ?? []) {
+    const node = gf.folderName ? ensureFolderNode(roots, gf.folderName) : null;
+    if (node) node.genericFiles.push(gf);
+    else ungroupedGenericFiles.push(gf);
+  }
+
   const rootFolders = Array.from(roots.values())
     .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }))
     .map(finalizeFolderNode);
@@ -230,6 +267,7 @@ export function buildExplorerTree(input: ExplorerTreeInput): ExplorerTreeResult 
     ungroupedCalInfos,
     ungroupedCalLines,
     ungroupedImages,
+    ungroupedGenericFiles,
     rootFolders,
   };
 }

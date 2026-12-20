@@ -93,7 +93,7 @@ describe('explorerTree', () => {
     assert.equal(internal.subfolders[0].defaultExpanded, false);
   });
 
-  it('starts folders that hold both direct files and subfolders collapsed', () => {
+  it('keeps parent folders with subfolders expanded even when they also hold direct files like CountryTarget.txt', () => {
     const tree = buildExplorerTree({
       samples: [
         fakeSample('rootFile', 'SystemA'),
@@ -103,12 +103,47 @@ describe('explorerTree', () => {
       calInfoFiles: [],
       calLinesFiles: [],
       imageFiles: [],
+      genericFiles: [
+        {
+          id: 'txt-1',
+          fileName: 'CountryTarget.txt',
+          folderName: 'SystemA',
+          sourceLabel: 'SystemA/CountryTarget.txt',
+          extension: 'TXT',
+          kind: 'text',
+          byteLength: 61,
+          textContent: 'https://renishawplc.sharepoint.com/sites/SPDID/EMEA/Germany\r\n',
+          lineCount: 1,
+          extractedUrls: ['https://renishawplc.sharepoint.com/sites/SPDID/EMEA/Germany'],
+        },
+        {
+          id: 'xlsm-1',
+          fileName: '532nm_2400_C.xlsm',
+          folderName: 'SystemA/Digital Test Sheets',
+          sourceLabel: 'SystemA/Digital Test Sheets/532nm_2400_C.xlsm',
+          extension: 'XLSM',
+          kind: 'unparsed',
+          byteLength: 102400,
+          textContent: null,
+          lineCount: 0,
+          extractedUrls: [],
+        },
+      ],
     });
 
     const sysA = tree.rootFolders[0];
     assert.equal(sysA.hasDirectFiles, true);
-    assert.equal(sysA.defaultExpanded, false);
+    assert.equal(sysA.defaultExpanded, true);
     assert.equal(sysA.totalSamples, 2);
+    assert.equal(sysA.totalTextFiles, 1);
+    assert.equal(sysA.totalOtherFiles, 1);
+    assert.equal(sysA.totalFileCount, 4);
+
+    // Leaf folder holding only an unparsed .xlsm starts collapsed
+    const testSheets = sysA.subfolders.find((f) => f.name === 'Digital Test Sheets');
+    assert.ok(testSheets);
+    assert.equal(testSheets.defaultExpanded, false);
+    assert.equal(testSheets.totalOtherFiles, 1);
   });
 
   it('respects explicit user expansion overrides and forceExpandAll', () => {

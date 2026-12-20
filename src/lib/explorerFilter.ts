@@ -4,9 +4,10 @@ import type {
   LoadedRegistryFile,
   LoadedSample,
 } from '../components/Sidebar';
+import type { LoadedGenericFile } from './genericFiles';
 import type { LoadedImageFile } from './imageFiles';
 
-export type ExplorerFileTypeFilter = 'all' | 'wdf' | 'reg' | 'cal' | 'lns' | 'img';
+export type ExplorerFileTypeFilter = 'all' | 'wdf' | 'reg' | 'cal' | 'lns' | 'img' | 'txt' | 'other';
 
 export interface ExplorerFilterCriteria {
   query: string;
@@ -20,6 +21,7 @@ export interface ExplorerFilterInput {
   calInfoFiles: readonly LoadedCalInfoFile[];
   calLinesFiles: readonly LoadedCalibrationLinesFile[];
   imageFiles?: readonly LoadedImageFile[];
+  genericFiles?: readonly LoadedGenericFile[];
 }
 
 export interface ExplorerFilterResult {
@@ -28,6 +30,7 @@ export interface ExplorerFilterResult {
   calInfoFiles: LoadedCalInfoFile[];
   calLinesFiles: LoadedCalibrationLinesFile[];
   imageFiles: LoadedImageFile[];
+  genericFiles: LoadedGenericFile[];
   totalMatched: number;
   isFilterActive: boolean;
 }
@@ -146,6 +149,13 @@ export function getImageLaserLabels(img: LoadedImageFile): string[] {
   return Array.from(labels);
 }
 
+export function getGenericFileLaserLabels(file: LoadedGenericFile): string[] {
+  const labels = new Set<string>();
+  for (const l of extractLaserLabelsFromText(file.fileName)) labels.add(l);
+  for (const l of extractLaserLabelsFromText(file.folderName)) labels.add(l);
+  return Array.from(labels);
+}
+
 function parseLaserSortOrder(label: string): number {
   const n = Number.parseFloat(label);
   return Number.isFinite(n) ? n : 99999;
@@ -171,6 +181,9 @@ export function collectAvailableExplorerLasers(input: ExplorerFilterInput): stri
   }
   for (const img of input.imageFiles ?? []) {
     for (const l of getImageLaserLabels(img)) set.add(l);
+  }
+  for (const gf of input.genericFiles ?? []) {
+    for (const l of getGenericFileLaserLabels(gf)) set.add(l);
   }
   return Array.from(set).sort((a, b) => parseLaserSortOrder(a) - parseLaserSortOrder(b));
 }
@@ -282,18 +295,40 @@ export function filterExplorerFiles(
         })
       : [];
 
+  const genericFiles =
+    fileType === 'all' || fileType === 'txt' || fileType === 'other'
+      ? (input.genericFiles ?? []).filter((gf) => {
+          if (fileType === 'txt' && gf.kind !== 'text') return false;
+          if (fileType === 'other' && gf.kind !== 'unparsed') return false;
+          const laserLabels = getGenericFileLaserLabels(gf);
+          if (isLaserFiltered && !laserLabels.includes(laser)) return false;
+          return matchesTextQuery(
+            [
+              gf.fileName,
+              gf.folderName,
+              gf.extension,
+              gf.textContent && gf.textContent.length <= 8192 ? gf.textContent : null,
+              ...laserLabels,
+            ],
+            normalizedQuery,
+          );
+        })
+      : [];
+
   return {
     samples,
     registryFiles,
     calInfoFiles,
     calLinesFiles,
     imageFiles,
+    genericFiles,
     totalMatched:
       samples.length +
       registryFiles.length +
       calInfoFiles.length +
       calLinesFiles.length +
-      imageFiles.length,
+      imageFiles.length +
+      genericFiles.length,
     isFilterActive,
   };
 }

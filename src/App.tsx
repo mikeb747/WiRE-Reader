@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { AlertCircle, FolderOpen, Loader2, Upload, X } from 'lucide-react';
 import { BlockMapView } from './components/BlockMapView';
 import { CalInfoScatterPlot } from './components/CalInfoScatterPlot';
+import { GenericFileView } from './components/GenericFileView';
 import { ImageView } from './components/ImageView';
 import { InstrumentView } from './components/InstrumentView';
 import { OfflineIndicator } from './components/PWAInstallButton';
@@ -13,6 +14,7 @@ import {
   type ExplorerSelectionKind,
   type LoadedCalInfoFile,
   type LoadedCalibrationLinesFile,
+  type LoadedGenericFile,
   type LoadedImageFile,
   type LoadedRegistryFile,
   type LoadedSample,
@@ -22,6 +24,12 @@ import { TopBar, type ActiveTab } from './components/TopBar';
 import { DEFAULT_SYSTEM_FILES } from 'virtual:aistudio-default-system';
 import { isFolderOrDescendant } from './lib/explorerTree';
 import { stripWdfExtension } from './lib/format';
+import {
+  MAX_INLINE_TEXT_PREVIEW_BYTES,
+  buildLoadedTextFile,
+  buildLoadedUnparsedFile,
+  isViewableTextFileName,
+} from './lib/genericFiles';
 import { detectSupportedImage, parseImageHeader } from './lib/imageFiles';
 import { findMostRecentRrgIds } from './lib/registryBackup';
 import {
@@ -67,6 +75,7 @@ interface IngestionProgress {
   calInfoCount: number;
   calLinesCount: number;
   imageCount: number;
+  otherFilesCount: number;
   skippedCount: number;
 }
 
@@ -275,10 +284,12 @@ export default function App() {
   const [calInfoFiles, setCalInfoFiles] = useState<LoadedCalInfoFile[]>([]);
   const [calLinesFiles, setCalLinesFiles] = useState<LoadedCalibrationLinesFile[]>([]);
   const [imageFiles, setImageFiles] = useState<LoadedImageFile[]>([]);
+  const [genericFiles, setGenericFiles] = useState<LoadedGenericFile[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [selectedRegistryId, setSelectedRegistryId] = useState<string | null>(null);
   const [selectedCalInfoId, setSelectedCalInfoId] = useState<string | null>(null);
   const [selectedImageId, setSelectedImageId] = useState<string | null>(null);
+  const [selectedGenericFileId, setSelectedGenericFileId] = useState<string | null>(null);
   const [reportRegistryOverrideId, setReportRegistryOverrideId] = useState<string | null>(null);
   const [explorerSelectionKind, setExplorerSelectionKind] = useState<ExplorerSelectionKind>('wdf');
   const [activeTab, setActiveTab] = useState<ActiveTab>('spectrum');
@@ -332,19 +343,32 @@ export default function App() {
       const loadedCalInfos: LoadedCalInfoFile[] = [];
       const loadedCalLines: LoadedCalibrationLinesFile[] = [];
       const loadedImages: LoadedImageFile[] = [];
+      const loadedGenericFiles: LoadedGenericFile[] = [];
       const createdUrls: string[] = [];
       const utf8Decoder = new TextDecoder('utf-8');
 
-      // Fetch files in parallel batches for snappy startup while preserving deterministic order
+      const shouldFetchOnStartup = (fileName: string): boolean =>
+        /\.(wdf|reg|rrg|lns|bmp|jpe?g)$/i.test(fileName) || isViewableTextFileName(fileName);
+
+      // Fetch parseable & text files in parallel batches; unparsed binaries (e.g. .xlsm)
+      // are listed immediately without downloading megabytes at startup.
       const fetchedBytes: Array<Uint8Array | null> = new Array(DEFAULT_SYSTEM_FILES.length).fill(null);
+      const fetchIndices: number[] = [];
+      for (let i = 0; i < DEFAULT_SYSTEM_FILES.length; i++) {
+        if (shouldFetchOnStartup(DEFAULT_SYSTEM_FILES[i].fileName)) {
+          fetchIndices.push(i);
+        }
+      }
+
       const CONCURRENCY = 6;
       let cursor = 0;
 
       async function worker() {
         while (!cancelled) {
-          const idx = cursor;
+          const listPos = cursor;
           cursor += 1;
-          if (idx >= DEFAULT_SYSTEM_FILES.length) break;
+          if (listPos >= fetchIndices.length) break;
+          const idx = fetchIndices[listPos];
           const entry = DEFAULT_SYSTEM_FILES[idx];
           try {
             const res = await fetch(entry.url);
@@ -358,14 +382,29 @@ export default function App() {
       }
 
       await Promise.all(
-        Array.from({ length: Math.min(CONCURRENCY, DEFAULT_SYSTEM_FILES.length) }, () => worker()),
+        Array.from({ length: Math.min(CONCURRENCY, fetchIndices.length) }, () => worker()),
       );
       if (cancelled) return;
 
       for (let i = 0; i < DEFAULT_SYSTEM_FILES.length; i++) {
         const entry = DEFAULT_SYSTEM_FILES[i];
         const bytes = fetchedBytes[i];
-        if (!bytes) continue;
+
+        if (!bytes) {
+          if (!shouldFetchOnStartup(entry.fileName)) {
+            loadedGenericFiles.push(
+              buildLoadedUnparsedFile({
+                id: `sys-other-${i}`,
+                fileName: entry.fileName,
+                folderName: entry.folderName || null,
+                sourceLabel: entry.relativePath,
+                byteLength: entry.byteLength,
+                downloadUrl: entry.url,
+              }),
+            );
+          }
+          continue;
+        }
 
         try {
           const isWdf = hasWdf1Magic(bytes);
@@ -444,6 +483,29 @@ export default function App() {
               bitDepth: imageInfo.bitDepth,
               objectUrl,
             });
+          } else if (isViewableTextFileName(entry.fileName)) {
+            loadedGenericFiles.push(
+              buildLoadedTextFile({
+                id: `sys-txt-${i}`,
+                fileName: entry.fileName,
+                folderName: entry.folderName || null,
+                sourceLabel: entry.relativePath,
+                bytes,
+                totalByteLength: entry.byteLength || bytes.byteLength,
+                downloadUrl: entry.url,
+              }),
+            );
+          } else {
+            loadedGenericFiles.push(
+              buildLoadedUnparsedFile({
+                id: `sys-other-${i}`,
+                fileName: entry.fileName,
+                folderName: entry.folderName || null,
+                sourceLabel: entry.relativePath,
+                byteLength: entry.byteLength || bytes.byteLength,
+                downloadUrl: entry.url,
+              }),
+            );
           }
         } catch (err) {
           console.error(`Failed to parse default system file ${entry.relativePath}:`, err);
@@ -482,6 +544,9 @@ export default function App() {
       if (loadedImages.length > 0) {
         setSelectedImageId(loadedImages[0].id);
       }
+      if (loadedGenericFiles.length > 0) {
+        setSelectedGenericFileId(loadedGenericFiles[0].id);
+      }
 
       nextColorIndexRef.current = loadedSamples.length;
       setSamples(loadedSamples);
@@ -489,6 +554,7 @@ export default function App() {
       setCalInfoFiles(loadedCalInfos);
       setCalLinesFiles(loadedCalLines);
       setImageFiles(loadedImages);
+      setGenericFiles(loadedGenericFiles);
       setIsLoadingSamples(false);
     }
 
@@ -510,6 +576,7 @@ export default function App() {
       const newlyLoadedCalInfos: LoadedCalInfoFile[] = [];
       const newlyLoadedCalLines: LoadedCalibrationLinesFile[] = [];
       const newlyLoadedImages: LoadedImageFile[] = [];
+      const newlyLoadedGenericFiles: LoadedGenericFile[] = [];
       const errors: string[] = [];
       let skippedCount = 0;
 
@@ -531,6 +598,7 @@ export default function App() {
         calInfoCount: 0,
         calLinesCount: 0,
         imageCount: 0,
+        otherFilesCount: 0,
         skippedCount: 0,
       });
       // Allow browser to paint the loading overlay immediately before heavy parsing begins
@@ -548,15 +616,17 @@ export default function App() {
             skippedCount += 1;
           } else {
             try {
+              const resolvedFolder = isDirectoryBatch ? folderName || 'Imported Folder' : null;
               let bytes: Uint8Array | null = null;
               let isWdf = false;
               let isReg = forceRegistryMode || isRegistryFileName(file.name);
               let isCalInfo = false;
               let isCalLines = false;
               let isImage = false;
+              let isTextFile = false;
 
-              // In folder batches, sniff only the first 512 bytes first so unrelated large files
-              // (PDFs, archives, logs) are skipped rapidly without reading full buffers.
+              // In folder batches, sniff only the first 512 bytes first so large unparsed binaries
+              // (e.g. .xlsm, .pdf, archives) are added to the Explorer immediately without reading full buffers.
               if (isDirectoryBatch && !isReg && !file.name.toLowerCase().endsWith('.wdf')) {
                 const headBuf = await file.slice(0, 512).arrayBuffer();
                 const headBytes = new Uint8Array(headBuf);
@@ -571,32 +641,91 @@ export default function App() {
                   !isCalInfo &&
                   !isCalLines &&
                   detectSupportedImage(headBytes, file.name) !== null;
-                if (!isWdf && !isReg && !isCalInfo && !isCalLines && !isImage) {
-                  skippedCount += 1;
-                } else {
+
+                if (isWdf || isReg || isCalInfo || isCalLines || isImage) {
                   bytes = new Uint8Array(await file.arrayBuffer());
+                } else if (isViewableTextFileName(file.name)) {
+                  const sliceLen = Math.min(file.size, MAX_INLINE_TEXT_PREVIEW_BYTES + 1);
+                  bytes = new Uint8Array(await file.slice(0, sliceLen).arrayBuffer());
+                  if (/\.txt$/i.test(file.name)) {
+                    const previewText = decodeCalInfoTextBytes(
+                      bytes.subarray(0, Math.min(bytes.byteLength, 4096)),
+                    );
+                    if (isGratingCalInfoText(previewText, file.name)) {
+                      isCalInfo = true;
+                      if (file.size > bytes.byteLength) {
+                        bytes = new Uint8Array(await file.arrayBuffer());
+                      }
+                    } else if (isCalibrationLinesText(utf8Decoder.decode(bytes), file.name)) {
+                      isCalLines = true;
+                      if (file.size > bytes.byteLength) {
+                        bytes = new Uint8Array(await file.arrayBuffer());
+                      }
+                    }
+                  }
+                  if (!isCalInfo && !isCalLines) {
+                    isTextFile = true;
+                  }
+                } else {
+                  newlyLoadedGenericFiles.push(
+                    buildLoadedUnparsedFile({
+                      id: `other-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+                      fileName: file.name,
+                      folderName: resolvedFolder,
+                      sourceLabel: displayPath,
+                      byteLength: file.size,
+                      downloadBlob: file,
+                    }),
+                  );
                 }
               } else {
-                // Always read raw binary bytes via file.arrayBuffer() so UTF-16LE/BE BOMs and WDF1 binaries stay intact
-                bytes = new Uint8Array(await file.arrayBuffer());
-                isWdf = hasWdf1Magic(bytes);
-                isReg = isReg || (!isWdf && hasRegistryHeaderSignature(bytes));
-                isCalInfo = !isWdf && !isReg && hasGratingCalInfoSignature(bytes, file.name);
-                if (!isWdf && !isReg && !isCalInfo && /\.txt$/i.test(file.name)) {
-                  const previewText = decodeCalInfoTextBytes(
-                    bytes.subarray(0, Math.min(bytes.byteLength, 4096)),
-                  );
-                  isCalInfo = isGratingCalInfoText(previewText, file.name);
-                }
-                if (!isWdf && !isReg && !isCalInfo) {
-                  isCalLines = hasCalibrationLinesSignature(bytes, file.name);
-                  if (!isCalLines && /\.(lns|txt)$/i.test(file.name)) {
-                    const fullPreview = utf8Decoder.decode(bytes);
-                    isCalLines = isCalibrationLinesText(fullPreview, file.name);
+                // For direct file picks / drops, sniff first 512 bytes if not a known binary/text type
+                const isKnownParseExt =
+                  /\.(wdf|reg|rrg|lns|bmp|jpe?g)$/i.test(file.name) ||
+                  isViewableTextFileName(file.name);
+                if (!isKnownParseExt && !forceRegistryMode && file.size > MAX_INLINE_TEXT_PREVIEW_BYTES) {
+                  const headBytes = new Uint8Array(await file.slice(0, 512).arrayBuffer());
+                  isWdf = hasWdf1Magic(headBytes);
+                  isReg = !isWdf && hasRegistryHeaderSignature(headBytes);
+                  isImage = !isWdf && !isReg && detectSupportedImage(headBytes, file.name) !== null;
+                  if (isWdf || isReg || isImage) {
+                    bytes = new Uint8Array(await file.arrayBuffer());
+                  } else {
+                    newlyLoadedGenericFiles.push(
+                      buildLoadedUnparsedFile({
+                        id: `other-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+                        fileName: file.name,
+                        folderName: resolvedFolder,
+                        sourceLabel: displayPath,
+                        byteLength: file.size,
+                        downloadBlob: file,
+                      }),
+                    );
                   }
-                }
-                if (!isWdf && !isReg && !isCalInfo && !isCalLines) {
-                  isImage = detectSupportedImage(bytes, file.name) !== null;
+                } else {
+                  bytes = new Uint8Array(await file.arrayBuffer());
+                  isWdf = hasWdf1Magic(bytes);
+                  isReg = isReg || (!isWdf && hasRegistryHeaderSignature(bytes));
+                  isCalInfo = !isWdf && !isReg && hasGratingCalInfoSignature(bytes, file.name);
+                  if (!isWdf && !isReg && !isCalInfo && /\.txt$/i.test(file.name)) {
+                    const previewText = decodeCalInfoTextBytes(
+                      bytes.subarray(0, Math.min(bytes.byteLength, 4096)),
+                    );
+                    isCalInfo = isGratingCalInfoText(previewText, file.name);
+                  }
+                  if (!isWdf && !isReg && !isCalInfo) {
+                    isCalLines = hasCalibrationLinesSignature(bytes, file.name);
+                    if (!isCalLines && /\.(lns|txt)$/i.test(file.name)) {
+                      const fullPreview = utf8Decoder.decode(bytes);
+                      isCalLines = isCalibrationLinesText(fullPreview, file.name);
+                    }
+                  }
+                  if (!isWdf && !isReg && !isCalInfo && !isCalLines) {
+                    isImage = detectSupportedImage(bytes, file.name) !== null;
+                  }
+                  if (!isWdf && !isReg && !isCalInfo && !isCalLines && !isImage) {
+                    isTextFile = isViewableTextFileName(file.name);
+                  }
                 }
               }
 
@@ -607,9 +736,6 @@ export default function App() {
                     const blob = new Blob([file], { type: headerInfo.mimeType });
                     const objectUrl = URL.createObjectURL(blob);
                     activeImageUrlsRef.current.add(objectUrl);
-                    const resolvedFolder = isDirectoryBatch
-                      ? folderName || 'Imported Folder'
-                      : null;
                     newlyLoadedImages.push({
                       id: `img-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
                       fileName: file.name,
@@ -624,14 +750,20 @@ export default function App() {
                       objectUrl,
                     });
                   } else {
-                    skippedCount += 1;
+                    newlyLoadedGenericFiles.push(
+                      buildLoadedUnparsedFile({
+                        id: `other-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+                        fileName: file.name,
+                        folderName: resolvedFolder,
+                        sourceLabel: displayPath,
+                        byteLength: file.size,
+                        downloadBlob: file,
+                      }),
+                    );
                   }
                 } else if (isCalInfo && !isWdf && !isReg) {
                   const text = decodeCalInfoTextBytes(bytes);
                   const calInfo = parseGratingCalInfo(text, file.name);
-                  const resolvedFolder = isDirectoryBatch
-                    ? folderName || 'Imported Folder'
-                    : null;
                   newlyLoadedCalInfos.push({
                     id: `cal-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
                     fileName: file.name,
@@ -642,9 +774,6 @@ export default function App() {
                 } else if (isCalLines && !isWdf && !isReg) {
                   const text = utf8Decoder.decode(bytes);
                   const linesFile = parseCalibrationLines(text, file.name);
-                  const resolvedFolder = isDirectoryBatch
-                    ? folderName || 'Imported Folder'
-                    : null;
                   newlyLoadedCalLines.push({
                     id: `lns-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
                     fileName: file.name,
@@ -654,9 +783,6 @@ export default function App() {
                   });
                 } else if (isReg && !isWdf) {
                   const { parsed, summary } = parseRegistryBytes(bytes, file.name);
-                  const resolvedFolder = isDirectoryBatch
-                    ? folderName || 'Imported Folder'
-                    : null;
                   newlyLoadedRegistries.push({
                     id: `reg-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
                     fileName: file.name,
@@ -666,16 +792,35 @@ export default function App() {
                     parsed,
                     summary,
                   });
-                } else if (isDirectoryBatch && !isWdf) {
+                } else if (isTextFile && !isWdf) {
+                  newlyLoadedGenericFiles.push(
+                    buildLoadedTextFile({
+                      id: `txt-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+                      fileName: file.name,
+                      folderName: resolvedFolder,
+                      sourceLabel: displayPath,
+                      bytes,
+                      totalByteLength: file.size,
+                      downloadBlob: file,
+                    }),
+                  );
+                } else if (!isWdf) {
                   if (file.name.toLowerCase().endsWith('.wdf')) {
                     errors.push(`${stripWdfExtension(file.name)}: Invalid WDF1 header signature`);
+                  } else {
+                    newlyLoadedGenericFiles.push(
+                      buildLoadedUnparsedFile({
+                        id: `other-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+                        fileName: file.name,
+                        folderName: resolvedFolder,
+                        sourceLabel: displayPath,
+                        byteLength: file.size,
+                        downloadBlob: file,
+                      }),
+                    );
                   }
-                  skippedCount += 1;
                 } else {
                   const wdf = parseWdf(bytes);
-                  const resolvedFolder = isDirectoryBatch
-                    ? folderName || 'Imported Folder'
-                    : null;
 
                   newlyLoaded.push({
                     id: `upload-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
@@ -709,6 +854,7 @@ export default function App() {
               calInfoCount: newlyLoadedCalInfos.length,
               calLinesCount: newlyLoadedCalLines.length,
               imageCount: newlyLoadedImages.length,
+              otherFilesCount: newlyLoadedGenericFiles.length,
               skippedCount,
             });
             await yieldToPaint();
@@ -726,6 +872,7 @@ export default function App() {
           calInfoCount: newlyLoadedCalInfos.length,
           calLinesCount: newlyLoadedCalLines.length,
           imageCount: newlyLoadedImages.length,
+          otherFilesCount: newlyLoadedGenericFiles.length,
           skippedCount,
         });
 
@@ -821,18 +968,41 @@ export default function App() {
           }
         }
 
+        if (newlyLoadedGenericFiles.length > 0) {
+          setGenericFiles((prev) =>
+            isDirectoryBatch
+              ? [...prev, ...newlyLoadedGenericFiles]
+              : [...newlyLoadedGenericFiles, ...prev],
+          );
+          setSelectedGenericFileId((prevSelected) =>
+            !isDirectoryBatch || !prevSelected ? newlyLoadedGenericFiles[0].id : prevSelected,
+          );
+          if (
+            !isDirectoryBatch &&
+            newlyLoaded.length === 0 &&
+            newlyLoadedRegistries.length === 0 &&
+            newlyLoadedCalInfos.length === 0 &&
+            newlyLoadedCalLines.length === 0 &&
+            newlyLoadedImages.length === 0
+          ) {
+            setSelectedGenericFileId(newlyLoadedGenericFiles[0].id);
+            setExplorerSelectionKind('generic');
+            setActiveTab('spectrum');
+            setIsFullscreen(false);
+          }
+        }
+
         if (
           newlyLoaded.length === 0 &&
           newlyLoadedRegistries.length === 0 &&
           newlyLoadedCalInfos.length === 0 &&
           newlyLoadedCalLines.length === 0 &&
           newlyLoadedImages.length === 0 &&
+          newlyLoadedGenericFiles.length === 0 &&
           isDirectoryBatch &&
           errors.length === 0
         ) {
-          setErrorMessage(
-            'No valid Renishaw .wdf spectra, CalInfo (.txt), .lns line lists, registry (.reg, .rrg), or .bmp / .jpg image files were found in the selected folder.',
-          );
+          setErrorMessage('No files were found in the selected folder.');
         }
 
         if (errors.length > 0) {
@@ -856,6 +1026,8 @@ export default function App() {
     calInfoFiles.find((c) => c.id === selectedCalInfoId) ?? calInfoFiles[0] ?? null;
   const activeImageFile =
     imageFiles.find((img) => img.id === selectedImageId) ?? imageFiles[0] ?? null;
+  const activeGenericFile =
+    genericFiles.find((gf) => gf.id === selectedGenericFileId) ?? genericFiles[0] ?? null;
 
   // Automatically synthesize CalInfo when a GratingCalData WDF is loaded without a matching uploaded CalInfo.txt
   useEffect(() => {
@@ -1103,6 +1275,14 @@ export default function App() {
     setErrorMessage(null);
   };
 
+  const handleSelectGenericFile = (id: string) => {
+    setSelectedGenericFileId(id);
+    setExplorerSelectionKind('generic');
+    setActiveTab('spectrum');
+    setIsFullscreen(false);
+    setErrorMessage(null);
+  };
+
   const handleImageDimensionsResolved = useCallback(
     (id: string, width: number, height: number) => {
       setImageFiles((prev) =>
@@ -1221,6 +1401,21 @@ export default function App() {
     });
   };
 
+  const handleUnloadGenericFile = (id: string) => {
+    setGenericFiles((prev) => {
+      const remaining = prev.filter((gf) => gf.id !== id);
+      if (selectedGenericFileId === id) {
+        setSelectedGenericFileId(remaining[0]?.id ?? null);
+      }
+      if (remaining.length === 0 && explorerSelectionKind === 'generic') {
+        setExplorerSelectionKind(
+          samples.length > 0 ? 'wdf' : imageFiles.length > 0 ? 'image' : 'wdf',
+        );
+      }
+      return remaining;
+    });
+  };
+
   const handleSetSamplesVisible = (ids: string[], visible: boolean) => {
     if (ids.length === 0) return;
     const idSet = new Set(ids);
@@ -1277,6 +1472,16 @@ export default function App() {
       }
       return remaining;
     });
+    setGenericFiles((prev) => {
+      const remaining = prev.filter((gf) => !isFolderOrDescendant(gf.folderName, folderPath));
+      if (selectedGenericFileId && !remaining.some((gf) => gf.id === selectedGenericFileId)) {
+        setSelectedGenericFileId(remaining[0]?.id ?? null);
+      }
+      if (remaining.length === 0 && explorerSelectionKind === 'generic') {
+        setExplorerSelectionKind('wdf');
+      }
+      return remaining;
+    });
   };
 
   const handleSetAllVisible = (visible: boolean) => {
@@ -1327,7 +1532,14 @@ export default function App() {
   const showImageMain =
     effectiveTab === 'spectrum' &&
     Boolean(activeImageFile) &&
-    (explorerSelectionKind === 'image' || (!activeSample && !activeCalInfoFile));
+    (explorerSelectionKind === 'image' ||
+      (!activeSample && !activeCalInfoFile && explorerSelectionKind !== 'generic'));
+
+  const showGenericMain =
+    effectiveTab === 'spectrum' &&
+    Boolean(activeGenericFile) &&
+    (explorerSelectionKind === 'generic' ||
+      (!activeSample && !activeCalInfoFile && !activeImageFile));
 
   const showChartFullscreen =
     isFullscreen && effectiveTab === 'spectrum' && (Boolean(activeSample) || showImageMain);
@@ -1379,6 +1591,7 @@ export default function App() {
           calInfoCount: 0,
           calLinesCount: 0,
           imageCount: 0,
+          otherFilesCount: 0,
           skippedCount: 0,
         });
         void (async () => {
@@ -1518,15 +1731,18 @@ export default function App() {
             calInfoFiles={calInfoFiles}
             calLinesFiles={calLinesFiles}
             imageFiles={imageFiles}
+            genericFiles={genericFiles}
             selectedId={activeSample?.id ?? null}
             selectedRegistryId={activeRegistryFile?.id ?? null}
             selectedCalInfoId={activeCalInfoFile?.id ?? null}
             selectedImageId={activeImageFile?.id ?? null}
+            selectedGenericFileId={activeGenericFile?.id ?? null}
             activeSelectionKind={explorerSelectionKind}
             onSelectSample={handleSelectSample}
             onSelectRegistryFile={handleSelectRegistryFile}
             onSelectCalInfoFile={handleSelectCalInfoFile}
             onSelectImageFile={handleSelectImageFile}
+            onSelectGenericFile={handleSelectGenericFile}
             onToggleSampleVisible={handleToggleSampleVisible}
             onToggleFolderVisible={handleToggleFolderVisible}
             onSetSamplesVisible={handleSetSamplesVisible}
@@ -1536,6 +1752,7 @@ export default function App() {
             onUnloadCalInfoFile={handleUnloadCalInfoFile}
             onUnloadCalLinesFile={handleUnloadCalLinesFile}
             onUnloadImageFile={handleUnloadImageFile}
+            onUnloadGenericFile={handleUnloadGenericFile}
             onUnloadFolder={handleUnloadFolder}
             onSetAllVisible={handleSetAllVisible}
             onChangeSampleColor={handleChangeSampleColor}
@@ -1547,7 +1764,7 @@ export default function App() {
 
         <main
           className={`flex-1 min-w-0 bg-slate-50 ${
-            showChartFullscreen || showImageMain
+            showChartFullscreen || showImageMain || showGenericMain
               ? 'flex flex-col overflow-hidden'
               : 'lg:overflow-y-auto'
           }`}
@@ -1599,6 +1816,22 @@ export default function App() {
                 }
                 isFullscreen={showChartFullscreen}
                 onToggleFullscreen={() => setIsFullscreen((prev) => !prev)}
+              />
+            </div>
+          ) : showGenericMain && activeGenericFile ? (
+            <div className="flex-1 min-h-0 flex flex-col p-3">
+              <GenericFileView
+                file={activeGenericFile}
+                allTextFiles={genericFiles.filter((gf) => gf.kind === 'text')}
+                onSelectFile={handleSelectGenericFile}
+                onBackToSpectrum={
+                  activeSample
+                    ? () => {
+                        setIsFullscreen(false);
+                        setExplorerSelectionKind('wdf');
+                      }
+                    : undefined
+                }
               />
             </div>
           ) : effectiveTab === 'spectrum' &&
@@ -1834,9 +2067,17 @@ export default function App() {
                       </span>
                     </span>
                   )}
+                  {ingestionProgress.otherFilesCount > 0 && (
+                    <span>
+                      Other files:{' '}
+                      <span className="font-semibold text-slate-800">
+                        {ingestionProgress.otherFilesCount}
+                      </span>
+                    </span>
+                  )}
                   {ingestionProgress.skippedCount > 0 && (
                     <span>
-                      Other skipped:{' '}
+                      Hidden skipped:{' '}
                       <span className="font-semibold text-slate-700">
                         {ingestionProgress.skippedCount}
                       </span>
