@@ -23,7 +23,7 @@ import { SpectrumView, type BaselineStrength, type SmoothStrength } from './comp
 import { TopBar, type ActiveTab } from './components/TopBar';
 import { DEFAULT_SYSTEM_FILES } from 'virtual:aistudio-default-system';
 import { isFolderOrDescendant } from './lib/explorerTree';
-import { stripWdfExtension } from './lib/format';
+import { findLightSealPair, stripWdfExtension } from './lib/format';
 import {
   MAX_INLINE_TEXT_PREVIEW_BYTES,
   buildLoadedTextFile,
@@ -31,7 +31,7 @@ import {
   isViewableTextFileName,
 } from './lib/genericFiles';
 import { detectSupportedImage, parseImageHeader } from './lib/imageFiles';
-import { findMostRecentRrgIds } from './lib/registryBackup';
+import { findMostRecentRrgIds, parseRrgBackupMeta } from './lib/registryBackup';
 import {
   buildCalInfoFromWdf,
   decodeCalInfoTextBytes,
@@ -298,6 +298,7 @@ export default function App() {
   const [baselineStrength, setBaselineStrength] = useState<BaselineStrength>('auto');
   const [smoothEnabled, setSmoothEnabled] = useState(false);
   const [smoothStrength, setSmoothStrength] = useState<SmoothStrength>('auto');
+  const [unnormalizedOverlayKey, setUnnormalizedOverlayKey] = useState(0);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [isLoadingSamples, setIsLoadingSamples] = useState(!IS_PWA_BUILD);
@@ -439,6 +440,14 @@ export default function App() {
             });
           } else if (isReg) {
             const { parsed, summary } = parseRegistryBytes(bytes, entry.fileName);
+            const rrgMeta = parseRrgBackupMeta(entry.fileName);
+            const demoLastModified = rrgMeta
+              ? new Date(
+                  Number(rrgMeta.dateFormatted.slice(0, 4)),
+                  Number(rrgMeta.dateFormatted.slice(5, 7)) - 1,
+                  Number(rrgMeta.dateFormatted.slice(8, 10)),
+                ).getTime()
+              : entry.lastModified;
             loadedRegs.push({
               id: `sys-reg-${i}`,
               fileName: entry.fileName,
@@ -447,6 +456,8 @@ export default function App() {
               bytes,
               parsed,
               summary,
+              lastModified: demoLastModified,
+              lastModifiedHasTime: !rrgMeta && Number.isFinite(entry.lastModified) && entry.lastModified > 0,
             });
           } else if (isCalInfo) {
             const calInfo = parseGratingCalInfo(decodeCalInfoTextBytes(bytes), entry.fileName);
@@ -783,6 +794,10 @@ export default function App() {
                   });
                 } else if (isReg && !isWdf) {
                   const { parsed, summary } = parseRegistryBytes(bytes, file.name);
+                  const hasValidMtime =
+                    typeof file.lastModified === 'number' &&
+                    Number.isFinite(file.lastModified) &&
+                    file.lastModified > 0;
                   newlyLoadedRegistries.push({
                     id: `reg-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
                     fileName: file.name,
@@ -791,6 +806,8 @@ export default function App() {
                     bytes,
                     parsed,
                     summary,
+                    lastModified: hasValidMtime ? file.lastModified : null,
+                    lastModifiedHasTime: hasValidMtime,
                   });
                 } else if (isTextFile && !isWdf) {
                   newlyLoadedGenericFiles.push(
@@ -1233,13 +1250,34 @@ export default function App() {
   const handleSelectSample = (id: string) => {
     setSelectedId(id);
     setExplorerSelectionKind('wdf');
-    setSamples((prev) => {
-      const visibleList = prev.filter((s) => s.visible);
-      if (visibleList.length <= 1) {
-        return prev.map((s) => ({ ...s, visible: s.id === id }));
+    const clickedSample = samples.find((s) => s.id === id) ?? null;
+    const lightSealPair = clickedSample ? findLightSealPair(clickedSample, samples) : null;
+    if (lightSealPair && clickedSample) {
+      const pairAlreadyVisible = clickedSample.visible && lightSealPair.visible;
+      if (!pairAlreadyVisible) {
+        setUnnormalizedOverlayKey((prev) => prev + 1);
       }
-      return prev.map((s) => (s.id === id ? { ...s, visible: true } : s));
-    });
+      setSamples((prev) => {
+        const visibleList = prev.filter((s) => s.visible);
+        if (visibleList.length <= 1) {
+          return prev.map((s) => ({
+            ...s,
+            visible: s.id === id || s.id === lightSealPair.id,
+          }));
+        }
+        return prev.map((s) =>
+          s.id === id || s.id === lightSealPair.id ? { ...s, visible: true } : s,
+        );
+      });
+    } else {
+      setSamples((prev) => {
+        const visibleList = prev.filter((s) => s.visible);
+        if (visibleList.length <= 1) {
+          return prev.map((s) => ({ ...s, visible: s.id === id }));
+        }
+        return prev.map((s) => (s.id === id ? { ...s, visible: true } : s));
+      });
+    }
     if (activeTab === 'registry' || activeTab === 'report') {
       setActiveTab('spectrum');
     }
@@ -1300,27 +1338,6 @@ export default function App() {
     setSamples((prev) =>
       prev.map((s) => (s.id === id ? { ...s, visible: !s.visible } : s)),
     );
-  };
-
-  const handleToggleFolderVisible = (folderPath: string) => {
-    let firstInFolderId: string | null = null;
-    let turningOn = false;
-
-    setSamples((prev) => {
-      const folderItems = prev.filter((s) => isFolderOrDescendant(s.folderName, folderPath));
-      if (folderItems.length === 0) return prev;
-      firstInFolderId = folderItems[0].id;
-      const allVisible = folderItems.every((s) => s.visible);
-      turningOn = !allVisible;
-      return prev.map((s) =>
-        isFolderOrDescendant(s.folderName, folderPath) ? { ...s, visible: turningOn } : s,
-      );
-    });
-
-    if (turningOn && firstInFolderId) {
-      setSelectedId(firstInFolderId);
-      setExplorerSelectionKind('wdf');
-    }
   };
 
   const handleUnloadSample = (id: string) => {
@@ -1744,7 +1761,6 @@ export default function App() {
             onSelectImageFile={handleSelectImageFile}
             onSelectGenericFile={handleSelectGenericFile}
             onToggleSampleVisible={handleToggleSampleVisible}
-            onToggleFolderVisible={handleToggleFolderVisible}
             onSetSamplesVisible={handleSetSamplesVisible}
             onUnloadSample={handleUnloadSample}
             onUnloadSamples={handleUnloadSamples}
@@ -1954,6 +1970,7 @@ export default function App() {
               onSetAllVisible={handleSetAllVisible}
               onChangeSampleColor={handleChangeSampleColor}
               onCreateDerivedSample={handleCreateDerivedSample}
+              unnormalizedOverlayKey={unnormalizedOverlayKey}
               isFullscreen={showChartFullscreen}
               onToggleFullscreen={() => setIsFullscreen((prev) => !prev)}
             />

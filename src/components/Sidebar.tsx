@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import { useEffect, useMemo, useState, type CSSProperties } from 'react';
 import {
   ChevronDown,
   ChevronRight,
@@ -34,7 +34,11 @@ import {
 import { stripWdfExtension } from '../lib/format';
 import { formatGenericByteSize, type LoadedGenericFile } from '../lib/genericFiles';
 import { formatImageByteSize, type LoadedImageFile } from '../lib/imageFiles';
-import { findMostRecentRrgIds } from '../lib/registryBackup';
+import {
+  findMostRecentRrgIds,
+  formatRrgModifiedDate,
+  isRrgFileName,
+} from '../lib/registryBackup';
 import type { BuiltCalInfoMethod, CalibrationLinesFile, GratingCalInfo, WdfFile } from '../lib/wdf';
 import type { ParsedRegistry, RegistryAnalysisSummary } from '../registry';
 import { TRACE_COLOR_PALETTE, TraceColorPicker } from './TraceColorPicker';
@@ -60,6 +64,10 @@ export interface LoadedRegistryFile {
   bytes: Uint8Array;
   parsed: ParsedRegistry;
   summary: RegistryAnalysisSummary;
+  /** File modified timestamp in Unix epoch ms (from File.lastModified or system manifest). */
+  lastModified?: number | null;
+  /** True when `lastModified` includes real clock time (user-selected files); false for date-only fallback. */
+  lastModifiedHasTime?: boolean;
 }
 
 export interface LoadedCalInfoFile {
@@ -102,7 +110,6 @@ interface SidebarProps {
   onSelectImageFile?: (id: string) => void;
   onSelectGenericFile?: (id: string) => void;
   onToggleSampleVisible: (id: string) => void;
-  onToggleFolderVisible: (folderName: string) => void;
   onSetSamplesVisible: (ids: string[], visible: boolean) => void;
   onUnloadSample: (id: string) => void;
   onUnloadSamples: (ids: string[]) => void;
@@ -155,36 +162,6 @@ function formatCalibrationStateLabel(state: RegistryAnalysisSummary['calibration
   }
 }
 
-interface FolderCheckboxProps {
-  checked: boolean;
-  indeterminate: boolean;
-  folderName: string;
-  onChange: () => void;
-}
-
-function FolderCheckbox({ checked, indeterminate, folderName, onChange }: FolderCheckboxProps) {
-  const ref = useRef<HTMLInputElement | null>(null);
-
-  useEffect(() => {
-    if (ref.current) {
-      ref.current.indeterminate = indeterminate;
-    }
-  }, [indeterminate]);
-
-  return (
-    <input
-      ref={ref}
-      type="checkbox"
-      checked={checked}
-      aria-label={`Show all files in folder ${folderName}`}
-      title={`Tick to show or hide all spectra in ${folderName}`}
-      onClick={(e) => e.stopPropagation()}
-      onChange={onChange}
-      className="rounded border-slate-300 text-blue-600 focus:ring-blue-500 cursor-pointer shrink-0"
-    />
-  );
-}
-
 export function Sidebar({
   samples,
   registryFiles,
@@ -204,7 +181,6 @@ export function Sidebar({
   onSelectImageFile,
   onSelectGenericFile,
   onToggleSampleVisible,
-  onToggleFolderVisible,
   onSetSamplesVisible,
   onUnloadSample,
   onUnloadSamples,
@@ -747,11 +723,15 @@ export function Sidebar({
     const isSelected = activeSelectionKind === 'registry' && reg.id === selectedRegistryId;
     const extMatch = reg.fileName.match(/\.(reg|rrg)$/i);
     const extLabel = extMatch ? extMatch[1].toUpperCase() : 'REG';
+    const isRrg = isRrgFileName(reg.fileName);
     const mostRecentInfo = mostRecentRrgMap.get(reg.id) ?? null;
     const isMostRecentRrg = mostRecentInfo !== null;
+    const modifiedDateLabel = isRrg ? formatRrgModifiedDate(reg) : null;
     const rowTitle = mostRecentInfo
-      ? `${reg.fileName} — Most recent ${mostRecentInfo.kind === 'other' ? 'registry' : mostRecentInfo.kind} backup (${mostRecentInfo.dateFormatted})`
-      : reg.fileName;
+      ? `${reg.fileName} — Most recent ${mostRecentInfo.kind === 'other' ? 'registry' : mostRecentInfo.kind} backup (${modifiedDateLabel ?? mostRecentInfo.dateFormatted})`
+      : modifiedDateLabel
+        ? `${reg.fileName} — Modified ${modifiedDateLabel}`
+        : reg.fileName;
 
     return (
       <div
@@ -820,6 +800,26 @@ export function Sidebar({
             </button>
           </div>
         </div>
+
+        {isRrg && (modifiedDateLabel || isMostRecentRrg) && (
+          <div
+            data-testid="rrg-modified-line"
+            className="pl-[22px] mt-0.5 text-[11px] leading-4 font-mono tabular-nums text-slate-600 truncate"
+          >
+            {modifiedDateLabel}
+            {isMostRecentRrg && (
+              <span
+                className={
+                  modifiedDateLabel
+                    ? 'ml-1 font-medium text-slate-700'
+                    : 'font-medium text-slate-700'
+                }
+              >
+                (Latest)
+              </span>
+            )}
+          </div>
+        )}
       </div>
     );
   };
@@ -1123,27 +1123,32 @@ export function Sidebar({
       expandedFolders,
       filteredExplorer.isFilterActive,
     );
-    const allInFolderVisible = node.totalSamples > 0 && node.visibleSamples === node.totalSamples;
-    const someInFolderVisible = node.visibleSamples > 0 && !allInFolderVisible;
+
+    const directSampleCount = node.samples.length;
+    const directVisibleSampleCount = node.samples.filter((s) => s.visible).length;
+    const directRegistryCount = node.registries.length;
+    const directCalInfoCount = node.calInfos.length;
+    const directCalLinesCount = node.calLines.length;
+    const directImageCount = node.images.length;
+    const directTextFileCount = node.genericFiles.filter((f) => f.kind === 'text').length;
+    const directOtherFileCount = node.genericFiles.filter((f) => f.kind === 'unparsed').length;
 
     const countParts: string[] = [];
-    if (node.totalSamples > 0) countParts.push(`${node.visibleSamples}/${node.totalSamples}`);
-    if (node.totalRegistries > 0) countParts.push(`${node.totalRegistries} reg`);
-    if (node.totalCalInfos > 0) countParts.push(`${node.totalCalInfos} cal`);
-    if (node.totalCalLines > 0) countParts.push(`${node.totalCalLines} lns`);
-    if (node.totalImages > 0) countParts.push(`${node.totalImages} img`);
-    if (node.totalTextFiles > 0) countParts.push(`${node.totalTextFiles} txt`);
-    if (node.totalOtherFiles > 0) {
+    if (directSampleCount > 0) countParts.push(`${directVisibleSampleCount}/${directSampleCount}`);
+    if (directRegistryCount > 0) countParts.push(`${directRegistryCount} reg`);
+    if (directCalInfoCount > 0) countParts.push(`${directCalInfoCount} cal`);
+    if (directCalLinesCount > 0) countParts.push(`${directCalLinesCount} lns`);
+    if (directImageCount > 0) countParts.push(`${directImageCount} img`);
+    if (directTextFileCount > 0) countParts.push(`${directTextFileCount} txt`);
+    if (directOtherFileCount > 0) {
       countParts.push(
-        node.totalOtherFiles === 1 ? '1 file' : `${node.totalOtherFiles} files`,
+        directOtherFileCount === 1 ? '1 file' : `${directOtherFileCount} files`,
       );
     }
 
     const fullCountSummary = countParts.join(' · ');
     const compactCountLabel =
-      node.subfolders.length > 0 && countParts.length > 1
-        ? `${node.totalFileCount}`
-        : fullCountSummary;
+      countParts.length > 2 ? `${node.directFileCount} files` : fullCountSummary;
 
     return (
       <div
@@ -1178,15 +1183,6 @@ export function Sidebar({
               )}
             </span>
 
-            {node.totalSamples > 0 && (
-              <FolderCheckbox
-                checked={allInFolderVisible}
-                indeterminate={someInFolderVisible}
-                folderName={node.name}
-                onChange={() => onToggleFolderVisible(node.fullPath)}
-              />
-            )}
-
             {isExpanded ? (
               <FolderOpen className="w-3.5 h-3.5 text-blue-600 shrink-0" aria-hidden="true" />
             ) : (
@@ -1204,12 +1200,15 @@ export function Sidebar({
           </div>
 
           <div className="flex items-center gap-1 shrink-0">
-            <span
-              className="text-[10px] font-mono tabular-nums text-slate-500 whitespace-nowrap"
-              title={fullCountSummary}
-            >
-              {compactCountLabel}
-            </span>
+            {node.directFileCount > 0 && (
+              <span
+                data-testid="folder-direct-count"
+                className="text-[10px] font-mono tabular-nums text-slate-500 whitespace-nowrap"
+                title={fullCountSummary}
+              >
+                {compactCountLabel}
+              </span>
+            )}
             <button
               type="button"
               onClick={(e) => {

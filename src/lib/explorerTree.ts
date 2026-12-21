@@ -6,6 +6,7 @@ import type {
 } from '../components/Sidebar';
 import type { LoadedGenericFile } from './genericFiles';
 import type { LoadedImageFile } from './imageFiles';
+import { sortRegistryFilesForExplorer } from './registryBackup';
 
 export interface ExplorerTreeInput {
   samples: readonly LoadedSample[];
@@ -32,6 +33,8 @@ export interface ExplorerFolderNode {
   calLines: LoadedCalibrationLinesFile[];
   images: LoadedImageFile[];
   genericFiles: LoadedGenericFile[];
+  /** Number of files living directly inside this folder (excluding subfolders). */
+  directFileCount: number;
   /** True if this folder directly holds one or more files. */
   hasDirectFiles: boolean;
   /** Parent folders containing subfolders start expanded; leaf folders holding only files start collapsed. */
@@ -137,6 +140,8 @@ function finalizeFolderNode(mut: MutableFolderNode): ExplorerFolderNode {
     .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }))
     .map(finalizeFolderNode);
 
+  const sortedRegistries = sortRegistryFilesForExplorer(mut.registries);
+
   // Order text files before unparsed binary files, then alphabetically
   const sortedGenericFiles = [...mut.genericFiles].sort((a, b) => {
     if (a.kind !== b.kind) return a.kind === 'text' ? -1 : 1;
@@ -145,7 +150,7 @@ function finalizeFolderNode(mut: MutableFolderNode): ExplorerFolderNode {
 
   const directFileCount =
     mut.samples.length +
-    mut.registries.length +
+    sortedRegistries.length +
     mut.calInfos.length +
     mut.calLines.length +
     mut.images.length +
@@ -157,7 +162,7 @@ function finalizeFolderNode(mut: MutableFolderNode): ExplorerFolderNode {
 
   let totalSamples = mut.samples.length;
   let visibleSamples = mut.samples.filter((s) => s.visible).length;
-  let totalRegistries = mut.registries.length;
+  let totalRegistries = sortedRegistries.length;
   let totalCalInfos = mut.calInfos.length;
   let totalCalLines = mut.calLines.length;
   let totalImages = mut.images.length;
@@ -181,11 +186,12 @@ function finalizeFolderNode(mut: MutableFolderNode): ExplorerFolderNode {
     depth: mut.depth,
     subfolders,
     samples: mut.samples,
-    registries: mut.registries,
+    registries: sortedRegistries,
     calInfos: mut.calInfos,
     calLines: mut.calLines,
     images: mut.images,
     genericFiles: sortedGenericFiles,
+    directFileCount,
     hasDirectFiles,
     defaultExpanded,
     totalSamples,
@@ -263,7 +269,7 @@ export function buildExplorerTree(input: ExplorerTreeInput): ExplorerTreeResult 
 
   return {
     ungroupedSamples,
-    ungroupedRegistries,
+    ungroupedRegistries: sortRegistryFilesForExplorer(ungroupedRegistries),
     ungroupedCalInfos,
     ungroupedCalLines,
     ungroupedImages,

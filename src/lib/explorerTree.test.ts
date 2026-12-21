@@ -197,4 +197,45 @@ describe('explorerTree', () => {
     assert.equal(isFolderOrDescendant('Root/Customer data 2', 'Root/Customer data'), false);
     assert.equal(isFolderOrDescendant(null, 'Root'), false);
   });
+
+  it('tracks directFileCount excluding subfolders and sorts Latest .rrg files to the top', () => {
+    const fakeReg = (id: string, fileName: string, folderName: string, lastModified: number) => ({
+      id,
+      fileName,
+      folderName,
+      sourceLabel: `${folderName}/${fileName}`,
+      bytes: new Uint8Array(0),
+      parsed: {} as never,
+      summary: {} as never,
+      lastModified,
+    });
+
+    const tree = buildExplorerTree({
+      samples: [fakeSample('s1', 'Root/Customer data/532 nm')],
+      registryFiles: [
+        fakeReg('r07', 'C3EX03_20260107_sys.rrg', 'Root/Customer data/Reg Backup', new Date(2026, 0, 7).getTime()),
+        fakeReg('r28', 'C3EX03_20260128_sys.rrg', 'Root/Customer data/Reg Backup', new Date(2026, 0, 28).getTime()),
+        fakeReg('r13', 'C3EX03_20260113_sys.rrg', 'Root/Customer data/Reg Backup', new Date(2026, 0, 13).getTime()),
+      ],
+      calInfoFiles: [],
+      calLinesFiles: [],
+      imageFiles: [],
+    });
+
+    const root = tree.rootFolders[0];
+    assert.equal(root.directFileCount, 0);
+    assert.equal(root.totalFileCount, 4);
+
+    const customer = root.subfolders[0];
+    assert.equal(customer.directFileCount, 0);
+
+    const regBackup = customer.subfolders.find((f) => f.name === 'Reg Backup');
+    assert.ok(regBackup);
+    assert.equal(regBackup.directFileCount, 3);
+    assert.deepEqual(
+      regBackup.registries.map((r) => r.id),
+      ['r28', 'r13', 'r07'],
+    );
+  });
 });
+

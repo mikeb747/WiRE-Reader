@@ -56,7 +56,15 @@ import {
   type WdfFile,
   type WdfPeak,
 } from '../lib/wdf';
-import { stripWdfExtension } from '../lib/format';
+import {
+  classifyLightSealScan,
+  computeExtendedSteelScaling,
+  formatExposureTime,
+  formatPowerSummary,
+  isExtendedSteelScan,
+  stripWdfExtension,
+} from '../lib/format';
+import { CCD_FWHM_TARGET, classifyCcdFwhmSample } from '../lib/signoffReport';
 import { CalInfoScatterPlot } from './CalInfoScatterPlot';
 import { DataArithmeticModal } from './DataArithmeticModal';
 import { ScanMapChart, type ActiveIntegrationWindow } from './ScanMapChart';
@@ -128,6 +136,7 @@ interface SpectrumViewProps {
   onSetAllVisible: (visible: boolean) => void;
   onChangeSampleColor: (id: string, color: string) => void;
   onCreateDerivedSample?: (result: { fileName: string; wdf: WdfFile; formulaLabel: string }) => void;
+  unnormalizedOverlayKey?: number;
   isFullscreen?: boolean;
   onToggleFullscreen?: () => void;
 }
@@ -176,7 +185,7 @@ function niceTicks(min: number, max: number, count: number): number[] {
 
 function formatTick(val: number, step: number): string {
   if (Math.abs(val) < 1e-9) return '0';
-  const decimals = step >= 1 ? 0 : step >= 0.1 ? 1 : 2;
+  const decimals = step >= 1 ? 0 : step >= 0.1 ? 1 : step >= 0.01 ? 2 : 3;
   if (decimals === 0) {
     return Math.round(val).toLocaleString();
   }
@@ -186,11 +195,27 @@ function formatTick(val: number, step: number): string {
   });
 }
 
+function formatRangeInputNumber(val: number): string {
+  if (!Number.isFinite(val)) return '';
+  const rounded = Math.abs(val) < 1e-6 ? 0 : Number(val.toFixed(1));
+  return String(rounded);
+}
+
+interface FwhmSegment {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  fwhmPx: number;
+  fwhmCal: number;
+}
+
 interface ComputedCurveFit {
   fit: CurveFitResult;
   xPeakCalibrated: number;
   yPeakDisplay: number;
   fwhmCalibrated: number | null;
+  fwhmSegment?: FwhmSegment;
   samples: Array<{ pixel: number; x: number; y: number }>;
   windowPoints: Array<{ pixel: number; x: number; y: number }>;
   wireBaselineSegment?: { x1: number; y1: number; x2: number; y2: number };
@@ -203,6 +228,7 @@ interface ComputedTrace {
   fileName: string;
   title: string;
   color: string;
+  isCcdFwhmScan: boolean;
   points: Array<{ x: number; y: number; rawY: number; baselineY: number; origIdx: number }>;
   workingY: Float64Array;
   xs: Float64Array;
@@ -306,11 +332,43 @@ function buildComputedCurveFit(
   const zoomMinX = Math.min(xs[zoomLoIdx], xs[zoomHiIdx]);
   const zoomMaxX = Math.max(xs[zoomLoIdx], xs[zoomHiIdx]);
 
+  let fwhmSegment: FwhmSegment | undefined;
+  if (!fit.isFallback && fit.fwhm !== null && Number.isFinite(fit.fwhm) && fit.fwhm > 0) {
+    if (fit.wireFit) {
+      const { centre, width, height, evaluateBaselineAtX } = fit.wireFit;
+      if (Number.isFinite(width) && width > 0 && Number.isFinite(height) && height > 0) {
+        const x1 = centre - width * 0.5;
+        const x2 = centre + width * 0.5;
+        fwhmSegment = {
+          x1,
+          y1: toDisplayY(evaluateBaselineAtX(x1) + height * 0.5),
+          x2,
+          y2: toDisplayY(evaluateBaselineAtX(x2) + height * 0.5),
+          fwhmPx: fit.fwhm,
+          fwhmCal: width,
+        };
+      }
+    } else if (fwhmCalibrated !== null && Number.isFinite(fwhmCalibrated) && fwhmCalibrated > 0) {
+      const x1 = xPeakCalibrated - fwhmCalibrated * 0.5;
+      const x2 = xPeakCalibrated + fwhmCalibrated * 0.5;
+      const halfY = toDisplayY(fit.baseline + (fit.yPeak - fit.baseline) * 0.5);
+      fwhmSegment = {
+        x1,
+        y1: halfY,
+        x2,
+        y2: halfY,
+        fwhmPx: fit.fwhm,
+        fwhmCal: fwhmCalibrated,
+      };
+    }
+  }
+
   return {
     fit,
     xPeakCalibrated,
     yPeakDisplay,
     fwhmCalibrated,
+    fwhmSegment,
     samples,
     windowPoints,
     wireBaselineSegment,
@@ -348,6 +406,8 @@ function buildTrace(
   curveFitEnabled: boolean,
   curveFitMethod: CurveFitMethod,
   gratingCal?: { calInfo: GratingCalInfo; motorStep: number; laserWavenumberCm1?: number } | null,
+  folderName?: string | null,
+  yDivisor = 1,
 ): ComputedTrace | null {
   if (!wdf.xAxis) return null;
 
@@ -386,9 +446,10 @@ function buildTrace(
   if (n === 0) return null;
 
   // Build ordered index array so smoothing and AsLS run sequentially along the plotted X direction
+  const safeDivisor = Number.isFinite(yDivisor) && yDivisor > 0 ? yDivisor : 1;
   const order: Array<{ x: number; rawY: number; origIdx: number }> = [];
   for (let i = 0; i < n; i++) {
-    order.push({ x: converted.values[i], rawY: yRaw[i], origIdx: i });
+    order.push({ x: converted.values[i], rawY: yRaw[i] / safeDivisor, origIdx: i });
   }
   if (sortAscending) {
     order.sort((a, b) => a.x - b.x);
@@ -522,6 +583,7 @@ function buildTrace(
     fileName: cleanName,
     title: cleanTitle,
     color,
+    isCcdFwhmScan: classifyCcdFwhmSample({ fileName, wdf, folderName }) !== null,
     points,
     workingY,
     xs,
@@ -642,6 +704,7 @@ export function SpectrumView({
   onSetAllVisible,
   onChangeSampleColor,
   onCreateDerivedSample,
+  unnormalizedOverlayKey = 0,
   isFullscreen = false,
   onToggleFullscreen,
 }: SpectrumViewProps) {
@@ -656,12 +719,19 @@ export function SpectrumView({
   >(new Map());
   const [showCalLines, setShowCalLines] = useState(true);
   const [showPeaks, setShowPeaks] = useState(true);
+  const [showFwhm, setShowFwhm] = useState(false);
   const [curveFitEnabled, setCurveFitEnabled] = useState(true);
   const [curveFitMethod, setCurveFitMethod] = useState<CurveFitMethod>('renishawWire');
   const [sortAscending, setSortAscending] = useState(true);
   const [showFittedBaseline, setShowFittedBaseline] = useState(false);
   const [normalizeOverlay, setNormalizeOverlay] = useState(false);
   const [autoOffset, setAutoOffset] = useState(false);
+
+  useEffect(() => {
+    if (!unnormalizedOverlayKey) return;
+    setNormalizeOverlay(false);
+    setAutoOffset(false);
+  }, [unnormalizedOverlayKey]);
   const [arithmeticModalOpen, setArithmeticModalOpen] = useState(false);
   const [zoomRange, setZoomRange] = useState<[number, number] | null>(null);
   const [dragSelection, setDragSelection] = useState<{ startX: number; currentX: number; startY: number } | null>(null);
@@ -671,6 +741,10 @@ export function SpectrumView({
   const [snapToLocalPeak, setSnapToLocalPeak] = useState(true);
   const [pickedPeaks, setPickedPeaks] = useState<PickedPeakEntry[]>([]);
   const [showAllGratingTools, setShowAllGratingTools] = useState(false);
+  const [divideByLaserPower, setDivideByLaserPower] = useState(false);
+  const [divideByScanTime, setDivideByScanTime] = useState(false);
+  const [extendedSteelX1Input, setExtendedSteelX1Input] = useState('50');
+  const [extendedSteelX2Input, setExtendedSteelX2Input] = useState('');
   const [integrationWindow, setIntegrationWindow] = useState<ActiveIntegrationWindow | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
   const plotAreaRef = useRef<HTMLDivElement | null>(null);
@@ -715,15 +789,8 @@ export function SpectrumView({
   }, [isFullscreen, visibleSamples.length]);
 
   useEffect(() => {
-    setZoomRange(null);
-    setHoverDataX(null);
     setSpectrumIndex(0);
   }, [wdf]);
-
-  useEffect(() => {
-    setZoomRange(null);
-    setHoverDataX(null);
-  }, [targetUnit, sortAscending, visibleSamples.length, baselineEnabled]);
 
   // White-light optical image URL (if embedded in WHTL block)
   const whiteLightUrl = useMemo(() => {
@@ -745,36 +812,74 @@ export function SpectrumView({
     () => isGratingCalDataWdf(wdf, fileName),
     [wdf, fileName],
   );
-
-  // GratingCalData defaults: disable Curve Fit & Peak labels, clear Scan Integration window,
-  // and restore previous user preferences when returning to standard Raman spectra.
-  const preGratingCalPrefsRef = useRef<{ curveFitEnabled: boolean; showPeaks: boolean } | null>(null);
-  const wasGratingCalDataRef = useRef<boolean>(false);
-
-  useEffect(() => {
-    if (isActiveGratingCalData) {
-      if (!wasGratingCalDataRef.current) {
-        preGratingCalPrefsRef.current = { curveFitEnabled, showPeaks };
-        wasGratingCalDataRef.current = true;
-      }
-      setCurveFitEnabled(false);
-      setShowPeaks(false);
-      setIntegrationWindow(null);
-    } else if (wasGratingCalDataRef.current) {
-      wasGratingCalDataRef.current = false;
-      if (preGratingCalPrefsRef.current) {
-        setCurveFitEnabled(preGratingCalPrefsRef.current.curveFitEnabled);
-        setShowPeaks(preGratingCalPrefsRef.current.showPeaks);
-        preGratingCalPrefsRef.current = null;
-      }
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isActiveGratingCalData, activeSampleId]);
-
   const activeSampleObj = useMemo(
     () => samples.find((s) => s.id === activeSampleId) ?? null,
     [samples, activeSampleId],
   );
+  const isActiveCcdFwhmScan = useMemo(
+    () =>
+      classifyCcdFwhmSample({
+        fileName,
+        wdf,
+        folderName: activeSampleObj?.folderName ?? null,
+      }) !== null,
+    [fileName, wdf, activeSampleObj],
+  );
+
+  const isActiveLightSealScan = useMemo(
+    () => classifyLightSealScan(fileName, wdf.header.title) !== null,
+    [fileName, wdf.header.title],
+  );
+
+  // Per-scan-type display defaults:
+  // - GratingCalData: disable Curve Fit, Peak labels, and FWHM overlay, clear Scan Integration window.
+  // - CCD / 1st lens Left/Centre/Right: enable Curve Fit & FWHM half-peak width overlay, hide Peak labels.
+  // - LightSeal Lights On/Off: disable Curve Fit, Peak labels, and FWHM so flat baseline comparison stays legible.
+  // Restores previous standard-spectrum preferences when returning to normal Raman scans.
+  const preSpecialScanPrefsRef = useRef<{
+    curveFitEnabled: boolean;
+    showPeaks: boolean;
+    showFwhm: boolean;
+  } | null>(null);
+  const prevScanModeRef = useRef<'normal' | 'gratingCal' | 'ccdFwhm' | 'lightSeal'>('normal');
+
+  useEffect(() => {
+    const nextMode: 'normal' | 'gratingCal' | 'ccdFwhm' | 'lightSeal' = isActiveGratingCalData
+      ? 'gratingCal'
+      : isActiveCcdFwhmScan
+        ? 'ccdFwhm'
+        : isActiveLightSealScan
+          ? 'lightSeal'
+          : 'normal';
+    const prevMode = prevScanModeRef.current;
+
+    if (nextMode === prevMode) return;
+    if (prevMode === 'normal') {
+      preSpecialScanPrefsRef.current = { curveFitEnabled, showPeaks, showFwhm };
+    }
+    prevScanModeRef.current = nextMode;
+
+    if (nextMode === 'gratingCal') {
+      setCurveFitEnabled(false);
+      setShowPeaks(false);
+      setShowFwhm(false);
+      setIntegrationWindow(null);
+    } else if (nextMode === 'ccdFwhm') {
+      setCurveFitEnabled(true);
+      setShowPeaks(false);
+      setShowFwhm(true);
+    } else if (nextMode === 'lightSeal') {
+      setCurveFitEnabled(false);
+      setShowPeaks(false);
+      setShowFwhm(false);
+    } else if (preSpecialScanPrefsRef.current) {
+      setCurveFitEnabled(preSpecialScanPrefsRef.current.curveFitEnabled);
+      setShowPeaks(preSpecialScanPrefsRef.current.showPeaks);
+      setShowFwhm(preSpecialScanPrefsRef.current.showFwhm);
+      preSpecialScanPrefsRef.current = null;
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isActiveGratingCalData, isActiveCcdFwhmScan, isActiveLightSealScan, activeSampleId]);
 
   const uploadedCalInfoFiles = useMemo(
     () => calInfoFiles.filter((c) => !c.isBuilt),
@@ -1093,6 +1198,66 @@ export function SpectrumView({
     visibleSamples,
   ]);
 
+  const isActiveExtendedSteel = useMemo(
+    () => isExtendedSteelScan(fileName, wdf.header.title),
+    [fileName, wdf.header.title],
+  );
+
+  // Reset Extended Steel Y-axis scaling toggles when switching away from extended steel scans
+  useEffect(() => {
+    if (!isActiveExtendedSteel) {
+      setDivideByLaserPower(false);
+      setDivideByScanTime(false);
+    }
+  }, [isActiveExtendedSteel]);
+
+  const extendedSteelScaling = useMemo(
+    () =>
+      computeExtendedSteelScaling(wdf.summary, {
+        divideByLaserPower: !isMultiOverlay && isActiveExtendedSteel && divideByLaserPower,
+        divideByScanTime: !isMultiOverlay && isActiveExtendedSteel && divideByScanTime,
+      }),
+    [wdf.summary, isMultiOverlay, isActiveExtendedSteel, divideByLaserPower, divideByScanTime],
+  );
+
+  const defaultZoomRange = useMemo<[number, number] | null>(() => {
+    if (isMultiOverlay || !wdf.xAxis) return null;
+    if (!isActiveExtendedSteel) return null;
+    const isActiveRamanShiftAxis =
+      effectiveUnit === 'ramanShift' ||
+      (effectiveUnit === 'native' && wdf.xAxis.units === WdfDataUnits.RamanShift);
+    if (!isActiveRamanShiftAxis) return null;
+    const converted = convertXAxis(wdf.xAxis, effectiveLaserWavenumber, 'ramanShift');
+    if (converted.values.length === 0) return null;
+    let minX = Infinity;
+    let maxX = -Infinity;
+    for (let i = 0; i < converted.values.length; i++) {
+      const v = converted.values[i];
+      if (!Number.isFinite(v)) continue;
+      if (v < minX) minX = v;
+      if (v > maxX) maxX = v;
+    }
+    if (!Number.isFinite(minX) || !Number.isFinite(maxX)) return null;
+    if (minX < 50 && maxX > 50) {
+      return [50, maxX];
+    }
+    return null;
+  }, [isMultiOverlay, wdf, isActiveExtendedSteel, effectiveUnit, effectiveLaserWavenumber]);
+
+  useEffect(() => {
+    setZoomRange(defaultZoomRange);
+    setHoverDataX(null);
+  }, [wdf, defaultZoomRange, targetUnit, sortAscending, visibleSamples.length, baselineEnabled]);
+
+  const powerSummary = useMemo(
+    () => formatPowerSummary(wdf.summary),
+    [wdf.summary],
+  );
+  const exposureLabel = useMemo(
+    () => formatExposureTime(wdf.summary.exposureTimeMs, wdf.summary.accumulations),
+    [wdf.summary.exposureTimeMs, wdf.summary.accumulations],
+  );
+
   const sharedNativeUnit = useMemo(() => {
     if (visibleSamples.length === 0) return null;
     const distinctUnits = new Set(visibleSamples.map((s) => s.wdf.xAxis?.units));
@@ -1149,6 +1314,11 @@ export function SpectrumView({
         }
       }
 
+      const sampleDivisor =
+        !isMultiOverlay && isActiveExtendedSteel && sample.id === activeSampleId
+          ? extendedSteelScaling.divisor
+          : 1;
+
       const trace = buildTrace(
         sample.id,
         sample.fileName,
@@ -1165,6 +1335,8 @@ export function SpectrumView({
         curveFitEnabled,
         curveFitMethod,
         gratingCalForSample,
+        sample.folderName,
+        sampleDivisor,
       );
       if (trace) list.push(trace);
     }
@@ -1185,9 +1357,50 @@ export function SpectrumView({
     normalizeOverlay,
     curveFitEnabled,
     curveFitMethod,
+    isMultiOverlay,
+    isActiveExtendedSteel,
+    extendedSteelScaling.divisor,
   ]);
 
   const primaryTrace = traces.find((t) => t.id === activeSampleId) ?? traces[0] ?? null;
+
+  // Keep Extended Steel X1 / X2 toolbar inputs synchronized with active zoomRange (or full range)
+  useEffect(() => {
+    if (isMultiOverlay || !isActiveExtendedSteel || !primaryTrace) return;
+    if (zoomRange) {
+      const lo = Math.min(zoomRange[0], zoomRange[1]);
+      const hi = Math.max(zoomRange[0], zoomRange[1]);
+      setExtendedSteelX1Input(formatRangeInputNumber(lo));
+      setExtendedSteelX2Input(formatRangeInputNumber(hi));
+    } else {
+      setExtendedSteelX1Input(formatRangeInputNumber(primaryTrace.minX));
+      setExtendedSteelX2Input(formatRangeInputNumber(primaryTrace.maxX));
+    }
+  }, [isMultiOverlay, isActiveExtendedSteel, primaryTrace?.id, primaryTrace?.minX, primaryTrace?.maxX, zoomRange]);
+
+  const applyExtendedSteelRangeInputs = (rawX1: string, rawX2: string, revertIfInvalid: boolean) => {
+    const x1 = Number(rawX1.trim());
+    const x2 = Number(rawX2.trim());
+    if (
+      rawX1.trim() !== '' &&
+      rawX2.trim() !== '' &&
+      Number.isFinite(x1) &&
+      Number.isFinite(x2) &&
+      x2 > x1 + 1e-6
+    ) {
+      setZoomRange([x1, x2]);
+      return;
+    }
+    if (revertIfInvalid && primaryTrace) {
+      if (zoomRange) {
+        setExtendedSteelX1Input(formatRangeInputNumber(Math.min(zoomRange[0], zoomRange[1])));
+        setExtendedSteelX2Input(formatRangeInputNumber(Math.max(zoomRange[0], zoomRange[1])));
+      } else {
+        setExtendedSteelX1Input(formatRangeInputNumber(primaryTrace.minX));
+        setExtendedSteelX2Input(formatRangeInputNumber(primaryTrace.maxX));
+      }
+    }
+  };
   const isAutoOffsetActive = isMultiOverlay && autoOffset;
 
   // Resolve the active Gaussian curve fit for each trace (uses primary global peak fit, or fits
@@ -1575,7 +1788,142 @@ export function SpectrumView({
         }
       }
 
-      return { trace: tr, mainD, rawD, baseD, areaD, fitD, fitOverlay, yOffset };
+      let fwhmOverlay: {
+        x1Px: number;
+        y1Px: number;
+        x2Px: number;
+        y2Px: number;
+        midX: number;
+        midY: number;
+        fwhmPx: number;
+        fwhmCal: number;
+        xLeftCal: number;
+        xRightCal: number;
+        isPass: boolean | null;
+        stroke: string;
+        bg: string;
+        border: string;
+        text: string;
+        label: string;
+        placeRight: boolean;
+        boxX: number;
+        boxY: number;
+        boxW: number;
+        boxH: number;
+      } | null = null;
+
+      if (showFwhm) {
+        // Prefer the active fitted curve's half-peak segment; fall back to raw peak interpolation if Curve Fit is OFF.
+        let seg: FwhmSegment | null = null;
+        if (curveFitEnabled) {
+          const activeFit = activeTraceFits.get(tr.id);
+          if (activeFit?.fwhmSegment) {
+            seg = activeFit.fwhmSegment;
+          }
+        }
+        if (!seg && tr.peak && tr.points.length >= 3) {
+          // Locate dominant peak index inside tr.points
+          let pIdx = 0;
+          for (let i = 1; i < tr.points.length; i++) {
+            if (tr.points[i].y > tr.points[pIdx].y) pIdx = i;
+          }
+          const baseY = tr.minY;
+          const halfY = baseY + (tr.points[pIdx].y - baseY) * 0.5;
+          let xLeft = tr.points[pIdx].x;
+          for (let i = pIdx; i > 0; i--) {
+            const yCurr = tr.points[i].y;
+            const yPrev = tr.points[i - 1].y;
+            if (yPrev <= halfY && yCurr > yPrev) {
+              const t = (halfY - yPrev) / (yCurr - yPrev);
+              xLeft = tr.points[i - 1].x + t * (tr.points[i].x - tr.points[i - 1].x);
+              break;
+            }
+          }
+          let xRight = tr.points[pIdx].x;
+          for (let i = pIdx; i < tr.points.length - 1; i++) {
+            const yCurr = tr.points[i].y;
+            const yNext = tr.points[i + 1].y;
+            if (yNext <= halfY && yCurr > yNext) {
+              const t = (halfY - yCurr) / (yNext - yCurr);
+              xRight = tr.points[i].x + t * (tr.points[i + 1].x - tr.points[i].x);
+              break;
+            }
+          }
+          const widthCal = Math.abs(xRight - xLeft);
+          if (widthCal > 0 && Number.isFinite(widthCal)) {
+            const avgStep = Math.abs(tr.maxX - tr.minX) / Math.max(1, tr.points.length - 1);
+            const widthPx = avgStep > 0 ? widthCal / avgStep : widthCal;
+            seg = {
+              x1: Math.min(xLeft, xRight),
+              y1: halfY,
+              x2: Math.max(xLeft, xRight),
+              y2: halfY,
+              fwhmPx: widthPx,
+              fwhmCal: widthCal,
+            };
+          }
+        }
+
+        if (seg && seg.x2 >= viewDomain.xMin && seg.x1 <= viewDomain.xMax) {
+          const x1Px = mapX(seg.x1);
+          const x2Px = mapX(seg.x2);
+          const y1Px = mapY(seg.y1 + yOffset);
+          const y2Px = mapY(seg.y2 + yOffset);
+          const leftPx = Math.min(x1Px, x2Px);
+          const rightPx = Math.max(x1Px, x2Px);
+          const midX = (leftPx + rightPx) * 0.5;
+          const midY = (y1Px + y2Px) * 0.5;
+
+          const isPass = tr.isCcdFwhmScan ? seg.fwhmPx < CCD_FWHM_TARGET : null;
+          const stroke = isPass === null ? fitColor : isPass ? '#059669' : '#DC2626';
+          const bg = isPass === null ? '#FFF7ED' : isPass ? '#ECFDF5' : '#FEF2F2';
+          const border = isPass === null ? '#FDBA74' : isPass ? '#A7F3D0' : '#FECACA';
+          const text = isPass === null ? '#9A3412' : isPass ? '#065F46' : '#991B1B';
+
+          const displayVal = tr.isCcdFwhmScan ? seg.fwhmPx : seg.fwhmCal;
+          const valDecimals = !tr.isCcdFwhmScan && effectiveUnit === 'electronVolt' ? 4 : 2;
+          const label = `FWHM ${displayVal.toFixed(valDecimals)}`;
+          const boxW = Math.max(66, label.length * 6.8 + 12);
+          const boxH = 19;
+          const gap = 14;
+          const placeRight = midX < margin.left + plotW * 0.5;
+          const desiredBoxX = placeRight ? rightPx + gap : leftPx - gap - boxW;
+          const boxX = Math.min(
+            Math.max(desiredBoxX, margin.left + 4),
+            margin.left + plotW - boxW - 4,
+          );
+          const boxY = Math.min(
+            Math.max(midY - boxH * 0.5, margin.top + 4),
+            margin.top + plotH - boxH - 4,
+          );
+
+          fwhmOverlay = {
+            x1Px: leftPx,
+            y1Px: x1Px <= x2Px ? y1Px : y2Px,
+            x2Px: rightPx,
+            y2Px: x1Px <= x2Px ? y2Px : y1Px,
+            midX,
+            midY,
+            fwhmPx: seg.fwhmPx,
+            fwhmCal: seg.fwhmCal,
+            xLeftCal: seg.x1,
+            xRightCal: seg.x2,
+            isPass,
+            stroke,
+            bg,
+            border,
+            text,
+            label,
+            placeRight,
+            boxX,
+            boxY,
+            boxW,
+            boxH,
+          };
+        }
+      }
+
+      return { trace: tr, mainD, rawD, baseD, areaD, fitD, fitOverlay, fwhmOverlay, yOffset };
     });
   }, [
     traces,
@@ -1587,6 +1935,8 @@ export function SpectrumView({
     smoothEnabled,
     showFittedBaseline,
     curveFitEnabled,
+    showFwhm,
+    effectiveUnit,
     activeTraceFits,
     margin.left,
     margin.top,
@@ -2088,17 +2438,22 @@ export function SpectrumView({
 
   const displayFileName = stripWdfExtension(fileName);
 
+  const activeSpectralUnitLabel =
+    !isMultiOverlay && isActiveExtendedSteel && extendedSteelScaling.unitSuffix
+      ? `${wdf.header.spectralUnitsName} ${extendedSteelScaling.unitSuffix}`
+      : wdf.header.spectralUnitsName;
+
   const yAxisTitle = normalizeOverlay
     ? isAutoOffsetActive
       ? 'Normalized Intensity (Auto-Offset, %)'
       : 'Normalized Intensity (%)'
     : baselineEnabled
       ? isAutoOffsetActive
-        ? `Baseline-Corrected Intensity (Auto-Offset · ${wdf.header.spectralUnitsName})`
-        : `Baseline-Corrected Intensity (${wdf.header.spectralUnitsName})`
+        ? `Baseline-Corrected Intensity (Auto-Offset · ${activeSpectralUnitLabel})`
+        : `Baseline-Corrected Intensity (${activeSpectralUnitLabel})`
       : isAutoOffsetActive
-        ? `Intensity (Auto-Offset · ${wdf.header.spectralUnitsName})`
-        : `Intensity (${wdf.header.spectralUnitsName})`;
+        ? `Intensity (Auto-Offset · ${activeSpectralUnitLabel})`
+        : `Intensity (${activeSpectralUnitLabel})`;
 
   return (
     <div
@@ -2483,6 +2838,19 @@ export function SpectrumView({
                   />
                   <span>Peak labels</span>
                 </label>
+
+                <label
+                  className="inline-flex items-center gap-1.5 text-xs text-slate-700 select-none cursor-pointer whitespace-nowrap"
+                  title="Show Full Width at Half Maximum (line width at half peak height) directly on the plot"
+                >
+                  <input
+                    type="checkbox"
+                    checked={showFwhm}
+                    onChange={(e) => setShowFwhm(e.target.checked)}
+                    className="rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                  />
+                  <span>FWHM</span>
+                </label>
               </>
             )}
 
@@ -2523,6 +2891,143 @@ export function SpectrumView({
             )}
           </div>
         </div>
+
+        {/* Extended Steel Toolbar (X1/X2 zoom bounds + Laser power & Scan time Y-axis normalization) */}
+        {!isMultiOverlay && isActiveExtendedSteel && (
+          <div
+            data-testid="extended-steel-toolbar"
+            className="px-3 py-1.5 rounded border border-slate-200 bg-slate-50/90 text-xs flex flex-wrap items-center justify-between gap-x-4 gap-y-2"
+          >
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+              <span className="inline-flex items-center gap-1.5 font-semibold text-slate-800 whitespace-nowrap">
+                <SlidersHorizontal className="w-3.5 h-3.5 text-blue-600 shrink-0" aria-hidden="true" />
+                <span>Extended Steel</span>
+              </span>
+
+              <div className="flex items-center gap-2">
+                <label className="inline-flex items-center gap-1.5 text-slate-600 whitespace-nowrap">
+                  <span className="font-medium text-slate-700">X1</span>
+                  <input
+                    type="text"
+                    inputMode="decimal"
+                    aria-label="Extended Steel X1 start"
+                    data-testid="extended-steel-x1"
+                    value={extendedSteelX1Input}
+                    onChange={(e) => {
+                      const next = e.target.value;
+                      setExtendedSteelX1Input(next);
+                      applyExtendedSteelRangeInputs(next, extendedSteelX2Input, false);
+                    }}
+                    onBlur={() =>
+                      applyExtendedSteelRangeInputs(extendedSteelX1Input, extendedSteelX2Input, true)
+                    }
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        applyExtendedSteelRangeInputs(
+                          extendedSteelX1Input,
+                          extendedSteelX2Input,
+                          true,
+                        );
+                      }
+                    }}
+                    className="w-20 px-2 py-0.5 rounded border border-slate-300 bg-white font-mono text-xs tabular-nums text-slate-900 focus:outline-none focus:border-blue-500"
+                  />
+                </label>
+
+                <label className="inline-flex items-center gap-1.5 text-slate-600 whitespace-nowrap">
+                  <span className="font-medium text-slate-700">X2</span>
+                  <input
+                    type="text"
+                    inputMode="decimal"
+                    aria-label="Extended Steel X2 end"
+                    data-testid="extended-steel-x2"
+                    value={extendedSteelX2Input}
+                    onChange={(e) => {
+                      const next = e.target.value;
+                      setExtendedSteelX2Input(next);
+                      applyExtendedSteelRangeInputs(extendedSteelX1Input, next, false);
+                    }}
+                    onBlur={() =>
+                      applyExtendedSteelRangeInputs(extendedSteelX1Input, extendedSteelX2Input, true)
+                    }
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        applyExtendedSteelRangeInputs(
+                          extendedSteelX1Input,
+                          extendedSteelX2Input,
+                          true,
+                        );
+                      }
+                    }}
+                    className="w-20 px-2 py-0.5 rounded border border-slate-300 bg-white font-mono text-xs tabular-nums text-slate-900 focus:outline-none focus:border-blue-500"
+                  />
+                </label>
+
+                {primaryTrace.symbol && (
+                  <span className="font-mono text-[11px] text-slate-500">{primaryTrace.symbol}</span>
+                )}
+              </div>
+
+              <span className="hidden sm:inline-block h-4 w-px bg-slate-200" aria-hidden="true" />
+
+              <label
+                className={`inline-flex items-center gap-1.5 select-none whitespace-nowrap ${
+                  extendedSteelScaling.laserPowerMw === null
+                    ? 'text-slate-400 cursor-not-allowed'
+                    : 'text-slate-700 cursor-pointer'
+                }`}
+                title={
+                  extendedSteelScaling.laserPowerMw !== null
+                    ? `Divide intensity by effective laser power (${Number(extendedSteelScaling.laserPowerMw.toFixed(2))} mW)`
+                    : 'Laser power not recorded in this scan'
+                }
+              >
+                <input
+                  type="checkbox"
+                  data-testid="extended-steel-div-power"
+                  checked={divideByLaserPower && extendedSteelScaling.laserPowerMw !== null}
+                  disabled={extendedSteelScaling.laserPowerMw === null}
+                  onChange={(e) => setDivideByLaserPower(e.target.checked)}
+                  className="rounded border-slate-300 text-blue-600 focus:ring-blue-500 disabled:opacity-50"
+                />
+                <span>Divide by Laser power</span>
+                {extendedSteelScaling.laserPowerMw !== null && (
+                  <span className="font-mono text-[11px] tabular-nums text-slate-500">
+                    ({Number(extendedSteelScaling.laserPowerMw.toFixed(2))} mW)
+                  </span>
+                )}
+              </label>
+
+              <label
+                className={`inline-flex items-center gap-1.5 select-none whitespace-nowrap ${
+                  extendedSteelScaling.scanTimeSec === null
+                    ? 'text-slate-400 cursor-not-allowed'
+                    : 'text-slate-700 cursor-pointer'
+                }`}
+                title={
+                  extendedSteelScaling.scanTimeSec !== null
+                    ? `Divide intensity by total scan time: exposure (${Number(((wdf.summary.exposureTimeMs ?? 0) / 1000).toFixed(3))} s) × accumulations (${Math.max(1, wdf.summary.accumulations || 1)}) = ${Number(extendedSteelScaling.scanTimeSec.toFixed(3))} s`
+                    : 'Exposure time not recorded in this scan'
+                }
+              >
+                <input
+                  type="checkbox"
+                  data-testid="extended-steel-div-time"
+                  checked={divideByScanTime && extendedSteelScaling.scanTimeSec !== null}
+                  disabled={extendedSteelScaling.scanTimeSec === null}
+                  onChange={(e) => setDivideByScanTime(e.target.checked)}
+                  className="rounded border-slate-300 text-blue-600 focus:ring-blue-500 disabled:opacity-50"
+                />
+                <span>Divide by Scan time</span>
+                {extendedSteelScaling.scanTimeSec !== null && (
+                  <span className="font-mono text-[11px] tabular-nums text-slate-500">
+                    ({Number(extendedSteelScaling.scanTimeSec.toFixed(2))} s)
+                  </span>
+                )}
+              </label>
+            </div>
+          </div>
+        )}
 
         {/* Grating Calibration Bar (shown when viewing an Arbitrary / pixel-axis WDF such as GratingCalData) */}
         {!isMultiOverlay && isActivePixelAxis && (
@@ -3507,7 +4012,7 @@ export function SpectrumView({
                   })}
 
                 {/* Traces */}
-                {tracePaths.map(({ trace, mainD, rawD, baseD, areaD, fitD, fitOverlay, yOffset }) => (
+                {tracePaths.map(({ trace, mainD, rawD, baseD, areaD, fitD, fitOverlay, fwhmOverlay, yOffset }) => (
                   <g key={trace.id} data-trace-id={trace.id}>
                     {rawD && (
                       <path
@@ -3637,6 +4142,128 @@ export function SpectrumView({
                           stroke="#FFFFFF"
                           strokeWidth="1.4"
                         />
+                      </g>
+                    )}
+
+                    {/* FWHM (Half-Peak Width) Measurement Overlay */}
+                    {fwhmOverlay && (
+                      <g data-fwhm-overlay={trace.id} pointerEvents="none">
+                        <title>
+                          {`${trace.fileName} FWHM = ${fwhmOverlay.fwhmPx.toFixed(2)} px${
+                            !trace.isCcdFwhmScan
+                              ? ` (${fwhmOverlay.fwhmCal.toFixed(effectiveUnit === 'electronVolt' ? 4 : 2)}${trace.symbol ? ` ${trace.symbol}` : ''})`
+                              : fwhmOverlay.isPass !== null
+                                ? ` · Target < ${CCD_FWHM_TARGET.toFixed(1)} (${fwhmOverlay.isPass ? 'Pass' : 'Fail'})`
+                                : ''
+                          } · Half-height span [${fwhmOverlay.xLeftCal.toFixed(2)}, ${fwhmOverlay.xRightCal.toFixed(2)}]`}
+                        </title>
+
+                        {/* Leader line from half-height bracket to callout pill */}
+                        <line
+                          x1={
+                            fwhmOverlay.placeRight
+                              ? fwhmOverlay.x2Px + (fwhmOverlay.x2Px - fwhmOverlay.x1Px < 24 ? 8 : 0)
+                              : fwhmOverlay.x1Px - (fwhmOverlay.x2Px - fwhmOverlay.x1Px < 24 ? 8 : 0)
+                          }
+                          y1={fwhmOverlay.placeRight ? fwhmOverlay.y2Px : fwhmOverlay.y1Px}
+                          x2={fwhmOverlay.placeRight ? fwhmOverlay.boxX : fwhmOverlay.boxX + fwhmOverlay.boxW}
+                          y2={fwhmOverlay.boxY + fwhmOverlay.boxH * 0.5}
+                          stroke={fwhmOverlay.stroke}
+                          strokeWidth="1"
+                          strokeDasharray="2.5 2"
+                          strokeOpacity="0.8"
+                        />
+
+                        {/* Left and right end-cap vertical ticks */}
+                        <line
+                          x1={fwhmOverlay.x1Px}
+                          y1={fwhmOverlay.y1Px - 5}
+                          x2={fwhmOverlay.x1Px}
+                          y2={fwhmOverlay.y1Px + 5}
+                          stroke={fwhmOverlay.stroke}
+                          strokeWidth="1.6"
+                        />
+                        <line
+                          x1={fwhmOverlay.x2Px}
+                          y1={fwhmOverlay.y2Px - 5}
+                          x2={fwhmOverlay.x2Px}
+                          y2={fwhmOverlay.y2Px + 5}
+                          stroke={fwhmOverlay.stroke}
+                          strokeWidth="1.6"
+                        />
+
+                        {/* Half-peak width connecting bar */}
+                        <line
+                          x1={fwhmOverlay.x1Px}
+                          y1={fwhmOverlay.y1Px}
+                          x2={fwhmOverlay.x2Px}
+                          y2={fwhmOverlay.y2Px}
+                          stroke={fwhmOverlay.stroke}
+                          strokeWidth="2.2"
+                        />
+
+                        {/* Crisp white-haloed endpoint dots at exact half-peak crossings */}
+                        <circle
+                          cx={fwhmOverlay.x1Px}
+                          cy={fwhmOverlay.y1Px}
+                          r="2.6"
+                          fill={fwhmOverlay.stroke}
+                          stroke="#FFFFFF"
+                          strokeWidth="1.1"
+                        />
+                        <circle
+                          cx={fwhmOverlay.x2Px}
+                          cy={fwhmOverlay.y2Px}
+                          r="2.6"
+                          fill={fwhmOverlay.stroke}
+                          stroke="#FFFFFF"
+                          strokeWidth="1.1"
+                        />
+
+                        {/* Subtle inward caliper arrows when span is narrow on zoomed-out view */}
+                        {fwhmOverlay.x2Px - fwhmOverlay.x1Px < 24 && (
+                          <>
+                            <path
+                              d={`M${fwhmOverlay.x1Px - 7},${fwhmOverlay.y1Px} L${fwhmOverlay.x1Px - 1.5},${fwhmOverlay.y1Px} M${fwhmOverlay.x1Px - 4},${fwhmOverlay.y1Px - 2.5} L${fwhmOverlay.x1Px - 1.5},${fwhmOverlay.y1Px} L${fwhmOverlay.x1Px - 4},${fwhmOverlay.y1Px + 2.5}`}
+                              fill="none"
+                              stroke={fwhmOverlay.stroke}
+                              strokeWidth="1.2"
+                              strokeLinecap="round"
+                              strokeLinejoin="round"
+                            />
+                            <path
+                              d={`M${fwhmOverlay.x2Px + 7},${fwhmOverlay.y2Px} L${fwhmOverlay.x2Px + 1.5},${fwhmOverlay.y2Px} M${fwhmOverlay.x2Px + 4},${fwhmOverlay.y2Px - 2.5} L${fwhmOverlay.x2Px + 1.5},${fwhmOverlay.y2Px} L${fwhmOverlay.x2Px + 4},${fwhmOverlay.y2Px + 2.5}`}
+                              fill="none"
+                              stroke={fwhmOverlay.stroke}
+                              strokeWidth="1.2"
+                              strokeLinecap="round"
+                              strokeLinejoin="round"
+                            />
+                          </>
+                        )}
+
+                        {/* Callout badge showing FWHM value */}
+                        <rect
+                          x={fwhmOverlay.boxX}
+                          y={fwhmOverlay.boxY}
+                          width={fwhmOverlay.boxW}
+                          height={fwhmOverlay.boxH}
+                          rx="3"
+                          fill={fwhmOverlay.bg}
+                          stroke={fwhmOverlay.border}
+                          strokeWidth="1"
+                        />
+                        <text
+                          x={fwhmOverlay.boxX + fwhmOverlay.boxW * 0.5}
+                          y={fwhmOverlay.boxY + fwhmOverlay.boxH * 0.5 + 3.5}
+                          textAnchor="middle"
+                          fontSize="10.5"
+                          fontFamily="IBM Plex Mono, monospace"
+                          fontWeight="600"
+                          fill={fwhmOverlay.text}
+                        >
+                          {fwhmOverlay.label}
+                        </text>
                       </g>
                     )}
                   </g>
@@ -3878,6 +4505,41 @@ export function SpectrumView({
             </svg>
           </div>
         </div>
+        {!isMultiOverlay && (
+          <div
+            data-testid="spectrum-acquisition-bar"
+            className="px-3 py-1.5 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center gap-x-6 gap-y-1 text-xs"
+          >
+            <div className="flex items-center gap-1.5">
+              <span className="text-slate-500">Power:</span>
+              <strong
+                className="font-mono font-semibold tabular-nums text-slate-900"
+                data-testid="spectrum-power-value"
+              >
+                {powerSummary.primary}
+              </strong>
+              {powerSummary.detail && (
+                <span className="font-mono tabular-nums text-slate-500">
+                  ({powerSummary.detail})
+                </span>
+              )}
+            </div>
+            <div className="flex items-center gap-1.5">
+              <span className="text-slate-500">Exposure Time:</span>
+              <strong
+                className="font-mono font-semibold tabular-nums text-slate-900"
+                data-testid="spectrum-exposure-value"
+                title={
+                  wdf.summary.exposureTimeMs !== null
+                    ? `${wdf.summary.exposureTimeMs.toLocaleString()} ms${wdf.summary.accumulations > 1 ? ` × ${wdf.summary.accumulations} accumulations` : ''}`
+                    : undefined
+                }
+              >
+                {exposureLabel}
+              </strong>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Multi-Spectrum Scrubber (placed directly below main spectrum plot for immediate access) */}

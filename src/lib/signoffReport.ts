@@ -844,7 +844,18 @@ const CCD_FWHM_POSITION_LABELS: Record<CcdFwhmPosition, 'Left' | 'Centre' | 'Rig
 };
 
 const CCD_FWHM_MATCH_RE =
-  /(?:^|\b)(?:ccd|1st\s+lens|first\s+lens)\s+(?:[a-z0-9]+\s+){0,2}(left|centre|center|right)\b/i;
+  /(?:^|\b)(?:ccd|1st\s*lens|first\s*lens)\s*(?:[a-z0-9]+\s+){0,2}(left|centre|center|right)\b/i;
+
+const CCD_FWHM_EXTRA_DATA_BARE_RE = /^(?:\d{3,4}\s*nm\s+)?(left|centre|center|right)$/i;
+
+const EXTRA_DATA_SEGMENT_RE = /^extra[\s_-]*data$/i;
+
+export function isExtraDataFolder(folderName?: string | null): boolean {
+  if (!folderName) return false;
+  return folderName
+    .split(/[\\/]+/)
+    .some((segment) => EXTRA_DATA_SEGMENT_RE.test(segment.trim()));
+}
 
 function normalizeMatchText(raw: string): string {
   return raw
@@ -855,13 +866,17 @@ function normalizeMatchText(raw: string): string {
 }
 
 export function classifyCcdFwhmSample(
-  sample: Pick<SignOffSampleInput, 'fileName' | 'wdf'>,
+  sample: Pick<SignOffSampleInput, 'fileName' | 'wdf' | 'folderName'>,
 ): CcdFwhmPosition | null {
   const candidates = [sample.fileName, sample.wdf.header.title ?? ''];
+  const inExtraData = isExtraDataFolder(sample.folderName);
+
   for (const raw of candidates) {
     if (!raw) continue;
     const normalized = normalizeMatchText(raw);
-    const match = CCD_FWHM_MATCH_RE.exec(normalized);
+    const match =
+      CCD_FWHM_MATCH_RE.exec(normalized) ??
+      (inExtraData ? CCD_FWHM_EXTRA_DATA_BARE_RE.exec(normalized) : null);
     if (match) {
       const token = match[1].toLowerCase();
       if (token === 'left') return 'left';
@@ -978,6 +993,7 @@ function evaluateCcdFwhmCheck(samples: readonly SignOffSampleInput[]): {
   rows: CcdFwhmRow[];
   missingPositions: CcdFwhmPosition[];
 } {
+  const hasExtraDataFolder = samples.some((s) => isExtraDataFolder(s.folderName));
   const matched: Array<{ sample: SignOffSampleInput; position: CcdFwhmPosition }> = [];
   for (const sample of samples) {
     const position = classifyCcdFwhmSample(sample);
@@ -987,6 +1003,29 @@ function evaluateCcdFwhmCheck(samples: readonly SignOffSampleInput[]): {
   }
 
   if (matched.length === 0) {
+    if (hasExtraDataFolder) {
+      return {
+        check: {
+          id: 'ccd-line-fwhm',
+          title: `CCD Line FWHM (< ${CCD_FWHM_TARGET.toFixed(1)})`,
+          category: 'Optics',
+          priority: 'critical',
+          status: 'warn',
+          summary:
+            '"Extra Data" folder is loaded, but no CCD Left / Centre / Right (or 1st lens) .wdf scans were found.',
+          findings: [
+            {
+              severity: 'warning',
+              message:
+                'Expected CCD Left, CCD Centre, and CCD Right (or 1st lens left/centre/right) .wdf scans in the "Extra Data" folder.',
+            },
+          ],
+        },
+        rows: [],
+        missingPositions: ['left', 'centre', 'right'],
+      };
+    }
+
     return {
       check: {
         id: 'ccd-line-fwhm',
@@ -1094,7 +1133,9 @@ function evaluateCcdFwhmCheck(samples: readonly SignOffSampleInput[]): {
     const missingLabels = missingPositions.map((p) => CCD_FWHM_POSITION_LABELS[p]).join(', ');
     findings.push({
       severity: 'warning',
-      message: `Missing CCD position scan(s): ${missingLabels}.`,
+      message: hasExtraDataFolder
+        ? `Missing CCD position scan(s) in "Extra Data": ${missingLabels}.`
+        : `Missing CCD position scan(s): ${missingLabels}.`,
     });
   }
 

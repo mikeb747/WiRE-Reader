@@ -7,6 +7,7 @@ declare module 'virtual:aistudio-default-system' {
     relativePath: string;
     url: string;
     byteLength: number;
+    lastModified: number;
   }
 
   export const DEFAULT_SYSTEM_FILES: DefaultSystemFileEntry[];

@@ -545,6 +545,10 @@ test('classifyCcdFwhmSample matches CCD and 1st lens variants with spaces, under
     ['1st lens centre.wdf', '', 'centre'],
     ['1st_lens_center.wdf', '', 'centre'],
     ['1st-lens-right.wdf', '', 'right'],
+    ['CCDLeft.wdf', '', 'left'],
+    ['CCDCentre.wdf', '', 'centre'],
+    ['CCDCenter.wdf', '', 'centre'],
+    ['CCDRight.wdf', '', 'right'],
     ['532nm_1st_lens_right.wdf', '', 'right'],
     ['2400_scan_01.wdf', '1st_lens_centre', 'centre'],
     ['532nm_si_520.wdf', 'Silicon 520 cm-1', null],
@@ -557,6 +561,48 @@ test('classifyCcdFwhmSample matches CCD and 1st lens variants with spaces, under
       `Expected ${fileName} (title="${title}") -> ${expected}`,
     );
   }
+
+  // Bare Left/Centre/Right names match only inside an "Extra Data" folder
+  const extraFolder = 'C3EX03_VIRSA/Internal data/Extra Data';
+  assert.equal(
+    classifyCcdFwhmSample({ fileName: 'Left.wdf', folderName: extraFolder, wdf: makeMockWdf({}) }),
+    'left',
+  );
+  assert.equal(
+    classifyCcdFwhmSample({ fileName: 'Centre.wdf', folderName: extraFolder, wdf: makeMockWdf({}) }),
+    'centre',
+  );
+  assert.equal(
+    classifyCcdFwhmSample({ fileName: 'Center.wdf', folderName: extraFolder, wdf: makeMockWdf({}) }),
+    'centre',
+  );
+  assert.equal(
+    classifyCcdFwhmSample({ fileName: 'Right.wdf', folderName: extraFolder, wdf: makeMockWdf({}) }),
+    'right',
+  );
+  assert.equal(
+    classifyCcdFwhmSample({ fileName: 'Left.wdf', folderName: 'Customer data', wdf: makeMockWdf({}) }),
+    null,
+  );
+});
+
+test('CCD line FWHM check warns when Extra Data folder is loaded without any matching scans', () => {
+  const report = buildSystemSignOffReport({
+    samples: [
+      {
+        id: 'ed-other',
+        fileName: '532nm_misc_check.wdf',
+        folderName: 'C3EX03/Internal data/Extra Data',
+        wdf: makeMockWdf({ title: 'Misc check' }),
+      },
+    ],
+    registryFiles: [],
+  });
+  const check = report.checks.find((c) => c.id === 'ccd-line-fwhm');
+  assert.ok(check);
+  assert.equal(check.status, 'warn');
+  assert.deepEqual(report.ccdFwhmMissingPositions, ['left', 'centre', 'right']);
+  assert.match(check.summary, /Extra Data/i);
 });
 
 test('CCD line FWHM check enforces < 4.0 threshold and flags missing positions', () => {

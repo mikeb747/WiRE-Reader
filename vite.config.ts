@@ -11,6 +11,7 @@ interface DefaultSystemManifestEntry {
   relativePath: string;
   url: string;
   byteLength: number;
+  lastModified: number;
 }
 
 function scanDefaultSystemFiles(systemRoot: string, base: string): DefaultSystemManifestEntry[] {
@@ -39,6 +40,7 @@ function scanDefaultSystemFiles(systemRoot: string, base: string): DefaultSystem
           relativePath: relChild,
           url: `${normalizedBase}__aistudio_system__/${encodedUrlPath}`,
           byteLength: stat.size,
+          lastModified: Math.round(stat.mtimeMs),
         });
       }
     }

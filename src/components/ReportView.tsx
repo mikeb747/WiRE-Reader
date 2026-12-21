@@ -747,7 +747,7 @@ export function ReportView({
               3. CCD Line FWHM Check (Left / Centre / Right)
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              Measures the dominant line FWHM in loaded &ldquo;CCD Left / Centre / Right&rdquo; or &ldquo;1st lens left / centre / right&rdquo; scans (spaces or underscores). Target: under{' '}
+              Expected in <span className="font-mono">Extra Data</span> as &ldquo;CCD Left / Centre / Right&rdquo; or &ldquo;1st lens left / centre / right&rdquo; (spaces, underscores, or hyphens). Target FWHM: under{' '}
               <span className="font-mono font-semibold text-slate-700">
                 {CCD_FWHM_TARGET.toFixed(1)}
               </span>
