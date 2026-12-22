@@ -2105,6 +2105,694 @@ function computeEqualBandRms(rows: GratingCalErrorRow[]): number | null {
   return Math.sqrt(meanBandMse / byBand.size);
 }
 
+type OpticalCalModelLike = Pick<
+  GratingCalInfo,
+  | 'grooveDensity'
+  | 'spectralOrder'
+  | 'zeroOffsetDeg'
+  | 'motorStepSizeStepsPerDeg'
+  | 'includedAngleDeg'
+  | 'focalLengthMm'
+  | 'focalLengthCorrection'
+  | 'lensCorrection'
+  | 'inferredCentrePixel'
+  | 'inferredPixelWidthMm'
+>;
+
+export interface CalibrationScanPeaksInput {
+  centerWn: number;
+  step: number;
+  peaks: Array<{ pixel: number; intensity: number }>;
+}
+
+export interface AffineLineMatchDiagnostics {
+  /** Pixel-space linear scale (s < 1 = squashed, s > 1 = stretched) */
+  pixelScale: number;
+  /** Pixel-space uniform offset at CCD centre */
+  pixelOffset: number;
+  /** Sweep-dependent offset drift from low to high wavenumber end (pixels) */
+  rangeOffsetSlope: number;
+  /** Sweep-dependent scale drift from low to high wavenumber end */
+  rangeScaleSlope: number;
+  /** Wavenumber-space global linear scale (a < 1 = squashed, a > 1 = stretched) */
+  wnScale: number;
+  /** Wavenumber-space global offset at sweep midpoint (cm^-1) */
+  wnOffset: number;
+  /** Which global alignment model achieved best consensus */
+  alignmentMode: 'identity' | 'wavenumberAffine' | 'pixelAffine' | 'bilinear';
+}
+
+export interface AffineLineMatchResult {
+  pairs: Array<{ lineCm1: number; pixel: number; step: number }>;
+  diagnostics: AffineLineMatchDiagnostics;
+}
+
+/**
+ * Robustly match detected emission lamp peaks across `GratingCalData` scans to expected `.lns`
+ * calibration lines even when peaks are uniformly offset from centre (e.g. all lines +10 cm^-1
+ * out), squashed (left end +ve, right end -ve), stretched (left end -ve, right end +ve), or
+ * affected by combined offset + range/CCD scale distortion.
+ *
+ * Evaluates identity, global wavenumber-space affine (`obsWn = wnMid + a*(line - wnMid) + b`),
+ * global CCD pixel-space affine (`obsPx = ccdMid + s*(predPx - ccdMid) + d`), and a 4-parameter
+ * bilinear polish (`obsPx - c = d0 + d1*u + (s0 + s1*u)*(predPx - c)`), returning one-to-one
+ * matched raw `(lineCm1, pixel, step)` triples without mutating peak positions.
+ */
+export function matchScanPeaksToLinesAffine(
+  scans: readonly CalibrationScanPeaksInput[],
+  linesFile: CalibrationLinesFile,
+  model: OpticalCalModelLike,
+  options: {
+    xMinPix: number;
+    xMaxPix: number;
+    edgeMargin?: number;
+    tolPx?: number;
+  },
+): AffineLineMatchResult {
+  const { xMinPix, xMaxPix } = options;
+  const ccdSpan = Math.max(64, xMaxPix - xMinPix);
+  const ccdMid = 0.5 * (xMinPix + xMaxPix);
+  const edgeMargin = options.edgeMargin ?? Math.max(8, Math.round(ccdSpan * 0.008));
+  const tolPx = options.tolPx ?? 8;
+  const maxOffsetPx = ccdSpan * 0.38;
+
+  const defaultDiagnostics: AffineLineMatchDiagnostics = {
+    pixelScale: 1,
+    pixelOffset: 0,
+    rangeOffsetSlope: 0,
+    rangeScaleSlope: 0,
+    wnScale: 1,
+    wnOffset: 0,
+    alignmentMode: 'identity',
+  };
+
+  if (scans.length === 0 || linesFile.lines.length === 0) {
+    return { pairs: [], diagnostics: defaultDiagnostics };
+  }
+
+  // Sweep wavenumber midpoint and half-span for range-wide squash/stretch modeling
+  let wnMin = Infinity;
+  let wnMax = -Infinity;
+  for (const sc of scans) {
+    if (Number.isFinite(sc.centerWn)) {
+      if (sc.centerWn < wnMin) wnMin = sc.centerWn;
+      if (sc.centerWn > wnMax) wnMax = sc.centerWn;
+    }
+  }
+  const wnMid = Number.isFinite(wnMin) && Number.isFinite(wnMax) ? 0.5 * (wnMin + wnMax) : 0;
+  const wnHalfSpan =
+    Number.isFinite(wnMin) && Number.isFinite(wnMax) && wnMax > wnMin
+      ? 0.5 * (wnMax - wnMin)
+      : 1000;
+
+  interface PrecomputedPeak {
+    pixel: number;
+    intensity: number;
+    obsWn: number;
+    weight: number;
+  }
+
+  interface PrecomputedLine {
+    lineCm1: number;
+    predPx: number;
+  }
+
+  interface PrecomputedScan {
+    step: number;
+    centerWn: number;
+    u: number;
+    peaks: PrecomputedPeak[];
+    lines: PrecomputedLine[];
+    scanWnLo: number;
+    scanWnHi: number;
+    scanWnSpan: number;
+  }
+
+  const preScans: PrecomputedScan[] = [];
+  const scanWnSpans: number[] = [];
+
+  for (const sc of scans) {
+    if (!Number.isFinite(sc.step)) continue;
+    const wnAtLo = computeAbsWavenumberAtPixel(xMinPix, sc.step, model);
+    const wnAtHi = computeAbsWavenumberAtPixel(xMaxPix, sc.step, model);
+    if (!Number.isFinite(wnAtLo) || !Number.isFinite(wnAtHi)) continue;
+    const scanWnLo = Math.min(wnAtLo, wnAtHi);
+    const scanWnHi = Math.max(wnAtLo, wnAtHi);
+    const scanWnSpan = Math.max(10, scanWnHi - scanWnLo);
+    scanWnSpans.push(scanWnSpan);
+
+    // Keep top 18 strongest interior peaks per scan to prevent noise spikes from flooding voting
+    const sortedPeaks = [...sc.peaks]
+      .filter((pk) => pk.pixel >= xMinPix + edgeMargin * 0.5 && pk.pixel <= xMaxPix - edgeMargin * 0.5)
+      .sort((a, b) => b.intensity - a.intensity)
+      .slice(0, 18)
+      .sort((a, b) => a.pixel - b.pixel);
+
+    const peaks: PrecomputedPeak[] = [];
+    for (const pk of sortedPeaks) {
+      const obsWn = computeAbsWavenumberAtPixel(pk.pixel, sc.step, model);
+      if (!Number.isFinite(obsWn)) continue;
+      peaks.push({
+        pixel: pk.pixel,
+        intensity: pk.intensity,
+        obsWn,
+        weight: Math.log1p(Math.max(1, pk.intensity)),
+      });
+    }
+    if (peaks.length === 0) continue;
+
+    // Predict pixel locations of .lns lines within an expanded window around the CCD
+    const expandedPxLo = xMinPix - maxOffsetPx;
+    const expandedPxHi = xMaxPix + maxOffsetPx;
+    const lines: PrecomputedLine[] = [];
+    for (const entry of linesFile.lines) {
+      const predPx = solvePixelForAbsWavenumber(entry.wavenumberCm1, sc.step, model);
+      if (Number.isFinite(predPx) && predPx >= expandedPxLo && predPx <= expandedPxHi) {
+        lines.push({ lineCm1: entry.wavenumberCm1, predPx });
+      }
+    }
+    if (lines.length === 0) continue;
+
+    const u = wnMax > wnMin ? (sc.centerWn - wnMid) / wnHalfSpan : 0;
+    preScans.push({
+      step: sc.step,
+      centerWn: sc.centerWn,
+      u,
+      peaks,
+      lines,
+      scanWnLo,
+      scanWnHi,
+      scanWnSpan,
+    });
+  }
+
+  if (preScans.length === 0) {
+    return { pairs: [], diagnostics: defaultDiagnostics };
+  }
+
+  scanWnSpans.sort((a, b) => a - b);
+  const medianScanWnSpan = scanWnSpans[Math.floor(scanWnSpans.length / 2)] ?? 500;
+  const maxOffsetWn = Math.max(150, medianScanWnSpan * 0.45);
+
+  interface MatchedEdge {
+    lineCm1: number;
+    pixel: number;
+    step: number;
+    predPx: number;
+    obsWn: number;
+    u: number;
+    residPx: number;
+  }
+
+  interface MatchEval {
+    matches: MatchedEdge[];
+    score: number;
+    rmsPx: number;
+  }
+
+  const innerLo = xMinPix + edgeMargin * 0.5;
+  const innerHi = xMaxPix - edgeMargin * 0.5;
+
+  const evaluateWarp = (
+    predictObsPx: (scan: PrecomputedScan, line: PrecomputedLine) => number,
+    matchTolPx: number,
+    identityPenalty: number,
+  ): MatchEval => {
+    const matches: MatchedEdge[] = [];
+    let sumSq = 0;
+
+    for (const sc of preScans) {
+      const candidates: Array<{
+        lineIdx: number;
+        peakIdx: number;
+        dist: number;
+        wPx: number;
+      }> = [];
+
+      for (let li = 0; li < sc.lines.length; li++) {
+        const line = sc.lines[li];
+        const wPx = predictObsPx(sc, line);
+        if (!Number.isFinite(wPx) || wPx < innerLo - matchTolPx || wPx > innerHi + matchTolPx) {
+          continue;
+        }
+        for (let pi = 0; pi < sc.peaks.length; pi++) {
+          const dist = Math.abs(sc.peaks[pi].pixel - wPx);
+          if (dist <= matchTolPx) {
+            candidates.push({ lineIdx: li, peakIdx: pi, dist, wPx });
+          }
+        }
+      }
+
+      if (candidates.length === 0) continue;
+      candidates.sort((a, b) => a.dist - b.dist);
+
+      const usedLines = new Uint8Array(sc.lines.length);
+      const usedPeaks = new Uint8Array(sc.peaks.length);
+      for (const cand of candidates) {
+        if (usedLines[cand.lineIdx] || usedPeaks[cand.peakIdx]) continue;
+        usedLines[cand.lineIdx] = 1;
+        usedPeaks[cand.peakIdx] = 1;
+        const line = sc.lines[cand.lineIdx];
+        const pk = sc.peaks[cand.peakIdx];
+        const resid = pk.pixel - cand.wPx;
+        sumSq += resid * resid;
+        matches.push({
+          lineCm1: line.lineCm1,
+          pixel: pk.pixel,
+          step: sc.step,
+          predPx: line.predPx,
+          obsWn: pk.obsWn,
+          u: sc.u,
+          residPx: resid,
+        });
+      }
+    }
+
+    const n = matches.length;
+    const rmsPx = n > 0 ? Math.sqrt(sumSq / n) : Infinity;
+    const score =
+      n * 100 - (sumSq / Math.max(1, matchTolPx * matchTolPx)) * 8 - identityPenalty;
+    return { matches, score, rmsPx };
+  };
+
+  // Weighted/trimmed 1D linear regression y = slope * x + intercept
+  const fitLine1D = (xs: number[], ys: number[]): { slope: number; intercept: number } | null => {
+    const n = xs.length;
+    if (n < 2) return null;
+    let sumX = 0;
+    let sumY = 0;
+    let sumXX = 0;
+    let sumXY = 0;
+    for (let i = 0; i < n; i++) {
+      sumX += xs[i];
+      sumY += ys[i];
+      sumXX += xs[i] * xs[i];
+      sumXY += xs[i] * ys[i];
+    }
+    const denom = n * sumXX - sumX * sumX;
+    if (!Number.isFinite(denom) || Math.abs(denom) < 1e-12) return null;
+    const slope = (n * sumXY - sumX * sumY) / denom;
+    const intercept = (sumY - slope * sumX) / n;
+    if (!Number.isFinite(slope) || !Number.isFinite(intercept)) return null;
+    return { slope, intercept };
+  };
+
+  // 1. Identity baseline (a = 1, b = 0, s = 1, d = 0)
+  const identityEval = evaluateWarp((_sc, line) => line.predPx, tolPx, 0);
+
+  // 2. Family A: Global Wavenumber-Space Affine Warp: obsWn = wnMid + a * (lineCm1 - wnMid) + b
+  const wnCandidates: Array<{ a: number; b: number }> = [{ a: 1, b: 0 }];
+
+  // 2a. Pure wavenumber offset histogram (a = 1)
+  const wnOffsetBins = new Map<number, { count: number; sum: number }>();
+  for (const sc of preScans) {
+    for (const line of sc.lines) {
+      for (const pk of sc.peaks) {
+        const diff = pk.obsWn - line.lineCm1;
+        if (Math.abs(diff) > maxOffsetWn) continue;
+        const bin = Math.round(diff / 2.0);
+        for (let db = -1; db <= 1; db++) {
+          const k = bin + db;
+          const prev = wnOffsetBins.get(k);
+          if (prev) {
+            prev.count += 1;
+            prev.sum += diff;
+          } else {
+            wnOffsetBins.set(k, { count: 1, sum: diff });
+          }
+        }
+      }
+    }
+  }
+  const topWnOffsets = Array.from(wnOffsetBins.values())
+    .sort((x, y) => y.count - x.count)
+    .slice(0, 12);
+  for (const bin of topWnOffsets) {
+    wnCandidates.push({ a: 1, b: bin.sum / bin.count });
+  }
+
+  // 2b. Pairwise wavenumber (a, b) accumulator (within-scan AND cross-scan for range-wide squash/stretch)
+  const wnPairBins = new Map<string, { score: number; sumA: number; sumB: number; count: number }>();
+  const addWnPairVote = (a: number, b: number, weight: number) => {
+    if (!Number.isFinite(a) || !Number.isFinite(b)) return;
+    if (a < 0.8 || a > 1.25 || Math.abs(b) > maxOffsetWn) return;
+    const aBin = Math.round((a - 1) / 0.0025);
+    const bBin = Math.round(b / 3.0);
+    const key = `${aBin}:${bBin}`;
+    const prev = wnPairBins.get(key);
+    if (prev) {
+      prev.score += weight;
+      prev.sumA += a;
+      prev.sumB += b;
+      prev.count += 1;
+    } else {
+      wnPairBins.set(key, { score: weight, sumA: a, sumB: b, count: 1 });
+    }
+  };
+
+  // Within-scan wavenumber pairs
+  for (const sc of preScans) {
+    if (sc.peaks.length < 2 || sc.lines.length < 2) continue;
+    const topPks = sc.peaks.slice(0, 10);
+    for (let i = 0; i < sc.lines.length; i++) {
+      for (let j = i + 1; j < sc.lines.length; j++) {
+        const l1 = sc.lines[i].lineCm1;
+        const l2 = sc.lines[j].lineCm1;
+        const dl = l2 - l1;
+        if (Math.abs(dl) < 25) continue;
+        for (let p = 0; p < topPks.length; p++) {
+          for (let q = p + 1; q < topPks.length; q++) {
+            const o1 = topPks[p].obsWn;
+            const o2 = topPks[q].obsWn;
+            // Respect ordering (either both ascending or both descending)
+            const aAsc = (o2 - o1) / dl;
+            if (aAsc >= 0.8 && aAsc <= 1.25) {
+              const bAsc = 0.5 * (o1 - wnMid - aAsc * (l1 - wnMid) + (o2 - wnMid - aAsc * (l2 - wnMid)));
+              addWnPairVote(aAsc, bAsc, 1);
+            }
+            const aDesc = (o1 - o2) / dl;
+            if (aDesc >= 0.8 && aDesc <= 1.25) {
+              const bDesc =
+                0.5 * (o2 - wnMid - aDesc * (l1 - wnMid) + (o1 - wnMid - aDesc * (l2 - wnMid)));
+              addWnPairVote(aDesc, bDesc, 1);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Cross-scan wavenumber pairs (captures range-wide squash/stretch even with 1 peak per scan)
+  const sampledObs: Array<{ obsWn: number; linesNear: number[] }> = [];
+  const stride = Math.max(1, Math.floor(preScans.length / 18));
+  for (let idx = 0; idx < preScans.length; idx += stride) {
+    const sc = preScans[idx];
+    const strongest = [...sc.peaks].sort((x, y) => y.intensity - x.intensity).slice(0, 2);
+    const nearbyLines = sc.lines.map((l) => l.lineCm1);
+    for (const pk of strongest) {
+      sampledObs.push({ obsWn: pk.obsWn, linesNear: nearbyLines });
+    }
+  }
+  for (let i = 0; i < sampledObs.length; i++) {
+    for (let j = i + 1; j < sampledObs.length; j++) {
+      const o1 = sampledObs[i].obsWn;
+      const o2 = sampledObs[j].obsWn;
+      if (Math.abs(o2 - o1) < 120) continue;
+      for (const l1 of sampledObs[i].linesNear) {
+        if (Math.abs(o1 - l1) > maxOffsetWn) continue;
+        for (const l2 of sampledObs[j].linesNear) {
+          if (Math.abs(o2 - l2) > maxOffsetWn) continue;
+          const dl = l2 - l1;
+          if (Math.abs(dl) < 120) continue;
+          const a = (o2 - o1) / dl;
+          if (a < 0.85 || a > 1.18) continue;
+          const b = 0.5 * (o1 - wnMid - a * (l1 - wnMid) + (o2 - wnMid - a * (l2 - wnMid)));
+          addWnPairVote(a, b, 1);
+        }
+      }
+    }
+  }
+
+  const topWnPairs = Array.from(wnPairBins.values())
+    .sort((x, y) => y.score - x.score)
+    .slice(0, 24);
+  for (const bin of topWnPairs) {
+    wnCandidates.push({ a: bin.sumA / bin.count, b: bin.sumB / bin.count });
+  }
+
+  const predictFromWnAffine = (a: number, b: number) => (sc: PrecomputedScan, line: PrecomputedLine) => {
+    const targetObsWn = wnMid + a * (line.lineCm1 - wnMid) + b;
+    return solvePixelForAbsWavenumber(targetObsWn, sc.step, model);
+  };
+
+  let bestWnA = 1;
+  let bestWnB = 0;
+  let bestWnEval = identityEval;
+  for (const cand of wnCandidates) {
+    const penalty = Math.abs(cand.a - 1) * 30 + Math.abs(cand.b) * 0.02;
+    const ev = evaluateWarp(predictFromWnAffine(cand.a, cand.b), tolPx, penalty);
+    if (ev.score > bestWnEval.score) {
+      bestWnEval = ev;
+      bestWnA = cand.a;
+      bestWnB = cand.b;
+    }
+  }
+
+  // Refine winning wavenumber affine transform via 3 iterations of OLS
+  for (let iter = 0; iter < 3; iter++) {
+    if (bestWnEval.matches.length < 3) break;
+    const xs = bestWnEval.matches.map((m) => m.lineCm1 - wnMid);
+    const ys = bestWnEval.matches.map((m) => m.obsWn - wnMid);
+    const fit = fitLine1D(xs, ys);
+    if (!fit || fit.slope < 0.78 || fit.slope > 1.28 || Math.abs(fit.intercept) > maxOffsetWn * 1.2) {
+      break;
+    }
+    const penalty = Math.abs(fit.slope - 1) * 30 + Math.abs(fit.intercept) * 0.02;
+    const ev = evaluateWarp(predictFromWnAffine(fit.slope, fit.intercept), tolPx, penalty);
+    if (ev.score >= bestWnEval.score - 0.5) {
+      bestWnA = fit.slope;
+      bestWnB = fit.intercept;
+      bestWnEval = ev;
+    } else {
+      break;
+    }
+  }
+
+  // 3. Family B: Global CCD Pixel-Space Affine Warp: obsPx = ccdMid + s * (predPx - ccdMid) + d
+  const pxCandidates: Array<{ s: number; d: number }> = [{ s: 1, d: 0 }];
+
+  // 3a. Pure pixel offset histogram (s = 1)
+  const pxOffsetBins = new Map<number, { count: number; sum: number }>();
+  for (const sc of preScans) {
+    for (const line of sc.lines) {
+      for (const pk of sc.peaks) {
+        const diff = pk.pixel - line.predPx;
+        if (Math.abs(diff) > maxOffsetPx) continue;
+        const bin = Math.round(diff / 3.0);
+        for (let db = -1; db <= 1; db++) {
+          const k = bin + db;
+          const prev = pxOffsetBins.get(k);
+          if (prev) {
+            prev.count += 1;
+            prev.sum += diff;
+          } else {
+            pxOffsetBins.set(k, { count: 1, sum: diff });
+          }
+        }
+      }
+    }
+  }
+  const topPxOffsets = Array.from(pxOffsetBins.values())
+    .sort((x, y) => y.count - x.count)
+    .slice(0, 12);
+  for (const bin of topPxOffsets) {
+    pxCandidates.push({ s: 1, d: bin.sum / bin.count });
+  }
+
+  // 3b. Pairwise CCD pixel (s, d) accumulator (captures per-CCD squash/stretch + offset)
+  const pxPairBins = new Map<string, { score: number; sumS: number; sumD: number; count: number }>();
+  for (const sc of preScans) {
+    if (sc.peaks.length < 2 || sc.lines.length < 2) continue;
+    const topPks = sc.peaks.slice(0, 10);
+    for (let i = 0; i < sc.lines.length; i++) {
+      for (let j = i + 1; j < sc.lines.length; j++) {
+        const l1 = sc.lines[i].predPx;
+        const l2 = sc.lines[j].predPx;
+        const dl = l2 - l1;
+        if (Math.abs(dl) < 35) continue;
+        for (let p = 0; p < topPks.length; p++) {
+          for (let q = p + 1; q < topPks.length; q++) {
+            const p1 = topPks[p].pixel;
+            const p2 = topPks[q].pixel;
+            const dp = dl > 0 ? p2 - p1 : p1 - p2;
+            const s = dp / Math.abs(dl);
+            if (s < 0.65 || s > 1.45) continue;
+            const pa = dl > 0 ? p1 : p2;
+            const pb = dl > 0 ? p2 : p1;
+            const d = 0.5 * (pa - ccdMid - s * (l1 - ccdMid) + (pb - ccdMid - s * (l2 - ccdMid)));
+            if (Math.abs(d) > maxOffsetPx) continue;
+            const sBin = Math.round(s / 0.015);
+            const dBin = Math.round(d / 4.0);
+            const key = `${sBin}:${dBin}`;
+            const prev = pxPairBins.get(key);
+            if (prev) {
+              prev.score += 1;
+              prev.sumS += s;
+              prev.sumD += d;
+              prev.count += 1;
+            } else {
+              pxPairBins.set(key, { score: 1, sumS: s, sumD: d, count: 1 });
+            }
+          }
+        }
+      }
+    }
+  }
+  const topPxPairs = Array.from(pxPairBins.values())
+    .sort((x, y) => y.score - x.score)
+    .slice(0, 24);
+  for (const bin of topPxPairs) {
+    pxCandidates.push({ s: bin.sumS / bin.count, d: bin.sumD / bin.count });
+  }
+
+  const predictFromPxAffine = (s: number, d: number) => (_sc: PrecomputedScan, line: PrecomputedLine) =>
+    ccdMid + s * (line.predPx - ccdMid) + d;
+
+  let bestPxS = 1;
+  let bestPxD = 0;
+  let bestPxEval = identityEval;
+  for (const cand of pxCandidates) {
+    const penalty = Math.abs(cand.s - 1) * 4 + Math.abs(cand.d) * 0.02;
+    const ev = evaluateWarp(predictFromPxAffine(cand.s, cand.d), tolPx, penalty);
+    if (ev.score > bestPxEval.score) {
+      bestPxEval = ev;
+      bestPxS = cand.s;
+      bestPxD = cand.d;
+    }
+  }
+
+  // Refine winning pixel affine transform via 3 iterations of OLS
+  for (let iter = 0; iter < 3; iter++) {
+    if (bestPxEval.matches.length < 3) break;
+    const xs = bestPxEval.matches.map((m) => m.predPx - ccdMid);
+    const ys = bestPxEval.matches.map((m) => m.pixel - ccdMid);
+    const fit = fitLine1D(xs, ys);
+    if (!fit || fit.slope < 0.65 || fit.slope > 1.45 || Math.abs(fit.intercept) > maxOffsetPx * 1.2) {
+      break;
+    }
+    const penalty = Math.abs(fit.slope - 1) * 4 + Math.abs(fit.intercept) * 0.02;
+    const ev = evaluateWarp(predictFromPxAffine(fit.slope, fit.intercept), tolPx, penalty);
+    if (ev.score >= bestPxEval.score - 0.5) {
+      bestPxS = fit.slope;
+      bestPxD = fit.intercept;
+      bestPxEval = ev;
+    } else {
+      break;
+    }
+  }
+
+  // 4. Pick the overall winner across Identity, Wavenumber Affine, and Pixel Affine
+  let winnerEval = identityEval;
+  let alignmentMode: AffineLineMatchDiagnostics['alignmentMode'] = 'identity';
+  if (bestWnEval.score > winnerEval.score) {
+    winnerEval = bestWnEval;
+    alignmentMode = 'wavenumberAffine';
+  }
+  if (bestPxEval.score > winnerEval.score) {
+    winnerEval = bestPxEval;
+    alignmentMode = 'pixelAffine';
+  }
+
+  // 5. Optional 4-parameter bilinear polish: obsPx - ccdMid = d0 + d1*u + (s0 + s1*u)*(predPx - ccdMid)
+  //    Simultaneously handles combined uniform offset + CCD squash/stretch + sweep-range squash/stretch.
+  let finalD0 = alignmentMode === 'pixelAffine' ? bestPxD : 0;
+  let finalD1 = 0;
+  let finalS0 = alignmentMode === 'pixelAffine' ? bestPxS : 1;
+  let finalS1 = 0;
+
+  const distinctU = new Set(winnerEval.matches.map((m) => m.u.toFixed(3)));
+  if (winnerEval.matches.length >= 12 && distinctU.size >= 3) {
+    let currentBilinear = winnerEval;
+    for (let iter = 0; iter < 2; iter++) {
+      const mList = currentBilinear.matches;
+      const ATA = Array.from({ length: 4 }, () => [0, 0, 0, 0]);
+      const ATb = [0, 0, 0, 0];
+      for (const m of mList) {
+        const dp = m.predPx - ccdMid;
+        const y = m.pixel - ccdMid;
+        const f = [1, m.u, dp, m.u * dp];
+        for (let a = 0; a < 4; a++) {
+          ATb[a] += f[a] * y;
+          for (let b = 0; b < 4; b++) {
+            ATA[a][b] += f[a] * f[b];
+          }
+        }
+      }
+      // Small ridge regularization for numerical stability
+      ATA[1][1] += 1e-4;
+      ATA[3][3] += 1e-4;
+      const coeff = solveLinearSystem(ATA, ATb);
+      if (!coeff) break;
+      const [d0, d1, s0, s1] = coeff;
+      if (
+        !Number.isFinite(d0) ||
+        !Number.isFinite(d1) ||
+        !Number.isFinite(s0) ||
+        !Number.isFinite(s1) ||
+        s0 < 0.65 ||
+        s0 > 1.45 ||
+        Math.abs(s1) > 0.35 ||
+        Math.abs(d0) > maxOffsetPx * 1.2 ||
+        Math.abs(d1) > maxOffsetPx * 1.2
+      ) {
+        break;
+      }
+      const penalty =
+        Math.abs(s0 - 1) * 4 +
+        Math.abs(s1) * 8 +
+        Math.abs(d0) * 0.02 +
+        Math.abs(d1) * 0.04;
+      const ev = evaluateWarp(
+        (sc, line) => ccdMid + d0 + d1 * sc.u + (s0 + s1 * sc.u) * (line.predPx - ccdMid),
+        tolPx,
+        penalty,
+      );
+      if (ev.score > currentBilinear.score + 5) {
+        currentBilinear = ev;
+        finalD0 = d0;
+        finalD1 = d1;
+        finalS0 = s0;
+        finalS1 = s1;
+        alignmentMode = 'bilinear';
+      } else {
+        break;
+      }
+    }
+    winnerEval = currentBilinear;
+  }
+
+  // Compute summary pixel & wavenumber diagnostics from the final winning matches
+  let diagWnScale = bestWnA;
+  let diagWnOffset = bestWnB;
+  if (winnerEval.matches.length >= 3) {
+    const wnFit = fitLine1D(
+      winnerEval.matches.map((m) => m.lineCm1 - wnMid),
+      winnerEval.matches.map((m) => m.obsWn - wnMid),
+    );
+    if (wnFit) {
+      diagWnScale = wnFit.slope;
+      diagWnOffset = wnFit.intercept;
+    }
+    if (alignmentMode !== 'bilinear') {
+      const pxFit = fitLine1D(
+        winnerEval.matches.map((m) => m.predPx - ccdMid),
+        winnerEval.matches.map((m) => m.pixel - ccdMid),
+      );
+      if (pxFit) {
+        finalS0 = pxFit.slope;
+        finalD0 = pxFit.intercept;
+      }
+    }
+  }
+
+  return {
+    pairs: winnerEval.matches.map((m) => ({
+      lineCm1: m.lineCm1,
+      pixel: m.pixel,
+      step: m.step,
+    })),
+    diagnostics: {
+      pixelScale: finalS0,
+      pixelOffset: finalD0,
+      rangeOffsetSlope: finalD1,
+      rangeScaleSlope: finalS1,
+      wnScale: diagWnScale,
+      wnOffset: diagWnOffset,
+      alignmentMode,
+    },
+  };
+}
+
 /**
  * Build a full Renishaw `GratingCalInfo` purely from the raw CCD scans inside a
  * `*_GratingCalData.wdf` file and the expected emission peak positions in a `.lns` file,
@@ -2278,6 +2966,25 @@ export function buildCalInfoFromWdfScansAndLines(
     return kept.length >= 10 ? kept : rawPairs;
   };
 
+  const matchScanPeaksAffine = (
+    params: number[],
+    tolPx: number,
+  ): Array<{ lineCm1: number; pixel: number; step: number }> => {
+    const model = makeModel(params);
+    const scanInputs: CalibrationScanPeaksInput[] = [];
+    for (const sc of scans) {
+      const step = Math.round(solveMotorStepForCenterWavenumber(sc.centerWn, model));
+      if (!Number.isFinite(step)) continue;
+      scanInputs.push({ centerWn: sc.centerWn, step, peaks: sc.peaks });
+    }
+    return matchScanPeaksToLinesAffine(scanInputs, linesFile, model, {
+      xMinPix,
+      xMaxPix,
+      edgeMargin,
+      tolPx,
+    }).pairs;
+  };
+
   let bestParams = initGuesses[0];
   let bestInitScore = -1;
   let bestInitCount = 0;
@@ -2285,10 +2992,10 @@ export function buildCalInfoFromWdfScansAndLines(
 
   for (const guess of initGuesses) {
     const tightPairs = matchScanPeaksToLines(guess, 4);
-    const coarsePairs = matchScanPeaksToLines(guess, 35);
+    const affinePairs = matchScanPeaksAffine(guess, 8);
     let tightBonus = 0;
     let isTight = false;
-    if (tightPairs.length >= 16 && tightPairs.length >= coarsePairs.length * 0.75) {
+    if (tightPairs.length >= 16 && tightPairs.length >= affinePairs.length * 0.75) {
       const mod = makeModel(guess);
       const errs = tightPairs
         .map((r) => Math.abs(computeAbsWavenumberAtPixel(r.pixel, r.step, mod) - r.lineCm1))
@@ -2300,10 +3007,10 @@ export function buildCalInfoFromWdfScansAndLines(
         isTight = true;
       }
     }
-    const score = tightBonus + coarsePairs.length;
+    const score = tightBonus + affinePairs.length;
     if (score > bestInitScore) {
       bestInitScore = score;
-      bestInitCount = Math.max(tightPairs.length, coarsePairs.length);
+      bestInitCount = Math.max(tightPairs.length, affinePairs.length);
       bestParams = [...guess];
       startsTightlyAligned = isTight;
     }
@@ -2443,21 +3150,29 @@ export function buildCalInfoFromWdfScansAndLines(
   let pairs: Array<{ lineCm1: number; pixel: number; step: number }> = [];
 
   if (!startsTightlyAligned) {
-    // Stage 1: coarse match (±35 px), reject severe outliers, fit includedAngle, focalLength, c0
-    pairs = filterInlierPairs(matchScanPeaksToLines(params, 35), params, 30, 120);
+    // Stage 1: affine-aligned match (handles offset, squashed, and stretched spectra), fit includedAngle, focalLength, c0
+    pairs = matchScanPeaksAffine(params, 8);
     if (pairs.length >= 8) {
       params = runLmFit(params, pairs, [1, 2, 4], 25).params;
     }
 
-    // Stage 2: medium match (±10 px), reject outliers, add focalLengthCorrection, c2, c3
-    pairs = filterInlierPairs(matchScanPeaksToLines(params, 10), params, 6, 30);
+    // Stage 2: medium match (±10 px, falling back to affine if needed), add focalLengthCorrection, c2, c3
+    const stage2Direct = filterInlierPairs(matchScanPeaksToLines(params, 10), params, 6, 30);
+    pairs =
+      stage2Direct.length >= pairs.length * 0.75
+        ? stage2Direct
+        : matchScanPeaksAffine(params, 8);
     if (pairs.length >= 12) {
       params = runLmFit(params, pairs, [1, 2, 3, 4, 6, 7], 30).params;
     }
   }
 
   // Stage 3: tight match (±4 px), reject outlier peak mismatches, fit full 5th-order lens polynomial
-  pairs = filterInlierPairs(matchScanPeaksToLines(params, 4), params, 1.5, 4.0);
+  const stage3Direct = filterInlierPairs(matchScanPeaksToLines(params, 4), params, 1.5, 4.0);
+  pairs =
+    stage3Direct.length >= Math.max(14, pairs.length * 0.75)
+      ? stage3Direct
+      : matchScanPeaksAffine(params, 6);
   if (pairs.length >= 14) {
     const stage3Weights =
       weighting === 'weighted' ? computeBalancedFitWeights(pairs, params) : undefined;
@@ -2465,7 +3180,11 @@ export function buildCalInfoFromWdfScansAndLines(
   }
 
   // Stage 4: final tight re-match (±3 px) with final motor steps and polish fit
-  pairs = filterInlierPairs(matchScanPeaksToLines(params, 3), params, 1.2, 3.5);
+  const stage4Direct = filterInlierPairs(matchScanPeaksToLines(params, 3), params, 1.2, 3.5);
+  pairs =
+    stage4Direct.length >= Math.max(14, pairs.length * 0.75)
+      ? stage4Direct
+      : matchScanPeaksAffine(params, 6);
   let finalWeights: number[] | undefined;
   if (pairs.length >= 14) {
     finalWeights =
@@ -2645,6 +3364,77 @@ function registryHasCalibratedTrack(summary: RegistryAnalysisSummary): boolean {
 }
 
 /**
+ * Return all loaded `.reg` / `.rrg` files containing calibratable grating parameters,
+ * sorted newest-first (date stamp, timestamp, calibrated status, `_sys` tie-breaker).
+ */
+export function listCalibrationRegistries<T extends RegistryCalibrationSourceCandidate>(
+  registryFiles: readonly T[],
+  options?: {
+    wdf?: WdfFile | null;
+    wdfFileName?: string | null;
+    calInfo?: GratingCalInfo | null;
+  },
+): {
+  registries: T[];
+  latestRegistry: T | null;
+} {
+  const valid = registryFiles.filter((r) => registryHasCalibratableGrating(r.summary));
+  if (valid.length === 0) {
+    return { registries: [], latestRegistry: null };
+  }
+
+  const rankCandidate = (r: T): [number, number, number, number] => {
+    const fnDate = parseRegistryFilenameDateStamp(r.fileName) ?? 0;
+    const tsMs = r.summary.metadata.lastCollectionTimestamp
+      ? Date.parse(r.summary.metadata.lastCollectionTimestamp) || 0
+      : 0;
+    const isCalibrated = registryHasCalibratedTrack(r.summary) ? 1 : 0;
+    const isSys = /_sys\.(rrg|reg)$/i.test(r.fileName) ? 1 : 0;
+    return [fnDate, tsMs, isCalibrated, isSys];
+  };
+
+  const compareDesc = (a: T, b: T): number => {
+    const ra = rankCandidate(a);
+    const rb = rankCandidate(b);
+    for (let k = 0; k < ra.length; k++) {
+      if (ra[k] !== rb[k]) return rb[k] - ra[k];
+    }
+    return a.fileName.localeCompare(b.fileName, undefined, { numeric: true, sensitivity: 'base' });
+  };
+
+  const sorted = [...valid].sort(compareDesc);
+
+  let preferredPool = sorted;
+  const targetSerial =
+    options?.wdf?.summary.spectrometerSerialNumber?.trim().toLowerCase() ||
+    options?.calInfo?.instrumentSerial?.trim().toLowerCase() ||
+    null;
+  if (targetSerial) {
+    const serialMatches = preferredPool.filter(
+      (r) => r.summary.metadata.instrumentSerialNumber?.trim().toLowerCase() === targetSerial,
+    );
+    if (serialMatches.length > 0) {
+      preferredPool = serialMatches;
+    }
+  }
+
+  const targetGroove = options?.wdf
+    ? extractGrooveDensityFromWdf(options.wdf, options.wdfFileName)
+    : options?.calInfo?.grooveDensity ?? null;
+  if (targetGroove !== null) {
+    const grooveMatches = preferredPool.filter((r) =>
+      registryHasMatchingGroove(r.summary, targetGroove),
+    );
+    if (grooveMatches.length > 0) {
+      preferredPool = grooveMatches;
+    }
+  }
+
+  const latestRegistry = preferredPool[0] ?? sorted[0] ?? null;
+  return { registries: sorted, latestRegistry };
+}
+
+/**
  * Select the latest loaded system `.reg` / `.rrg` file containing grating calibration parameters
  * for a given `GratingCalData` WDF file.
  *
@@ -2659,77 +3449,24 @@ export function selectLatestCalibrationRegistry<T extends RegistryCalibrationSou
   wdf?: WdfFile | null,
   wdfFileName?: string | null,
 ): T | null {
-  const valid = registryFiles.filter((r) => registryHasCalibratableGrating(r.summary));
-  if (valid.length === 0) return null;
-
-  let pool = valid;
-
-  const wdfSerial = wdf?.summary.spectrometerSerialNumber?.trim().toLowerCase() || null;
-  if (wdfSerial) {
-    const serialMatches = pool.filter(
-      (r) => r.summary.metadata.instrumentSerialNumber?.trim().toLowerCase() === wdfSerial,
-    );
-    if (serialMatches.length > 0) {
-      pool = serialMatches;
-    }
-  }
-
-  if (wdf) {
-    const targetGroove = extractGrooveDensityFromWdf(wdf, wdfFileName);
-    const grooveMatches = pool.filter((r) => registryHasMatchingGroove(r.summary, targetGroove));
-    if (grooveMatches.length > 0) {
-      pool = grooveMatches;
-    }
-  }
-
-  const rankCandidate = (r: T): [number, number, number, number] => {
-    const fnDate = parseRegistryFilenameDateStamp(r.fileName) ?? 0;
-    const tsMs = r.summary.metadata.lastCollectionTimestamp
-      ? Date.parse(r.summary.metadata.lastCollectionTimestamp) || 0
-      : 0;
-    const isCalibrated = registryHasCalibratedTrack(r.summary) ? 1 : 0;
-    const isSys = /_sys\.(rrg|reg)$/i.test(r.fileName) ? 1 : 0;
-    return [fnDate, tsMs, isCalibrated, isSys];
-  };
-
-  let best = pool[0];
-  let bestRank = rankCandidate(best);
-  for (let i = 1; i < pool.length; i++) {
-    const cand = pool[i];
-    const r = rankCandidate(cand);
-    for (let k = 0; k < r.length; k++) {
-      if (r[k] !== bestRank[k]) {
-        if (r[k] > bestRank[k]) {
-          best = cand;
-          bestRank = r;
-        }
-        break;
-      }
-    }
-  }
-  return best;
+  return listCalibrationRegistries(registryFiles, { wdf, wdfFileName }).latestRegistry;
 }
 
-function selectBestRegistryTrackForWdf(
+function selectBestRegistryTrackForTarget(
   summary: RegistryAnalysisSummary,
-  wdf: WdfFile,
-  wdfFileName: string,
+  target: {
+    grooveDensity: number;
+    laserStr: string;
+    gratingStr: string;
+    fallbackFileName?: string;
+  },
 ): { grating: GratingRecord; track: GratingCalibrationTrack } | null {
-  const wxda = wdf.propertySets['WXDA'];
-  const wdfLaserStr =
-    typeof wxda?.['LaserName'] === 'string' && wxda['LaserName'].trim()
-      ? wxda['LaserName']
-      : wdfFileName;
-  const wdfGratingStr =
-    typeof wxda?.['GratingName'] === 'string' && wxda['GratingName'].trim()
-      ? wxda['GratingName']
-      : wdfFileName;
-  const targetGroove = extractGrooveDensityFromWdf(wdf, wdfFileName);
+  const targetGroove = target.grooveDensity;
   const targetLaserTok =
-    extractWavelengthToken(wdfLaserStr) ?? extractWavelengthToken(wdfFileName);
-  const targetModeHint = /hires/i.test(wdfLaserStr)
+    extractWavelengthToken(target.laserStr) ?? extractWavelengthToken(target.fallbackFileName);
+  const targetModeHint = /hires/i.test(target.laserStr)
     ? 'hires'
-    : /hisens/i.test(wdfLaserStr)
+    : /hisens/i.test(target.laserStr)
       ? 'hisens'
       : null;
 
@@ -2753,7 +3490,7 @@ function selectBestRegistryTrackForWdf(
       if (trackGroove === targetGroove) score += 80;
       if (
         grating.gratingName &&
-        normalizeLabel(grating.gratingName) === normalizeLabel(wdfGratingStr)
+        normalizeLabel(grating.gratingName) === normalizeLabel(target.gratingStr)
       ) {
         score += 30;
       }
@@ -2785,10 +3522,141 @@ function selectBestRegistryTrackForWdf(
   return bestPair;
 }
 
+function selectBestRegistryTrackForWdf(
+  summary: RegistryAnalysisSummary,
+  wdf: WdfFile,
+  wdfFileName: string,
+): { grating: GratingRecord; track: GratingCalibrationTrack } | null {
+  const wxda = wdf.propertySets['WXDA'];
+  const wdfLaserStr =
+    typeof wxda?.['LaserName'] === 'string' && wxda['LaserName'].trim()
+      ? wxda['LaserName']
+      : wdfFileName;
+  const wdfGratingStr =
+    typeof wxda?.['GratingName'] === 'string' && wxda['GratingName'].trim()
+      ? wxda['GratingName']
+      : wdfFileName;
+  return selectBestRegistryTrackForTarget(summary, {
+    grooveDensity: extractGrooveDensityFromWdf(wdf, wdfFileName),
+    laserStr: wdfLaserStr,
+    gratingStr: wdfGratingStr,
+    fallbackFileName: wdfFileName,
+  });
+}
+
+/**
+ * Evaluate the grating calibration parameters from a selected `.reg` / `.rrg` registry file
+ * directly against an existing `CalInfo.txt` file's `(lineCm1, pixel, step)` observations,
+ * even when no companion `GratingCalData.wdf` is loaded.
+ */
+export function buildCalInfoFromRegistryForCalInfo(
+  registryFile: RegistryCalibrationSourceCandidate,
+  baseCalInfo: GratingCalInfo,
+  baseFileName?: string,
+): BuiltGratingCalInfoResult | null {
+  const matched = selectBestRegistryTrackForTarget(registryFile.summary, {
+    grooveDensity: baseCalInfo.grooveDensity,
+    laserStr: baseCalInfo.laserName ?? baseFileName ?? baseCalInfo.sourceName,
+    gratingStr: baseCalInfo.gratingName ?? `${baseCalInfo.grooveDensity} l/mm`,
+    fallbackFileName: baseFileName ?? baseCalInfo.sourceName,
+  });
+  if (!matched) return null;
+
+  const { grating, track } = matched;
+  const grooveDensity = track.grooveDensity ?? baseCalInfo.grooveDensity;
+  const spectralOrder =
+    track.gratingOrder && track.gratingOrder > 0
+      ? track.gratingOrder
+      : baseCalInfo.spectralOrder;
+  const focalLengthMm = track.focalLength0!;
+  const focalLengthCorrection = track.focalLength1 ?? 0;
+
+  const rawAngle = track.includeAngle!;
+  const includedAngleDeg = Math.abs(rawAngle) <= Math.PI ? rawAngle * RAD_TO_DEG : rawAngle;
+  const rawZero = track.zeroOffset ?? 0;
+  const zeroOffsetDeg = Math.abs(rawZero) <= Math.PI ? rawZero * RAD_TO_DEG : rawZero;
+
+  const motorStepSizeStepsPerDeg =
+    grating.stepSize !== null && Number.isFinite(grating.stepSize) && Math.abs(grating.stepSize) > 1
+      ? grating.stepSize
+      : baseCalInfo.motorStepSizeStepsPerDeg;
+
+  const lensCorrection: [number, number, number, number, number, number] = track.lensDistortion
+    ? [
+        track.lensDistortion[0],
+        track.lensDistortion[1],
+        track.lensDistortion[2],
+        track.lensDistortion[3],
+        track.lensDistortion[4],
+        track.lensDistortion[5],
+      ]
+    : [0, 1, 0, 0, 0, 0];
+
+  const model: GratingCalInfo = {
+    ...baseCalInfo,
+    sourceName: registryFile.fileName,
+    instrumentSerial:
+      registryFile.summary.metadata.instrumentSerialNumber ?? baseCalInfo.instrumentSerial,
+    laserName: track.laserName ?? baseCalInfo.laserName,
+    gratingName: grating.gratingName ?? baseCalInfo.gratingName,
+    grooveDensity,
+    spectralOrder,
+    zeroOffsetDeg,
+    motorStepSizeStepsPerDeg,
+    includedAngleDeg,
+    focalLengthMm,
+    focalLengthCorrection,
+    lensCorrection,
+  };
+
+  let sse = 0;
+  const errorRows: GratingCalErrorRow[] = baseCalInfo.errorRows
+    .map((row) => {
+      const wnPred = computeAbsWavenumberAtPixel(row.pixel, row.step, model);
+      const err = Number.isFinite(wnPred) ? wnPred - row.lineCm1 : 0;
+      return {
+        lineCm1: row.lineCm1,
+        pixel: row.pixel,
+        step: row.step,
+        errorCm1: Math.round(err * 1000) / 1000,
+      };
+    })
+    .sort((a, b) => (a.step !== b.step ? a.step - b.step : a.lineCm1 - b.lineCm1));
+
+  for (const r of errorRows) sse += r.errorCm1 * r.errorCm1;
+  const rmsDeviation = errorRows.length > 0 ? Math.sqrt(sse / errorRows.length) : null;
+  const equalBandRmsDeviation = computeEqualBandRms(errorRows);
+  const uniqueSteps = Array.from(new Set(errorRows.map((r) => r.step))).sort((a, b) => a - b);
+
+  const trackLabelParts = [
+    registryFile.fileName,
+    track.laserName || track.laserKey || null,
+    grating.gratingName || `${grooveDensity} l/mm`,
+    track.calibrationStatus === 0 ? 'uncalibrated default' : null,
+  ].filter(Boolean);
+
+  return {
+    fileName: baseFileName ?? baseCalInfo.sourceName,
+    method: 'registry',
+    matchedPeaks: errorRows.length,
+    scansUsed: uniqueSteps.length,
+    calInfo: {
+      ...model,
+      rmsDeviation,
+      weightedRmsDeviation: null,
+      equalBandRmsDeviation,
+      sourceDetail: trackLabelParts.join(' · '),
+      errorRows,
+      uniqueSteps,
+      fitVerificationRmsDiff: 0,
+    },
+  };
+}
+
 /**
  * Build a `GratingCalInfo` using the grating calibration parameters stored in a Renishaw
  * `.reg` / `.rrg` registry file, evaluated against the active `GratingCalData.wdf` peaks
- * (`XCAL` triples when present, or raw scan peaks matched to `.lns` otherwise).
+ * (`XCAL` triples when present, or raw scan peaks matched to `.lns` via affine alignment otherwise).
  */
 export function buildCalInfoFromRegistry(
   registryFile: RegistryCalibrationSourceCandidate,
@@ -2869,7 +3737,7 @@ export function buildCalInfoFromRegistry(
     if (centerOrigin) {
       const xVals = wdf.xAxis.values;
       const edgeMargin = Math.max(8, Math.round(xVals.length * 0.008));
-      const matchedTriples: Array<{ lineCm1: number; pixel: number; step: number }> = [];
+      const scanInputs: CalibrationScanPeaksInput[] = [];
       const totalSpectra = Math.min(wdf.header.spectraCollected, centerOrigin.values.length);
       for (let s = 0; s < totalSpectra; s++) {
         const cwn = Number(centerOrigin.values[s]);
@@ -2878,31 +3746,20 @@ export function buildCalInfoFromRegistry(
         const step = Math.round(solveMotorStepForCenterWavenumber(cwn, model));
         if (!Number.isFinite(step)) continue;
         const peaks = detectCalibrationScanPeaks(getSpectrum(wdf, s), xVals);
-        for (const entry of options.linesFile.lines) {
-          const predPx = solvePixelForAbsWavenumber(entry.wavenumberCm1, step, model);
-          if (
-            !Number.isFinite(predPx) ||
-            predPx < xVals[0] + edgeMargin ||
-            predPx > xVals[xVals.length - 1] - edgeMargin
-          ) {
-            continue;
-          }
-          let bestPk: DetectedScanPeak | null = null;
-          let bestDist = 12;
-          for (const pk of peaks) {
-            const d = Math.abs(pk.pixel - predPx);
-            if (d < bestDist) {
-              bestDist = d;
-              bestPk = pk;
-            }
-          }
-          if (bestPk) {
-            matchedTriples.push({ lineCm1: entry.wavenumberCm1, pixel: bestPk.pixel, step });
-          }
+        if (peaks.length > 0) {
+          scanInputs.push({ centerWn: cwn, step, peaks });
         }
       }
-      if (matchedTriples.length >= 4) {
-        triples = matchedTriples;
+      if (scanInputs.length > 0) {
+        const affineResult = matchScanPeaksToLinesAffine(scanInputs, options.linesFile, model, {
+          xMinPix: xVals[0],
+          xMaxPix: xVals[xVals.length - 1],
+          edgeMargin,
+          tolPx: 8,
+        });
+        if (affineResult.pairs.length >= 4) {
+          triples = affineResult.pairs;
+        }
       }
     }
   }

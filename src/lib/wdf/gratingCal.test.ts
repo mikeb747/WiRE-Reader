@@ -4,8 +4,11 @@ import path from 'node:path';
 import test from 'node:test';
 import {
   buildCalInfoFromRegistry,
+  buildCalInfoFromRegistryForCalInfo,
   buildCalInfoFromWdf,
   buildCalInfoFromWdfScansAndLines,
+  listCalibrationRegistries,
+  matchScanPeaksToLinesAffine,
   computeAbsWavenumberAtPixel,
   computeCalInfoErrorScatterStats,
   computePerBandCalibrationSummary,
@@ -1004,6 +1007,162 @@ test('evaluateCalInfoWithOverrides preserves exact base RMS with empty overrides
   assert.equal(shiftedZero.isModified, true);
   assert.ok(shiftedZero.rmsDeviation !== null && shiftedZero.rmsDeviation > shiftedZero.baseRmsDeviation! + 1);
 });
+
+test('matchScanPeaksToLinesAffine matches peaks under uniform offset (+10 cm^-1), squashed, stretched, and combined distortions', () => {
+  const cal = parseGratingCalInfo(fs.readFileSync(CAL_INFO_PATH, 'utf8'), '405nm_2400_CalInfo.txt');
+  const uniqueLines = Array.from(new Set(cal.errorRows.map((r) => r.lineCm1))).sort((a, b) => a - b);
+  const lns = parseCalibrationLines(
+    uniqueLines.map((wn) => `${wn.toFixed(2)}\t10000`).join('\n'),
+    'test_405_xenon.lns',
+  );
+
+  // Build synthetic sweep scans from the true 405nm model with controlled distortions
+  const sweepCenters = [20600, 21000, 21400, 21800, 22200, 22600, 23000, 23400, 23800, 24200];
+  const wnMid = 0.5 * (sweepCenters[0] + sweepCenters[sweepCenters.length - 1]);
+  const ccdMid = 520;
+
+  const generateDistortedScans = (opts: {
+    wnOffset?: number;
+    wnScale?: number;
+    pixelScale?: number;
+    pixelOffset?: number;
+  }) => {
+    const scans = [];
+    const expectedMatches = new Map<string, number>();
+    for (const cwn of sweepCenters) {
+      const step = Math.round(solveMotorStepForCenterWavenumber(cwn, cal));
+      const peaks: Array<{ pixel: number; intensity: number }> = [];
+      for (const entry of lns.lines) {
+        const warpedWn = wnMid + (opts.wnScale ?? 1) * (entry.wavenumberCm1 - wnMid) + (opts.wnOffset ?? 0);
+        const basePx = solvePixelForAbsWavenumber(warpedWn, step, cal);
+        if (!Number.isFinite(basePx)) continue;
+        const obsPx = ccdMid + (opts.pixelScale ?? 1) * (basePx - ccdMid) + (opts.pixelOffset ?? 0);
+        if (obsPx >= 20 && obsPx <= 1020) {
+          peaks.push({ pixel: obsPx, intensity: 12000 });
+          expectedMatches.set(`${step}:${entry.wavenumberCm1.toFixed(2)}`, obsPx);
+        }
+      }
+      // Inject a couple of spurious noise peaks to verify one-to-one robustness
+      peaks.push({ pixel: 95, intensity: 2500 }, { pixel: 945, intensity: 2500 });
+      scans.push({ centerWn: cwn, step, peaks });
+    }
+    return { scans, expectedMatches };
+  };
+
+  const verifyMatches = (
+    label: string,
+    result: ReturnType<typeof matchScanPeaksToLinesAffine>,
+    expected: Map<string, number>,
+  ) => {
+    assert.ok(
+      result.pairs.length >= Math.floor(expected.size * 0.9),
+      `${label}: expected at least 90% of ${expected.size} peaks matched, got ${result.pairs.length}`,
+    );
+    let exactCount = 0;
+    for (const pair of result.pairs) {
+      const expPx = expected.get(`${pair.step}:${pair.lineCm1.toFixed(2)}`);
+      if (expPx !== undefined && Math.abs(pair.pixel - expPx) < 0.05) {
+        exactCount += 1;
+      }
+    }
+    assert.ok(
+      exactCount >= Math.floor(expected.size * 0.9),
+      `${label}: expected >=90% exact peak-to-line matches (${expected.size}), got ${exactCount}`,
+    );
+  };
+
+  // Case 1: Uniform +10 cm^-1 offset (all lines +10 cm^-1 out from centre)
+  const offset10 = generateDistortedScans({ wnOffset: 10 });
+  const resOffset10 = matchScanPeaksToLinesAffine(offset10.scans, lns, cal, {
+    xMinPix: 0,
+    xMaxPix: 1039,
+    tolPx: 6,
+  });
+  verifyMatches('Uniform +10 cm^-1 offset', resOffset10, offset10.expectedMatches);
+  assert.ok(Math.abs(resOffset10.diagnostics.wnOffset - 10) < 1.0);
+
+  // Case 2: Large -35 cm^-1 uniform offset (way beyond old naive ±12 px tolerance)
+  const offsetNeg35 = generateDistortedScans({ wnOffset: -35 });
+  const resOffsetNeg35 = matchScanPeaksToLinesAffine(offsetNeg35.scans, lns, cal, {
+    xMinPix: 0,
+    xMaxPix: 1039,
+    tolPx: 6,
+  });
+  verifyMatches('Uniform -35 cm^-1 offset', resOffsetNeg35, offsetNeg35.expectedMatches);
+  assert.ok(Math.abs(resOffsetNeg35.diagnostics.wnOffset - -35) < 1.5);
+
+  // Case 3: Squashed across range (low end +ve, high end -ve -> wnScale < 1)
+  const squashedRange = generateDistortedScans({ wnScale: 0.988 });
+  const resSquashedRange = matchScanPeaksToLinesAffine(squashedRange.scans, lns, cal, {
+    xMinPix: 0,
+    xMaxPix: 1039,
+    tolPx: 6,
+  });
+  verifyMatches('Squashed across range', resSquashedRange, squashedRange.expectedMatches);
+  assert.ok(resSquashedRange.diagnostics.wnScale < 0.995);
+
+  // Case 4: Stretched across range (low end -ve, high end +ve -> wnScale > 1)
+  const stretchedRange = generateDistortedScans({ wnScale: 1.012 });
+  const resStretchedRange = matchScanPeaksToLinesAffine(stretchedRange.scans, lns, cal, {
+    xMinPix: 0,
+    xMaxPix: 1039,
+    tolPx: 6,
+  });
+  verifyMatches('Stretched across range', resStretchedRange, stretchedRange.expectedMatches);
+  assert.ok(resStretchedRange.diagnostics.wnScale > 1.005);
+
+  // Case 5: Squashed across CCD (left end +ve, right end -ve -> pixelScale = 0.88)
+  const squashedCcd = generateDistortedScans({ pixelScale: 0.88 });
+  const resSquashedCcd = matchScanPeaksToLinesAffine(squashedCcd.scans, lns, cal, {
+    xMinPix: 0,
+    xMaxPix: 1039,
+    tolPx: 6,
+  });
+  verifyMatches('Squashed CCD (0.88x)', resSquashedCcd, squashedCcd.expectedMatches);
+  assert.ok(Math.abs(resSquashedCcd.diagnostics.pixelScale - 0.88) < 0.02);
+
+  // Case 6: Stretched across CCD (left end -ve, right end +ve -> pixelScale = 1.12) + offset (+28 px)
+  const stretchedCombined = generateDistortedScans({ pixelScale: 1.12, pixelOffset: 28 });
+  const resStretchedCombined = matchScanPeaksToLinesAffine(stretchedCombined.scans, lns, cal, {
+    xMinPix: 0,
+    xMaxPix: 1039,
+    tolPx: 6,
+  });
+  verifyMatches('Stretched CCD (1.12x) + 28px offset', resStretchedCombined, stretchedCombined.expectedMatches);
+  assert.ok(Math.abs(resStretchedCombined.diagnostics.pixelScale - 1.12) < 0.02);
+  assert.ok(Math.abs(resStretchedCombined.diagnostics.pixelOffset - 28) < 2.0);
+});
+
+test('listCalibrationRegistries and buildCalInfoFromRegistryForCalInfo allow evaluating alternate .reg versions on CalInfo.txt', () => {
+  const cal660 = parseGratingCalInfo(fs.readFileSync(CAL_INFO_660_PATH, 'utf8'), '660nm_1500_CalInfo.txt');
+  const reg1Bytes = fs.readFileSync(REG_VIRSA_2025_PATH);
+  const reg2Bytes = fs.readFileSync(REG_INVIA_2026_PATH);
+
+  const reg1 = {
+    id: 'reg-virsa-2025',
+    fileName: 'AJ4F17_20250813_sys.rrg',
+    folderName: 'Reg Backup',
+    summary: summarizeRegistry(parseRegistry(new Uint8Array(reg1Bytes), { sourceName: 'AJ4F17_20250813_sys.rrg' })),
+  };
+  const reg2 = {
+    id: 'reg-invia-2026',
+    fileName: 'F8UE48_20260407_sys.rrg',
+    folderName: 'Reg Backup',
+    summary: summarizeRegistry(parseRegistry(new Uint8Array(reg2Bytes), { sourceName: 'F8UE48_20260407_sys.rrg' })),
+  };
+
+  const listed = listCalibrationRegistries([reg1, reg2], { calInfo: cal660 });
+  assert.equal(listed.registries.length, 2);
+  assert.equal(listed.registries[0].id, 'reg-invia-2026'); // sorted newest-first
+
+  const evalReg1 = buildCalInfoFromRegistryForCalInfo(reg1, cal660, '660nm_1500_CalInfo.txt');
+  assert.ok(evalReg1 !== null);
+  assert.equal(evalReg1.method, 'registry');
+  assert.equal(evalReg1.calInfo.errorRows.length, cal660.errorRows.length);
+  assert.ok(evalReg1.calInfo.sourceDetail?.includes('AJ4F17_20250813_sys.rrg'));
+  assert.ok(evalReg1.calInfo.rmsDeviation !== null && Number.isFinite(evalReg1.calInfo.rmsDeviation));
+});
+
 
 
 

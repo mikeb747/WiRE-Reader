@@ -35,13 +35,13 @@ import {
   isGratingCalDataWdf,
   isPixelAxisWdf,
   isSpatialMap2D,
+  listCalibrationRegistries,
   matchCalInfoToWdf,
   matchLinesFileToWdf,
   projectCalibrationLinesForDisplay,
   resolveCalibrationLaserWavenumber,
   resolveSpectrumGratingPosition,
   samplePeakCurve,
-  selectLatestCalibrationRegistry,
   smoothSpectrumSavitzkyGolay,
   subtractBaseline,
   WdfDataUnits,
@@ -66,6 +66,10 @@ import {
 } from '../lib/format';
 import { CCD_FWHM_TARGET, classifyCcdFwhmSample } from '../lib/signoffReport';
 import { CalInfoScatterPlot } from './CalInfoScatterPlot';
+import {
+  CalibrationParametersBar,
+  type CalibrationRegistryOption,
+} from './CalibrationParametersBar';
 import { DataArithmeticModal } from './DataArithmeticModal';
 import { ScanMapChart, type ActiveIntegrationWindow } from './ScanMapChart';
 import { SpatialMapOverlay } from './SpatialMapOverlay';
@@ -713,6 +717,9 @@ export function SpectrumView({
   const [calParamSourceBySample, setCalParamSourceBySample] = useState<
     Record<string, CalibrationParameterSource>
   >({});
+  const [calRegistryOverrideBySample, setCalRegistryOverrideBySample] = useState<
+    Record<string, string>
+  >({});
   const [calLinesOverrideBySample, setCalLinesOverrideBySample] = useState<Record<string, string>>({});
   const scansFitCacheRef = useRef<
     Map<string, { file: LoadedCalInfoFile | null; error: string | null }>
@@ -948,24 +955,53 @@ export function SpectrumView({
     embeddedWdfCalInfo,
   ]);
 
-  // Source 2: Latest loaded system .reg / .rrg file containing matching grating calibration parameters
-  const latestRegistryCandidate = useMemo(
-    () => (isActivePixelAxis ? selectLatestCalibrationRegistry(registryFiles, wdf, fileName) : null),
+  // Source 2: Loaded system .reg / .rrg files containing calibratable grating parameters (defaults to latest, user-selectable via dropdown)
+  const { registries: calibratableRegistries, latestRegistry: latestRegistryCandidate } = useMemo(
+    () =>
+      isActivePixelAxis
+        ? listCalibrationRegistries(registryFiles, { wdf, wdfFileName: fileName })
+        : { registries: [] as LoadedRegistryFile[], latestRegistry: null },
     [isActivePixelAxis, registryFiles, wdf, fileName],
   );
 
+  const selectedRegistryCandidate = useMemo(() => {
+    if (!isActivePixelAxis) return null;
+    const overrideId = calRegistryOverrideBySample[activeSampleId];
+    if (overrideId) {
+      const found = calibratableRegistries.find((r) => r.id === overrideId);
+      if (found) return found;
+    }
+    return latestRegistryCandidate ?? calibratableRegistries[0] ?? null;
+  }, [
+    isActivePixelAxis,
+    calRegistryOverrideBySample,
+    activeSampleId,
+    calibratableRegistries,
+    latestRegistryCandidate,
+  ]);
+
+  const calRegistryOptions = useMemo<CalibrationRegistryOption[]>(
+    () =>
+      calibratableRegistries.map((r) => ({
+        id: r.id,
+        fileName: r.fileName,
+        isLatest: latestRegistryCandidate?.id === r.id,
+      })),
+    [calibratableRegistries, latestRegistryCandidate],
+  );
+
   const registryCalInfo = useMemo<LoadedCalInfoFile | null>(() => {
-    if (!isActivePixelAxis || !latestRegistryCandidate) return null;
-    const built = buildCalInfoFromRegistry(latestRegistryCandidate, wdf, {
+    if (!isActivePixelAxis || !selectedRegistryCandidate) return null;
+    const built = buildCalInfoFromRegistry(selectedRegistryCandidate, wdf, {
       wdfFileName: fileName,
       linesFile: activeCalLinesFile?.linesFile ?? null,
     });
     if (!built) return null;
     return {
-      id: `reg-cal:${activeSampleId}:${latestRegistryCandidate.id}`,
+      id: `reg-cal:${activeSampleId}:${selectedRegistryCandidate.id}`,
       fileName: built.fileName,
-      folderName: latestRegistryCandidate.folderName,
-      sourceLabel: latestRegistryCandidate.fileName,
+      folderName: selectedRegistryCandidate.folderName,
+      sourceLabel: selectedRegistryCandidate.fileName,
       calInfo: built.calInfo,
       isBuilt: true,
       buildMethod: 'registry',
@@ -973,7 +1009,7 @@ export function SpectrumView({
     };
   }, [
     isActivePixelAxis,
-    latestRegistryCandidate,
+    selectedRegistryCandidate,
     wdf,
     fileName,
     activeCalLinesFile,
@@ -4598,134 +4634,33 @@ export function SpectrumView({
 
       {/* Calibration Parameter Source Selector (positioned below Spectrum Index and directly above Calibration Error Scatter Plot) */}
       {!isFullscreen && !isMultiOverlay && isActivePixelAxis && (
-        <div
-          data-testid="cal-param-source-bar"
-          className="bg-white border border-slate-200 rounded px-4 py-2 space-y-1 text-xs"
-        >
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5 min-w-0">
-              <span className="text-[11px] font-semibold text-slate-700 whitespace-nowrap">
-                Calibration Parameters:
-              </span>
-              <div
-                role="group"
-                aria-label="Calibration parameter source"
-                data-testid="cal-param-source-selector"
-                className="inline-flex flex-wrap items-center rounded border border-indigo-200/90 bg-white overflow-hidden divide-x divide-indigo-100"
-              >
-                {(
-                  [
-                    {
-                      id: 'calInfo',
-                      label: 'CalInfo.txt',
-                      available: Boolean(uploadedCalInfoFile),
-                      tooltip: uploadedCalInfoFile
-                        ? `Use parameters saved in ${uploadedCalInfoFile.fileName}`
-                        : 'Load a *_CalInfo.txt file to enable',
-                    },
-                    {
-                      id: 'registry',
-                      label: 'Latest .reg',
-                      available: Boolean(registryCalInfo),
-                      tooltip: latestRegistryCandidate
-                        ? `Use grating calibration parameters from ${latestRegistryCandidate.fileName}`
-                        : 'Load a Renishaw .reg / .rrg file with grating calibration parameters to enable',
-                    },
-                    {
-                      id: 'wdf',
-                      label: '.wdf File',
-                      available: Boolean(embeddedWdfCalInfo),
-                      tooltip: embeddedWdfCalInfo
-                        ? 'Use calibration parameters embedded inside this .wdf file (WARA + XCAL)'
-                        : 'This .wdf file has no embedded WARA + XCAL calibration parameters',
-                    },
-                    {
-                      id: 'scansUnweighted',
-                      label: 'Scans + .lns (Unweighted)',
-                      available: Boolean(activeCalLinesFile),
-                      tooltip: activeCalLinesFile
-                        ? `Fit unweighted cm⁻¹ least-squares model from scan peaks + ${activeCalLinesFile.fileName}`
-                        : 'Load a matching .lns file to fit from GratingCalData scans',
-                    },
-                    {
-                      id: 'scansWeighted',
-                      label: 'Scans + .lns (Weighted)',
-                      available: Boolean(activeCalLinesFile),
-                      tooltip: activeCalLinesFile
-                        ? `Fit band-count & dispersion-weighted model (1 / [N_band · (cm⁻¹/px)²]) from scan peaks + ${activeCalLinesFile.fileName}`
-                        : 'Load a matching .lns file to fit weighted model from GratingCalData scans',
-                    },
-                  ] as const
-                ).map((opt) => {
-                  const isActive = effectiveCalParamSource === opt.id;
-                  return (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      data-testid={`cal-source-${opt.id}`}
-                      aria-pressed={isActive}
-                      disabled={!opt.available}
-                      title={opt.tooltip}
-                      onClick={() =>
-                        setCalParamSourceBySample((prev) => ({
-                          ...prev,
-                          [activeSampleId]: opt.id,
-                        }))
-                      }
-                      className={`px-2.5 py-1 text-[11px] font-medium whitespace-nowrap transition-colors ${
-                        !opt.available
-                          ? 'text-slate-400 bg-slate-50/70 cursor-not-allowed'
-                          : isActive
-                            ? 'bg-indigo-600 text-white cursor-pointer'
-                            : 'text-slate-700 hover:bg-indigo-50 hover:text-indigo-900 cursor-pointer'
-                      }`}
-                    >
-                      {opt.label}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
-            {activeCalInfoFile?.calInfo.rmsDeviation !== null &&
-              activeCalInfoFile?.calInfo.rmsDeviation !== undefined && (
-                <span
-                  data-testid="cal-param-bar-rms"
-                  className="font-mono text-[11px] tabular-nums text-slate-700 whitespace-nowrap shrink-0"
-                >
-                  RMS{' '}
-                  <strong className="font-semibold text-slate-900">
-                    {activeCalInfoFile.calInfo.rmsDeviation.toFixed(4)} cm⁻¹
-                  </strong>
-                  {activeCalInfoFile.calInfo.weightedRmsDeviation != null && (
-                    <>
-                      {' · W-RMS '}
-                      <strong className="font-semibold text-violet-800">
-                        {activeCalInfoFile.calInfo.weightedRmsDeviation.toFixed(4)} cm⁻¹
-                      </strong>
-                    </>
-                  )}
-                </span>
-              )}
-          </div>
-
-          {activeScansFitResult.error ? (
-            <div
-              data-testid="cal-source-error"
-              className="font-mono text-[11px] text-rose-700"
-            >
-              {activeScansFitResult.error}
-            </div>
-          ) : activeCalInfoFile?.calInfo.sourceDetail ? (
-            <div
-              data-testid="cal-source-detail"
-              className="font-mono text-[11px] text-slate-500 truncate"
-              title={activeCalInfoFile.calInfo.sourceDetail}
-            >
-              {activeCalInfoFile.calInfo.sourceDetail}
-            </div>
-          ) : null}
-        </div>
+        <CalibrationParametersBar
+          effectiveSource={effectiveCalParamSource}
+          onSelectSource={(src) =>
+            setCalParamSourceBySample((prev) => ({
+              ...prev,
+              [activeSampleId]: src,
+            }))
+          }
+          hasCalInfo={Boolean(uploadedCalInfoFile)}
+          calInfoFileName={uploadedCalInfoFile?.fileName ?? null}
+          registryOptions={calRegistryOptions}
+          selectedRegistryId={selectedRegistryCandidate?.id ?? null}
+          onSelectRegistryId={(regId) =>
+            setCalRegistryOverrideBySample((prev) => ({
+              ...prev,
+              [activeSampleId]: regId,
+            }))
+          }
+          hasRegistryCal={Boolean(registryCalInfo)}
+          hasEmbeddedWdf={Boolean(embeddedWdfCalInfo)}
+          hasCalLines={Boolean(activeCalLinesFile)}
+          calLinesFileName={activeCalLinesFile?.fileName ?? null}
+          rmsDeviation={activeCalInfoFile?.calInfo.rmsDeviation}
+          weightedRmsDeviation={activeCalInfoFile?.calInfo.weightedRmsDeviation}
+          sourceDetail={activeCalInfoFile?.calInfo.sourceDetail ?? null}
+          error={activeScansFitResult.error}
+        />
       )}
 
       {/* Grating Calibration Error Scatter Plot (Line cm^-1 vs Error cm^-1 for all CalInfo rows) */}
@@ -4745,6 +4680,13 @@ export function SpectrumView({
             }
             isBuilt={activeCalInfoFile.isBuilt}
             buildMethod={activeCalInfoFile.buildMethod}
+            registryBadgeLabel={
+              selectedRegistryCandidate
+                ? latestRegistryCandidate?.id === selectedRegistryCandidate.id
+                  ? 'Latest .reg'
+                  : selectedRegistryCandidate.fileName
+                : undefined
+            }
             onDownloadCalInfo={
               onDownloadCalInfo
                 ? (overrideCal) =>

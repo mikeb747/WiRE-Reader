@@ -56,6 +56,8 @@ interface CalInfoScatterPlotProps {
   onSelectMotorStep?: (motorStep: number) => void;
   /** Standalone full-panel view (e.g. when clicking a CAL file in Explorer) */
   standalone?: boolean;
+  /** Omit outer padding wrapper when parent container already provides standalone spacing */
+  noOuterPadding?: boolean;
   /** Optional navigation back to the active spectrum view in standalone mode */
   onBackToSpectrum?: () => void;
   /** Allow collapsing when embedded below the spectrum chart */
@@ -64,6 +66,8 @@ interface CalInfoScatterPlotProps {
   /** True when synthesized from GratingCalData WDF / .lns rather than uploaded */
   isBuilt?: boolean;
   buildMethod?: BuiltCalInfoMethod;
+  /** Optional badge label when buildMethod === 'registry' (e.g. 'Latest .reg' or specific .reg filename) */
+  registryBadgeLabel?: string;
   /** Export the active CalInfo (or live-tuned override) as a downloadable Renishaw *_CalInfo.txt file */
   onDownloadCalInfo?: (calInfoOverride?: GratingCalInfo) => void;
 }
@@ -119,11 +123,13 @@ export function CalInfoScatterPlot({
   activeMotorStep = null,
   onSelectMotorStep,
   standalone = false,
+  noOuterPadding = false,
   onBackToSpectrum,
   collapsible = false,
   defaultCollapsed = false,
   isBuilt = false,
   buildMethod,
+  registryBadgeLabel,
   onDownloadCalInfo,
 }: CalInfoScatterPlotProps) {
   const [collapsed, setCollapsed] = useState(defaultCollapsed);
@@ -555,7 +561,7 @@ export function CalInfoScatterPlot({
       ? lookupXDensityAt(densityProfile, hoveredPlotX)
       : null;
 
-  const wrapperClass = standalone ? 'p-4 lg:p-6 space-y-4 max-w-6xl mx-auto' : '';
+  const wrapperClass = standalone && !noOuterPadding ? 'p-4 lg:p-6 space-y-4 max-w-6xl mx-auto' : '';
 
   return (
     <div className={wrapperClass}>
@@ -620,7 +626,7 @@ export function CalInfoScatterPlot({
                   : buildMethod === 'scansAndLines'
                     ? 'Scans + .lns · Unweighted'
                     : buildMethod === 'registry'
-                      ? 'Latest .reg'
+                      ? (registryBadgeLabel ?? 'Latest .reg')
                       : '.wdf File'}
               </span>
             )}
@@ -634,7 +640,7 @@ export function CalInfoScatterPlot({
             </span>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-2 min-w-0 max-w-full">
             {stats && (
               <span
                 data-testid="calinfo-scatter-summary"

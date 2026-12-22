@@ -41,8 +41,27 @@ function buildMinimalJpegHeader(width: number, height: number, components = 3): 
   return new Uint8Array(bytes);
 }
 
+function buildMinimalPngHeader(
+  width: number,
+  height: number,
+  bitDepthPerChannel = 8,
+  colorType = 6,
+): Uint8Array {
+  const buf = new Uint8Array(33);
+  // 8-byte PNG signature
+  buf.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
+  const view = new DataView(buf.buffer);
+  view.setUint32(8, 13, false); // IHDR length
+  buf.set([0x49, 0x48, 0x44, 0x52], 12); // 'IHDR'
+  view.setUint32(16, width, false);
+  view.setUint32(20, height, false);
+  buf[24] = bitDepthPerChannel;
+  buf[25] = colorType;
+  return buf;
+}
+
 describe('imageFiles', () => {
-  it('recognizes .bmp, .jpg, and .jpeg extensions case-insensitively', () => {
+  it('recognizes .bmp, .jpg, .jpeg, and .png extensions case-insensitively', () => {
     assert.deepEqual(getImageTypeFromFileName('capture.bmp'), {
       format: 'BMP',
       mimeType: 'image/bmp',
@@ -55,8 +74,13 @@ describe('imageFiles', () => {
       format: 'JPEG',
       mimeType: 'image/jpeg',
     });
+    assert.deepEqual(getImageTypeFromFileName('diagram.PNG'), {
+      format: 'PNG',
+      mimeType: 'image/png',
+    });
+    assert.equal(isSupportedImageFileName('diagram.png'), true);
     assert.equal(isSupportedImageFileName('spectrum.wdf'), false);
-    assert.equal(isSupportedImageFileName('diagram.png'), false);
+    assert.equal(isSupportedImageFileName('animation.gif'), false);
   });
 
   it('parses standard bottom-up and top-down BMP headers', () => {
@@ -94,6 +118,30 @@ describe('imageFiles', () => {
       mimeType: 'image/jpeg',
       width: 1024,
       height: 768,
+      bitDepth: 24,
+    });
+  });
+
+  it('parses PNG dimensions and color depth from IHDR chunk', () => {
+    const pngRgba = buildMinimalPngHeader(1920, 1080, 8, 6);
+    assert.deepEqual(detectImageTypeFromBytes(pngRgba), {
+      format: 'PNG',
+      mimeType: 'image/png',
+    });
+    assert.deepEqual(parseImageHeader(pngRgba, 'camera_snapshot.png'), {
+      format: 'PNG',
+      mimeType: 'image/png',
+      width: 1920,
+      height: 1080,
+      bitDepth: 32,
+    });
+
+    const pngRgb = buildMinimalPngHeader(800, 600, 8, 2);
+    assert.deepEqual(parseImageHeader(pngRgb), {
+      format: 'PNG',
+      mimeType: 'image/png',
+      width: 800,
+      height: 600,
       bitDepth: 24,
     });
   });

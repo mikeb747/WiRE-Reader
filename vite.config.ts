@@ -54,6 +54,7 @@ function getSystemMimeType(filePath: string): string {
   const ext = path.extname(filePath).toLowerCase();
   if (ext === '.jpg' || ext === '.jpeg') return 'image/jpeg';
   if (ext === '.bmp') return 'image/bmp';
+  if (ext === '.png') return 'image/png';
   if (ext === '.txt' || ext === '.lns' || ext === '.log' || ext === '.csv' || ext === '.md') {
     return 'text/plain; charset=utf-8';
   }

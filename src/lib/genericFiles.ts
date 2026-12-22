@@ -24,6 +24,7 @@ export interface LoadedGenericFile {
 
 const VIEWABLE_TEXT_EXTENSIONS = new Set([
   'txt',
+  'lns',
   'log',
   'md',
   'csv',

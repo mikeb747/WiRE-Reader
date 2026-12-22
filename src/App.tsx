@@ -1,13 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AlertCircle, FolderOpen, Loader2, Upload, X } from 'lucide-react';
 import { BlockMapView } from './components/BlockMapView';
-import { CalInfoScatterPlot } from './components/CalInfoScatterPlot';
 import { GenericFileView } from './components/GenericFileView';
 import { ImageView } from './components/ImageView';
 import { InstrumentView } from './components/InstrumentView';
 import { OfflineIndicator } from './components/PWAInstallButton';
 import { RegistryView } from './components/RegistryView';
 import { ReportView } from './components/ReportView';
+import { StandaloneCalInfoView } from './components/StandaloneCalInfoView';
 import {
   Sidebar,
   TRACE_COLOR_PALETTE,
@@ -28,7 +28,10 @@ import {
   MAX_INLINE_TEXT_PREVIEW_BYTES,
   buildLoadedTextFile,
   buildLoadedUnparsedFile,
+  decodeGenericTextBytes,
+  extractHttpUrls,
   isViewableTextFileName,
+  normalizeTextLines,
 } from './lib/genericFiles';
 import { detectSupportedImage, parseImageHeader } from './lib/imageFiles';
 import { findMostRecentRrgIds, parseRrgBackupMeta } from './lib/registryBackup';
@@ -288,6 +291,7 @@ export default function App() {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [selectedRegistryId, setSelectedRegistryId] = useState<string | null>(null);
   const [selectedCalInfoId, setSelectedCalInfoId] = useState<string | null>(null);
+  const [selectedCalLinesId, setSelectedCalLinesId] = useState<string | null>(null);
   const [selectedImageId, setSelectedImageId] = useState<string | null>(null);
   const [selectedGenericFileId, setSelectedGenericFileId] = useState<string | null>(null);
   const [reportRegistryOverrideId, setReportRegistryOverrideId] = useState<string | null>(null);
@@ -349,7 +353,7 @@ export default function App() {
       const utf8Decoder = new TextDecoder('utf-8');
 
       const shouldFetchOnStartup = (fileName: string): boolean =>
-        /\.(wdf|reg|rrg|lns|bmp|jpe?g)$/i.test(fileName) || isViewableTextFileName(fileName);
+        /\.(wdf|reg|rrg|lns|bmp|jpe?g|png)$/i.test(fileName) || isViewableTextFileName(fileName);
 
       // Fetch parseable & text files in parallel batches; unparsed binaries (e.g. .xlsm)
       // are listed immediately without downloading megabytes at startup.
@@ -469,13 +473,16 @@ export default function App() {
               calInfo,
             });
           } else if (isCalLines) {
-            const linesFile = parseCalibrationLines(utf8Decoder.decode(bytes), entry.fileName);
+            const rawText = decodeGenericTextBytes(bytes);
+            const linesFile = parseCalibrationLines(rawText, entry.fileName);
             loadedCalLines.push({
               id: `sys-lns-${i}`,
               fileName: entry.fileName,
               folderName: entry.folderName || null,
               sourceLabel: entry.relativePath,
               linesFile,
+              rawText,
+              byteLength: entry.byteLength || bytes.byteLength,
             });
           } else if (imageInfo) {
             const blob = new Blob([bytes.slice()], { type: imageInfo.mimeType });
@@ -692,7 +699,7 @@ export default function App() {
               } else {
                 // For direct file picks / drops, sniff first 512 bytes if not a known binary/text type
                 const isKnownParseExt =
-                  /\.(wdf|reg|rrg|lns|bmp|jpe?g)$/i.test(file.name) ||
+                  /\.(wdf|reg|rrg|lns|bmp|jpe?g|png)$/i.test(file.name) ||
                   isViewableTextFileName(file.name);
                 if (!isKnownParseExt && !forceRegistryMode && file.size > MAX_INLINE_TEXT_PREVIEW_BYTES) {
                   const headBytes = new Uint8Array(await file.slice(0, 512).arrayBuffer());
@@ -783,7 +790,7 @@ export default function App() {
                     calInfo,
                   });
                 } else if (isCalLines && !isWdf && !isReg) {
-                  const text = utf8Decoder.decode(bytes);
+                  const text = decodeGenericTextBytes(bytes);
                   const linesFile = parseCalibrationLines(text, file.name);
                   newlyLoadedCalLines.push({
                     id: `lns-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
@@ -791,6 +798,8 @@ export default function App() {
                     folderName: resolvedFolder,
                     sourceLabel: isDirectoryBatch ? 'Folder import' : 'Uploaded Lines (.lns)',
                     linesFile,
+                    rawText: text,
+                    byteLength: file.size || bytes.byteLength,
                   });
                 } else if (isReg && !isWdf) {
                   const { parsed, summary } = parseRegistryBytes(bytes, file.name);
@@ -942,6 +951,25 @@ export default function App() {
           setCalLinesFiles((prev) =>
             isDirectoryBatch ? [...prev, ...newlyLoadedCalLines] : [...newlyLoadedCalLines, ...prev],
           );
+          setSelectedCalLinesId((prevSelected) =>
+            !isDirectoryBatch || !prevSelected ? newlyLoadedCalLines[0].id : prevSelected,
+          );
+          const currentActiveSample =
+            samples.find((s) => s.id === selectedId) ?? samples[0] ?? null;
+          const activeIsPixelAxis =
+            currentActiveSample !== null && isPixelAxisWdf(currentActiveSample.wdf);
+          if (
+            !isDirectoryBatch &&
+            newlyLoaded.length === 0 &&
+            newlyLoadedRegistries.length === 0 &&
+            newlyLoadedCalInfos.length === 0 &&
+            !activeIsPixelAxis
+          ) {
+            setSelectedCalLinesId(newlyLoadedCalLines[0].id);
+            setExplorerSelectionKind('calLines');
+            setActiveTab('spectrum');
+            setIsFullscreen(false);
+          }
         }
 
         if (newlyLoadedRegistries.length > 0) {
@@ -1041,6 +1069,8 @@ export default function App() {
     registryFiles.find((r) => r.id === selectedRegistryId) ?? registryFiles[0] ?? null;
   const activeCalInfoFile =
     calInfoFiles.find((c) => c.id === selectedCalInfoId) ?? calInfoFiles[0] ?? null;
+  const activeCalLinesFile =
+    calLinesFiles.find((l) => l.id === selectedCalLinesId) ?? calLinesFiles[0] ?? null;
   const activeImageFile =
     imageFiles.find((img) => img.id === selectedImageId) ?? imageFiles[0] ?? null;
   const activeGenericFile =
@@ -1305,6 +1335,14 @@ export default function App() {
     setErrorMessage(null);
   };
 
+  const handleSelectCalLinesFile = (id: string) => {
+    setSelectedCalLinesId(id);
+    setExplorerSelectionKind('calLines');
+    setActiveTab('spectrum');
+    setIsFullscreen(false);
+    setErrorMessage(null);
+  };
+
   const handleSelectImageFile = (id: string) => {
     setSelectedImageId(id);
     setExplorerSelectionKind('image');
@@ -1396,7 +1434,18 @@ export default function App() {
   };
 
   const handleUnloadCalLinesFile = (id: string) => {
-    setCalLinesFiles((prev) => prev.filter((c) => c.id !== id));
+    setCalLinesFiles((prev) => {
+      const remaining = prev.filter((c) => c.id !== id);
+      if (selectedCalLinesId === id) {
+        setSelectedCalLinesId(remaining[0]?.id ?? null);
+      }
+      if (remaining.length === 0 && explorerSelectionKind === 'calLines') {
+        setExplorerSelectionKind(
+          samples.length > 0 ? 'wdf' : calInfoFiles.length > 0 ? 'calInfo' : 'wdf',
+        );
+      }
+      return remaining;
+    });
   };
 
   const handleUnloadImageFile = (id: string) => {
@@ -1472,7 +1521,16 @@ export default function App() {
       }
       return remaining;
     });
-    setCalLinesFiles((prev) => prev.filter((c) => !isFolderOrDescendant(c.folderName, folderPath)));
+    setCalLinesFiles((prev) => {
+      const remaining = prev.filter((c) => !isFolderOrDescendant(c.folderName, folderPath));
+      if (selectedCalLinesId && !remaining.some((c) => c.id === selectedCalLinesId)) {
+        setSelectedCalLinesId(remaining[0]?.id ?? null);
+      }
+      if (remaining.length === 0 && explorerSelectionKind === 'calLines') {
+        setExplorerSelectionKind('wdf');
+      }
+      return remaining;
+    });
     setImageFiles((prev) => {
       const removed = prev.filter((img) => isFolderOrDescendant(img.folderName, folderPath));
       for (const img of removed) {
@@ -1546,17 +1604,79 @@ export default function App() {
   const effectiveTab: ActiveTab =
     IS_PWA_BUILD && activeTab === 'blocks' ? 'spectrum' : activeTab;
 
+  const showCalLinesMain =
+    effectiveTab === 'spectrum' &&
+    Boolean(activeCalLinesFile) &&
+    (explorerSelectionKind === 'calLines' ||
+      (!activeSample && !activeCalInfoFile && !activeImageFile && !activeGenericFile));
+
   const showImageMain =
     effectiveTab === 'spectrum' &&
     Boolean(activeImageFile) &&
     (explorerSelectionKind === 'image' ||
-      (!activeSample && !activeCalInfoFile && explorerSelectionKind !== 'generic'));
+      (!activeSample &&
+        !activeCalInfoFile &&
+        explorerSelectionKind !== 'generic' &&
+        explorerSelectionKind !== 'calLines'));
 
   const showGenericMain =
     effectiveTab === 'spectrum' &&
     Boolean(activeGenericFile) &&
     (explorerSelectionKind === 'generic' ||
-      (!activeSample && !activeCalInfoFile && !activeImageFile));
+      (!activeSample && !activeCalInfoFile && !activeImageFile && !activeCalLinesFile));
+
+  const activeCalLinesAsGenericFile: LoadedGenericFile | null = activeCalLinesFile
+    ? (() => {
+        const textContent =
+          activeCalLinesFile.rawText ??
+          activeCalLinesFile.linesFile.lines
+            .map((entry) =>
+              entry.expectedIntensity !== null
+                ? `${entry.wavenumberCm1}\t${entry.expectedIntensity}`
+                : String(entry.wavenumberCm1),
+            )
+            .join('\n');
+        const lines = normalizeTextLines(textContent);
+        return {
+          id: activeCalLinesFile.id,
+          fileName: activeCalLinesFile.fileName,
+          folderName: activeCalLinesFile.folderName,
+          sourceLabel: activeCalLinesFile.sourceLabel,
+          extension: 'LNS',
+          kind: 'text',
+          byteLength:
+            activeCalLinesFile.byteLength ?? new TextEncoder().encode(textContent).byteLength,
+          textContent,
+          lineCount: lines.length,
+          extractedUrls: extractHttpUrls(textContent),
+        };
+      })()
+    : null;
+
+  const calLinesAsGenericFiles: LoadedGenericFile[] = calLinesFiles.map((lns) => {
+    const textContent =
+      lns.rawText ??
+      lns.linesFile.lines
+        .map((entry) =>
+          entry.expectedIntensity !== null
+            ? `${entry.wavenumberCm1}\t${entry.expectedIntensity}`
+            : String(entry.wavenumberCm1),
+        )
+        .join('\n');
+    const lines = normalizeTextLines(textContent);
+    return {
+      id: lns.id,
+      fileName: lns.fileName,
+      folderName: lns.folderName,
+      sourceLabel: lns.sourceLabel,
+      extension: 'LNS',
+      kind: 'text',
+      byteLength: lns.byteLength ?? new TextEncoder().encode(textContent).byteLength,
+      textContent,
+      lineCount: lines.length,
+      extractedUrls: extractHttpUrls(textContent),
+    };
+  });
 
   const showChartFullscreen =
     isFullscreen && effectiveTab === 'spectrum' && (Boolean(activeSample) || showImageMain);
@@ -1624,12 +1744,12 @@ export default function App() {
         })();
       }}
     >
-      {/* Standard Multi-File Picker (.wdf spectra, .lns line lists, CalInfo.txt, .reg/.rrg registries, and .bmp/.jpg images) */}
+      {/* Standard Multi-File Picker (.wdf spectra, .lns line lists, CalInfo.txt, .reg/.rrg registries, and .bmp/.jpg/.png images) */}
       <input
         ref={fileInputRef}
         type="file"
         multiple
-        accept=".wdf,.reg,.rrg,.txt,.lns,.bmp,.jpg,.jpeg,*/*"
+        accept=".wdf,.reg,.rrg,.txt,.lns,.bmp,.jpg,.jpeg,.png,*/*"
         className="hidden"
         aria-label="Upload Renishaw WDF, Registry, or Image file"
         onChange={(e) => {
@@ -1752,12 +1872,14 @@ export default function App() {
             selectedId={activeSample?.id ?? null}
             selectedRegistryId={activeRegistryFile?.id ?? null}
             selectedCalInfoId={activeCalInfoFile?.id ?? null}
+            selectedCalLinesId={activeCalLinesFile?.id ?? null}
             selectedImageId={activeImageFile?.id ?? null}
             selectedGenericFileId={activeGenericFile?.id ?? null}
             activeSelectionKind={explorerSelectionKind}
             onSelectSample={handleSelectSample}
             onSelectRegistryFile={handleSelectRegistryFile}
             onSelectCalInfoFile={handleSelectCalInfoFile}
+            onSelectCalLinesFile={handleSelectCalLinesFile}
             onSelectImageFile={handleSelectImageFile}
             onSelectGenericFile={handleSelectGenericFile}
             onToggleSampleVisible={handleToggleSampleVisible}
@@ -1780,7 +1902,7 @@ export default function App() {
 
         <main
           className={`flex-1 min-w-0 bg-slate-50 ${
-            showChartFullscreen || showImageMain || showGenericMain
+            showChartFullscreen || showImageMain || showGenericMain || showCalLinesMain
               ? 'flex flex-col overflow-hidden'
               : 'lg:overflow-y-auto'
           }`}
@@ -1834,6 +1956,22 @@ export default function App() {
                 onToggleFullscreen={() => setIsFullscreen((prev) => !prev)}
               />
             </div>
+          ) : showCalLinesMain && activeCalLinesAsGenericFile ? (
+            <div className="flex-1 min-h-0 flex flex-col p-3">
+              <GenericFileView
+                file={activeCalLinesAsGenericFile}
+                allTextFiles={calLinesAsGenericFiles}
+                onSelectFile={handleSelectCalLinesFile}
+                onBackToSpectrum={
+                  activeSample
+                    ? () => {
+                        setIsFullscreen(false);
+                        setExplorerSelectionKind('wdf');
+                      }
+                    : undefined
+                }
+              />
+            </div>
           ) : showGenericMain && activeGenericFile ? (
             <div className="flex-1 min-h-0 flex flex-col p-3">
               <GenericFileView
@@ -1853,63 +1991,15 @@ export default function App() {
           ) : effectiveTab === 'spectrum' &&
             activeCalInfoFile &&
             (explorerSelectionKind === 'calInfo' || !activeSample) ? (
-            (() => {
-              const matchedWdfSample =
-                samples.find(
-                  (s) =>
-                    isPixelAxisWdf(s.wdf) &&
-                    matchCalInfoToWdf(s.wdf, s.fileName, s.folderName, calInfoFiles) ===
-                      activeCalInfoFile.id,
-                ) ?? null;
-              const standaloneLaser = resolveCalibrationLaserWavenumber({
-                wdf: matchedWdfSample?.wdf ?? null,
-                wdfFileName: matchedWdfSample?.fileName ?? null,
-                calInfo: activeCalInfoFile.calInfo,
-                calInfoFileName: activeCalInfoFile.fileName,
-              });
-              const matchedLinesId = matchedWdfSample
-                ? matchLinesFileToWdf(
-                    matchedWdfSample.wdf,
-                    matchedWdfSample.fileName,
-                    matchedWdfSample.folderName,
-                    activeCalInfoFile.calInfo,
-                    calLinesFiles,
-                  )
-                : null;
-              const matchedLinesFile = matchedLinesId
-                ? (calLinesFiles.find((l) => l.id === matchedLinesId)?.linesFile ?? null)
-                : null;
-              return (
-                <CalInfoScatterPlot
-                  standalone
-                  calInfo={activeCalInfoFile.calInfo}
-                  fileName={activeCalInfoFile.fileName}
-                  linesFile={matchedLinesFile}
-                  pixelRange={
-                    matchedWdfSample?.wdf.xAxis && matchedWdfSample.wdf.xAxis.values.length >= 2
-                      ? [
-                          matchedWdfSample.wdf.xAxis.values[0],
-                          matchedWdfSample.wdf.xAxis.values[
-                            matchedWdfSample.wdf.xAxis.values.length - 1
-                          ],
-                        ]
-                      : null
-                  }
-                  isBuilt={activeCalInfoFile.isBuilt}
-                  buildMethod={activeCalInfoFile.buildMethod}
-                  onDownloadCalInfo={(overrideCal) =>
-                    handleDownloadCalInfo(
-                      overrideCal
-                        ? { ...activeCalInfoFile, calInfo: overrideCal }
-                        : activeCalInfoFile,
-                    )
-                  }
-                  laserWavenumberCm1={standaloneLaser?.wavenumberCm1 ?? null}
-                  laserWavelengthNm={standaloneLaser?.wavelengthNm ?? null}
-                  onBackToSpectrum={activeSample ? () => setExplorerSelectionKind('wdf') : undefined}
-                />
-              );
-            })()
+            <StandaloneCalInfoView
+              calInfoFile={activeCalInfoFile}
+              allCalInfoFiles={calInfoFiles}
+              registryFiles={registryFiles}
+              samples={samples}
+              calLinesFiles={calLinesFiles}
+              onDownloadCalInfo={handleDownloadCalInfo}
+              onBackToSpectrum={activeSample ? () => setExplorerSelectionKind('wdf') : undefined}
+            />
           ) : !activeSample ? (
             <div className="p-8 max-w-xl mx-auto mt-8">
               <div className="bg-white border border-slate-200 rounded p-8 text-center space-y-4">

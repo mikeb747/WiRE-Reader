@@ -87,9 +87,11 @@ export interface LoadedCalibrationLinesFile {
   folderName: string | null;
   sourceLabel: string;
   linesFile: CalibrationLinesFile;
+  rawText?: string;
+  byteLength?: number;
 }
 
-export type ExplorerSelectionKind = 'wdf' | 'registry' | 'calInfo' | 'image' | 'generic';
+export type ExplorerSelectionKind = 'wdf' | 'registry' | 'calInfo' | 'calLines' | 'image' | 'generic';
 
 interface SidebarProps {
   samples: LoadedSample[];
@@ -101,12 +103,14 @@ interface SidebarProps {
   selectedId: string | null;
   selectedRegistryId: string | null;
   selectedCalInfoId?: string | null;
+  selectedCalLinesId?: string | null;
   selectedImageId?: string | null;
   selectedGenericFileId?: string | null;
   activeSelectionKind: ExplorerSelectionKind;
   onSelectSample: (id: string) => void;
   onSelectRegistryFile: (id: string) => void;
   onSelectCalInfoFile?: (id: string) => void;
+  onSelectCalLinesFile?: (id: string) => void;
   onSelectImageFile?: (id: string) => void;
   onSelectGenericFile?: (id: string) => void;
   onToggleSampleVisible: (id: string) => void;
@@ -172,12 +176,14 @@ export function Sidebar({
   selectedId,
   selectedRegistryId,
   selectedCalInfoId = null,
+  selectedCalLinesId = null,
   selectedImageId = null,
   selectedGenericFileId = null,
   activeSelectionKind,
   onSelectSample,
   onSelectRegistryFile,
   onSelectCalInfoFile,
+  onSelectCalLinesFile,
   onSelectImageFile,
   onSelectGenericFile,
   onToggleSampleVisible,
@@ -211,10 +217,12 @@ export function Sidebar({
   const active = samples.find((s) => s.id === selectedId) ?? null;
   const activeRegistry = registryFiles.find((r) => r.id === selectedRegistryId) ?? null;
   const activeCalInfo = calInfoFiles.find((c) => c.id === selectedCalInfoId) ?? null;
+  const activeCalLines = calLinesFiles.find((l) => l.id === selectedCalLinesId) ?? null;
   const activeImage = imageFiles.find((img) => img.id === selectedImageId) ?? null;
   const activeGenericFile = genericFiles.find((gf) => gf.id === selectedGenericFileId) ?? null;
   const showRegistrySummary = activeSelectionKind === 'registry' && activeRegistry !== null;
   const showCalInfoSummary = activeSelectionKind === 'calInfo' && activeCalInfo !== null;
+  const showCalLinesSummary = activeSelectionKind === 'calLines' && activeCalLines !== null;
   const showImageSummary = activeSelectionKind === 'image' && activeImage !== null;
   const showGenericSummary = activeSelectionKind === 'generic' && activeGenericFile !== null;
   const summary = active?.wdf.summary ?? null;
@@ -608,6 +616,27 @@ export function Sidebar({
       ]
     : [];
 
+  const calLinesSummaryRows: Array<{ label: string; value: string; mono?: boolean }> = activeCalLines
+    ? [
+        { label: 'File', value: activeCalLines.fileName, mono: true },
+        { label: 'Type', value: 'Calibration Lines (.lns)', mono: true },
+        {
+          label: 'Expected Lines',
+          value: `${activeCalLines.linesFile.lines.length.toLocaleString()} peaks`,
+          mono: true,
+        },
+        {
+          label: 'Range',
+          value: `${activeCalLines.linesFile.minWavenumberCm1.toFixed(1)}–${activeCalLines.linesFile.maxWavenumberCm1.toFixed(1)} cm⁻¹`,
+          mono: true,
+        },
+        ...(typeof activeCalLines.byteLength === 'number'
+          ? [{ label: 'File Size', value: formatGenericByteSize(activeCalLines.byteLength), mono: true }]
+          : []),
+        { label: 'Folder', value: activeCalLines.folderName ?? 'Standalone' },
+      ]
+    : [];
+
   const imageSummaryRows: Array<{ label: string; value: string; mono?: boolean }> = activeImage
     ? [
         { label: 'File', value: activeImage.fileName, mono: true },
@@ -913,19 +942,38 @@ export function Sidebar({
   };
 
   const renderCalLinesRow = (lns: LoadedCalibrationLinesFile) => {
+    const isSelected = activeSelectionKind === 'calLines' && lns.id === selectedCalLinesId;
     const lf = lns.linesFile;
-    const tooltip = `${lns.fileName} · ${lf.lines.length} expected peaks (${lf.minWavenumberCm1.toFixed(1)}–${lf.maxWavenumberCm1.toFixed(1)} cm⁻¹)`;
+    const tooltip = `${lns.fileName} · ${lf.lines.length} expected peaks (${lf.minWavenumberCm1.toFixed(1)}–${lf.maxWavenumberCm1.toFixed(1)} cm⁻¹) · Click to view text in main window`;
 
     return (
       <div
         key={lns.id}
+        role="option"
+        aria-selected={isSelected}
         data-explorer-callines-id={lns.id}
-        className="w-full text-left px-2 py-1 rounded border bg-emerald-50/50 border-emerald-200/80 text-slate-800 select-none"
+        onClick={() => {
+          setMultiSelectedIds([]);
+          onSelectCalLinesFile?.(lns.id);
+        }}
+        className={`w-full text-left px-2 py-1 rounded border transition-colors cursor-pointer select-none ${
+          isSelected
+            ? 'bg-emerald-50 border-blue-600 text-slate-900'
+            : 'bg-emerald-50/50 border-emerald-200/80 text-slate-800 hover:bg-emerald-50 hover:border-emerald-300'
+        }`}
       >
         <div className="flex items-center justify-between gap-1.5">
           <div className="flex items-center gap-2 min-w-0 flex-1">
-            <Crosshair className="w-3.5 h-3.5 text-emerald-700 shrink-0" aria-hidden="true" />
-            <span className="text-xs leading-5 font-medium text-slate-800 truncate" title={tooltip}>
+            <Crosshair
+              className={`w-3.5 h-3.5 shrink-0 ${isSelected ? 'text-blue-600' : 'text-emerald-700'}`}
+              aria-hidden="true"
+            />
+            <span
+              className={`text-xs leading-5 truncate ${
+                isSelected ? 'font-semibold text-slate-900' : 'font-medium text-slate-800'
+              }`}
+              title={tooltip}
+            >
               {lns.fileName}
             </span>
           </div>
@@ -956,7 +1004,7 @@ export function Sidebar({
 
   const renderImageRow = (img: LoadedImageFile) => {
     const isSelected = activeSelectionKind === 'image' && img.id === selectedImageId;
-    const extBadge = img.format === 'BMP' ? 'BMP' : 'JPG';
+    const extBadge = img.format === 'BMP' ? 'BMP' : img.format === 'PNG' ? 'PNG' : 'JPG';
     const tooltip = [
       img.fileName,
       img.format,
@@ -1470,7 +1518,7 @@ export function Sidebar({
           >
             {totalLoadedCount === 0 ? (
               <div className="py-4 px-3 rounded border border-dashed border-slate-200 bg-slate-50/70 text-center text-xs text-slate-500">
-                No files loaded yet. Open .wdf, .reg/.rrg, or .bmp/.jpg files below.
+                No files loaded yet. Open .wdf, .reg/.rrg, .lns, or .bmp/.jpg/.png files below.
               </div>
             ) : filteredExplorer.totalMatched === 0 ? (
               <div
@@ -1500,7 +1548,7 @@ export function Sidebar({
                 {/* Standalone Calibration Line Reference Files (.lns) */}
                 {explorerTree.ungroupedCalLines.map((lns) => renderCalLinesRow(lns))}
 
-                {/* Standalone System / Microscope Images (.bmp / .jpg / .jpeg) */}
+                {/* Standalone System / Microscope Images (.bmp / .jpg / .jpeg / .png) */}
                 {explorerTree.ungroupedImages.map((img) => renderImageRow(img))}
 
                 {/* Standalone Text & Other Unparsed Files */}
@@ -1522,7 +1570,7 @@ export function Sidebar({
                   ? 'border-blue-600 bg-blue-50 text-blue-700 font-medium'
                   : 'border-slate-300 bg-slate-50 text-slate-700 hover:border-slate-400 hover:text-slate-900'
               }`}
-              title="Open Renishaw .wdf spectra, .reg/.rrg registry files, CalInfo/.lns files, or .bmp/.jpg images"
+              title="Open Renishaw .wdf spectra, .reg/.rrg registry files, CalInfo/.lns files, or .bmp/.jpg/.png images"
             >
               <Upload className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
               <span>Open Files</span>
@@ -1536,7 +1584,7 @@ export function Sidebar({
                   ? 'border-blue-600 bg-blue-50 text-blue-700 font-medium'
                   : 'border-slate-300 bg-slate-50 text-slate-700 hover:border-slate-400 hover:text-slate-900'
               }`}
-              title="Select a folder and load all .wdf spectra, .reg/.rrg registries, calibration files, and .bmp/.jpg images inside it"
+              title="Select a folder and load all .wdf spectra, .reg/.rrg registries, calibration files, and .bmp/.jpg/.png images inside it"
             >
               <FolderOpen className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
               <span>Open Folder</span>
@@ -1575,6 +1623,10 @@ export function Sidebar({
             ) : showCalInfoSummary && activeCalInfo ? (
               <span className="text-[11px] font-mono tabular-nums text-slate-500">
                 {activeCalInfo.calInfo.errorRows.length.toLocaleString()} pts
+              </span>
+            ) : showCalLinesSummary && activeCalLines ? (
+              <span className="text-[11px] font-mono tabular-nums text-slate-500">
+                {activeCalLines.linesFile.lines.length.toLocaleString()} lines
               </span>
             ) : showImageSummary && activeImage ? (
               <span className="text-[11px] font-mono tabular-nums text-slate-500">
@@ -1616,6 +1668,22 @@ export function Sidebar({
               ) : showCalInfoSummary && activeCalInfo ? (
                 <dl className="divide-y divide-slate-100 text-xs">
                   {calInfoSummaryRows.map((row) => (
+                    <div key={row.label} className="py-1.5 flex items-baseline justify-between gap-3">
+                      <dt className="text-slate-500 shrink-0">{row.label}</dt>
+                      <dd
+                        className={`text-slate-900 text-right truncate ${
+                          row.mono ? 'font-mono tabular-nums text-[11px]' : 'font-medium'
+                        }`}
+                        title={row.value}
+                      >
+                        {row.value}
+                      </dd>
+                    </div>
+                  ))}
+                </dl>
+              ) : showCalLinesSummary && activeCalLines ? (
+                <dl className="divide-y divide-slate-100 text-xs">
+                  {calLinesSummaryRows.map((row) => (
                     <div key={row.label} className="py-1.5 flex items-baseline justify-between gap-3">
                       <dt className="text-slate-500 shrink-0">{row.label}</dt>
                       <dd

@@ -1,5 +1,5 @@
-export type SupportedImageFormat = 'BMP' | 'JPEG';
-export type SupportedImageMimeType = 'image/bmp' | 'image/jpeg';
+export type SupportedImageFormat = 'BMP' | 'JPEG' | 'PNG';
+export type SupportedImageMimeType = 'image/bmp' | 'image/jpeg' | 'image/png';
 
 export interface LoadedImageFile {
   id: string;
@@ -28,6 +28,7 @@ export interface ImageHeaderInfo extends DetectedImageType {
 
 const BMP_EXTENSION_RE = /\.bmp$/i;
 const JPEG_EXTENSION_RE = /\.jpe?g$/i;
+const PNG_EXTENSION_RE = /\.png$/i;
 
 export function getImageTypeFromFileName(fileName: string): DetectedImageType | null {
   if (BMP_EXTENSION_RE.test(fileName)) {
@@ -35,6 +36,9 @@ export function getImageTypeFromFileName(fileName: string): DetectedImageType | 
   }
   if (JPEG_EXTENSION_RE.test(fileName)) {
     return { format: 'JPEG', mimeType: 'image/jpeg' };
+  }
+  if (PNG_EXTENSION_RE.test(fileName)) {
+    return { format: 'PNG', mimeType: 'image/png' };
   }
   return null;
 }
@@ -51,6 +55,20 @@ export function detectImageTypeFromBytes(bytes: Uint8Array): DetectedImageType |
   // JPEG SOI + marker prefix: 0xFF 0xD8 0xFF
   if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
     return { format: 'JPEG', mimeType: 'image/jpeg' };
+  }
+  // PNG 8-byte signature: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    bytes.length >= 8 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47 &&
+    bytes[4] === 0x0d &&
+    bytes[5] === 0x0a &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0x0a
+  ) {
+    return { format: 'PNG', mimeType: 'image/png' };
   }
   return null;
 }
@@ -174,12 +192,77 @@ export function parseJpegDimensions(
   return { width: null, height: null, bitDepth: null };
 }
 
+export function parsePngDimensions(
+  bytes: Uint8Array,
+): { width: number | null; height: number | null; bitDepth: number | null } {
+  if (
+    bytes.length < 26 ||
+    bytes[0] !== 0x89 ||
+    bytes[1] !== 0x50 ||
+    bytes[2] !== 0x4e ||
+    bytes[3] !== 0x47 ||
+    bytes[4] !== 0x0d ||
+    bytes[5] !== 0x0a ||
+    bytes[6] !== 0x1a ||
+    bytes[7] !== 0x0a
+  ) {
+    return { width: null, height: null, bitDepth: null };
+  }
+
+  // First chunk at offset 12..15 must be ASCII 'IHDR'
+  if (
+    bytes[12] !== 0x49 ||
+    bytes[13] !== 0x48 ||
+    bytes[14] !== 0x44 ||
+    bytes[15] !== 0x52
+  ) {
+    return { width: null, height: null, bitDepth: null };
+  }
+
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const width = view.getUint32(16, false);
+  const height = view.getUint32(20, false);
+  const bitDepthPerChannel = bytes[24];
+  const colorType = bytes[25];
+
+  let bitDepth: number | null = null;
+  if (bitDepthPerChannel > 0) {
+    switch (colorType) {
+      case 0: // Grayscale
+      case 3: // Indexed palette
+        bitDepth = bitDepthPerChannel;
+        break;
+      case 2: // Truecolor RGB
+        bitDepth = bitDepthPerChannel * 3;
+        break;
+      case 4: // Grayscale + Alpha
+        bitDepth = bitDepthPerChannel * 2;
+        break;
+      case 6: // Truecolor RGBA
+        bitDepth = bitDepthPerChannel * 4;
+        break;
+      default:
+        bitDepth = bitDepthPerChannel;
+    }
+  }
+
+  return {
+    width: width > 0 ? width : null,
+    height: height > 0 ? height : null,
+    bitDepth,
+  };
+}
+
 export function parseImageHeader(bytes: Uint8Array, fileName?: string): ImageHeaderInfo | null {
   const detected = detectSupportedImage(bytes, fileName);
   if (!detected) return null;
 
   const dims =
-    detected.format === 'BMP' ? parseBmpDimensions(bytes) : parseJpegDimensions(bytes);
+    detected.format === 'BMP'
+      ? parseBmpDimensions(bytes)
+      : detected.format === 'PNG'
+        ? parsePngDimensions(bytes)
+        : parseJpegDimensions(bytes);
 
   return {
     ...detected,
