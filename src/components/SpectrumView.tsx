@@ -19,6 +19,7 @@ import {
   ZoomIn,
 } from 'lucide-react';
 import {
+  analyzeWdfPeakLineMatch,
   autoSmoothSpectrum,
   autoSubtractBaseline,
   buildCalInfoFromRegistry,
@@ -51,6 +52,8 @@ import {
   type CurveFitMethod,
   type CurveFitResult,
   type GratingCalInfo,
+  type PeakLineMatchOptions,
+  type PeakLineMatchSummary,
   type ProjectedCalibrationLine,
   type SpectralTargetUnit,
   type WdfFile,
@@ -64,6 +67,12 @@ import {
   isExtendedSteelScan,
   stripWdfExtension,
 } from '../lib/format';
+import {
+  clampToPlotBox,
+  computeClampedDragZoom,
+  computeDragOverlayRect,
+  type PlotBox,
+} from '../lib/plotZoom';
 import { CCD_FWHM_TARGET, classifyCcdFwhmSample } from '../lib/signoffReport';
 import { CalInfoScatterPlot } from './CalInfoScatterPlot';
 import {
@@ -721,6 +730,12 @@ export function SpectrumView({
     Record<string, string>
   >({});
   const [calLinesOverrideBySample, setCalLinesOverrideBySample] = useState<Record<string, string>>({});
+  const [peakMatchOverrideBySample, setPeakMatchOverrideBySample] = useState<
+    Record<string, PeakLineMatchOptions>
+  >({});
+  const [peakSearchRangeInput, setPeakSearchRangeInput] = useState('8');
+  const [peakOffsetInput, setPeakOffsetInput] = useState('0.00');
+  const [peakScaleFactorInput, setPeakScaleFactorInput] = useState('1.00000');
   const scansFitCacheRef = useRef<
     Map<string, { file: LoadedCalInfoFile | null; error: string | null }>
   >(new Map());
@@ -741,7 +756,16 @@ export function SpectrumView({
   }, [unnormalizedOverlayKey]);
   const [arithmeticModalOpen, setArithmeticModalOpen] = useState(false);
   const [zoomRange, setZoomRange] = useState<[number, number] | null>(null);
-  const [dragSelection, setDragSelection] = useState<{ startX: number; currentX: number; startY: number } | null>(null);
+  const [yZoomRange, setYZoomRange] = useState<[number, number] | null>(null);
+  const [dragSelection, setDragSelection] = useState<{
+    startX: number;
+    startY: number;
+    currentX: number;
+    currentY: number;
+    startClientX: number;
+    startClientY: number;
+    startedInsidePlot: boolean;
+  } | null>(null);
   const [hoverDataX, setHoverDataX] = useState<number | null>(null);
   const [hoverSvgY, setHoverSvgY] = useState<number | null>(null);
   const [peakPickingMode, setPeakPickingMode] = useState(false);
@@ -1059,6 +1083,11 @@ export function SpectrumView({
       ? userChosenCalSource
       : autoCalParamSource;
 
+  const activePeakMatchOverride = peakMatchOverrideBySample[activeSampleId];
+  const peakMatchKeyPart = activePeakMatchOverride
+    ? `${activePeakMatchOverride.searchRangePx ?? 'auto'}:${activePeakMatchOverride.offsetCm1 ?? 'auto'}:${activePeakMatchOverride.scaleFactor ?? 'auto'}`
+    : 'auto';
+
   // Sources 4 & 5: Calculated from WDF scans + .lns (Unweighted or Band/Dispersion-Weighted), computed lazily & cached
   const activeScansFitResult = useMemo<{ file: LoadedCalInfoFile | null; error: string | null }>(() => {
     if (
@@ -1069,7 +1098,7 @@ export function SpectrumView({
       return { file: null, error: null };
     }
     const weighting = effectiveCalParamSource === 'scansWeighted' ? 'weighted' : 'unweighted';
-    const cacheKey = `${activeSampleId}:${activeCalLinesFile.id}:${weighting}`;
+    const cacheKey = `${activeSampleId}:${activeCalLinesFile.id}:${weighting}:${peakMatchKeyPart}`;
     const cached = scansFitCacheRef.current.get(cacheKey);
     if (cached) return cached;
 
@@ -1077,6 +1106,7 @@ export function SpectrumView({
       const built = buildCalInfoFromWdfScansAndLines(wdf, activeCalLinesFile.linesFile, {
         wdfFileName: fileName,
         weighting,
+        peakMatch: activePeakMatchOverride,
       });
       const entry = {
         file: {
@@ -1112,6 +1142,8 @@ export function SpectrumView({
     wdf,
     fileName,
     activeSampleObj,
+    activePeakMatchOverride,
+    peakMatchKeyPart,
   ]);
 
   const activeCalInfoFile = useMemo<LoadedCalInfoFile | null>(() => {
@@ -1138,6 +1170,134 @@ export function SpectrumView({
     activeScansFitResult,
   ]);
 
+  // Compute Search Range, Offset, and Scale Factor used to match .lns lines to peaks in the calibration WDF
+  const activePeakLineMatch = useMemo<PeakLineMatchSummary | null>(() => {
+    if (isMultiOverlay || !isActivePixelAxis || !activeCalLinesFile) return null;
+    if (
+      (effectiveCalParamSource === 'scansUnweighted' || effectiveCalParamSource === 'scansWeighted') &&
+      activeScansFitResult.file?.calInfo.peakLineMatch
+    ) {
+      return activeScansFitResult.file.calInfo.peakLineMatch;
+    }
+    if (!activeCalInfoFile) return null;
+    const analysis = analyzeWdfPeakLineMatch(
+      wdf,
+      activeCalLinesFile.linesFile,
+      activeCalInfoFile.calInfo,
+      activePeakMatchOverride,
+    );
+    return analysis?.summary ?? null;
+  }, [
+    isMultiOverlay,
+    isActivePixelAxis,
+    activeCalLinesFile,
+    effectiveCalParamSource,
+    activeScansFitResult.file,
+    activeCalInfoFile,
+    wdf,
+    activePeakMatchOverride,
+  ]);
+
+  const hasManualPeakMatchOverride = Boolean(
+    activePeakMatchOverride &&
+      (activePeakMatchOverride.searchRangePx !== undefined ||
+        activePeakMatchOverride.offsetCm1 !== undefined ||
+        activePeakMatchOverride.scaleFactor !== undefined),
+  );
+
+  // Sync Search range, Offset, and Scale factor text boxes with the active match values
+  useEffect(() => {
+    if (!activePeakLineMatch) {
+      setPeakSearchRangeInput(
+        activePeakMatchOverride?.searchRangePx !== undefined
+          ? String(Number(activePeakMatchOverride.searchRangePx.toFixed(2)))
+          : '8',
+      );
+      setPeakOffsetInput(
+        activePeakMatchOverride?.offsetCm1 !== undefined && activePeakMatchOverride.offsetCm1 !== null
+          ? activePeakMatchOverride.offsetCm1.toFixed(2)
+          : '0.00',
+      );
+      setPeakScaleFactorInput(
+        activePeakMatchOverride?.scaleFactor !== undefined && activePeakMatchOverride.scaleFactor !== null
+          ? activePeakMatchOverride.scaleFactor.toFixed(5)
+          : '1.00000',
+      );
+      return;
+    }
+    setPeakSearchRangeInput(String(Number(activePeakLineMatch.searchRangePx.toFixed(2))));
+    const roundedOffset = Math.abs(activePeakLineMatch.offsetCm1) < 0.005 ? 0 : activePeakLineMatch.offsetCm1;
+    setPeakOffsetInput(roundedOffset.toFixed(2));
+    setPeakScaleFactorInput(activePeakLineMatch.scaleFactor.toFixed(5));
+  }, [activePeakLineMatch, activePeakMatchOverride, activeSampleId]);
+
+  const applyPeakMatchField = (
+    field: 'searchRangePx' | 'offsetCm1' | 'scaleFactor',
+    rawValue: string,
+  ) => {
+    const trimmed = rawValue.trim();
+    if (trimmed === '') {
+      // Clearing a field reverts that field to automatic detection
+      setPeakMatchOverrideBySample((prev) => {
+        const cur = { ...(prev[activeSampleId] ?? {}) };
+        delete cur[field];
+        if (
+          cur.searchRangePx === undefined &&
+          cur.offsetCm1 === undefined &&
+          cur.scaleFactor === undefined
+        ) {
+          const next = { ...prev };
+          delete next[activeSampleId];
+          return next;
+        }
+        return { ...prev, [activeSampleId]: cur };
+      });
+      return;
+    }
+
+    const parsed = Number(trimmed);
+    if (!Number.isFinite(parsed)) {
+      // Revert invalid entry back to active value
+      if (activePeakLineMatch) {
+        setPeakSearchRangeInput(String(Number(activePeakLineMatch.searchRangePx.toFixed(2))));
+        const roundedOffset = Math.abs(activePeakLineMatch.offsetCm1) < 0.005 ? 0 : activePeakLineMatch.offsetCm1;
+        setPeakOffsetInput(roundedOffset.toFixed(2));
+        setPeakScaleFactorInput(activePeakLineMatch.scaleFactor.toFixed(5));
+      }
+      return;
+    }
+
+    if (field === 'searchRangePx' && (parsed <= 0 || parsed > 200)) {
+      if (activePeakLineMatch) {
+        setPeakSearchRangeInput(String(Number(activePeakLineMatch.searchRangePx.toFixed(2))));
+      }
+      return;
+    }
+    if (field === 'scaleFactor' && (parsed < 0.5 || parsed > 1.5)) {
+      if (activePeakLineMatch) {
+        setPeakScaleFactorInput(activePeakLineMatch.scaleFactor.toFixed(5));
+      }
+      return;
+    }
+
+    setPeakMatchOverrideBySample((prev) => ({
+      ...prev,
+      [activeSampleId]: {
+        ...(prev[activeSampleId] ?? {}),
+        [field]: parsed,
+      },
+    }));
+  };
+
+  const resetPeakMatchOverrides = () => {
+    setPeakMatchOverrideBySample((prev) => {
+      if (!prev[activeSampleId]) return prev;
+      const next = { ...prev };
+      delete next[activeSampleId];
+      return next;
+    });
+  };
+
   const activeGratingPosition = useMemo(() => {
     if (!isActivePixelAxis || !activeCalInfoFile) return null;
     return resolveSpectrumGratingPosition(wdf, spectrumIndex, activeCalInfoFile.calInfo);
@@ -1162,6 +1322,7 @@ export function SpectrumView({
   useEffect(() => {
     if (isActivePixelAxis) {
       setZoomRange(null);
+      setYZoomRange(null);
       setHoverDataX(null);
     }
   }, [isActivePixelAxis, spectrumIndex, activeCalInfoFile?.id]);
@@ -1282,8 +1443,13 @@ export function SpectrumView({
 
   useEffect(() => {
     setZoomRange(defaultZoomRange);
+    setYZoomRange(null);
     setHoverDataX(null);
   }, [wdf, defaultZoomRange, targetUnit, sortAscending, visibleSamples.length, baselineEnabled]);
+
+  useEffect(() => {
+    setYZoomRange(null);
+  }, [normalizeOverlay, autoOffset, divideByLaserPower, divideByScanTime]);
 
   const powerSummary = useMemo(
     () => formatPowerSummary(wdf.summary),
@@ -1605,19 +1771,26 @@ export function SpectrumView({
     const ySpan = yMax - yMin;
     const yPad = ySpan * 0.08 || 1;
     const yTopPad = hasCalLinesBand ? Math.max(ySpan * 0.22, yPad) : yPad;
+    const resolvedYMin = yZoomRange ? Math.min(yZoomRange[0], yZoomRange[1]) : yMin - yPad * 0.35;
+    const resolvedYMax = yZoomRange
+      ? Math.max(yZoomRange[0], yZoomRange[1]) === Math.min(yZoomRange[0], yZoomRange[1])
+        ? Math.min(yZoomRange[0], yZoomRange[1]) + 1
+        : Math.max(yZoomRange[0], yZoomRange[1])
+      : yMax + yTopPad;
     return {
       traceYOffsets: offsets,
       traceBaselineGuides: baselineGuides,
       viewDomain: {
         xMin,
         xMax: xMax === xMin ? xMin + 1 : xMax,
-        yMin: yMin - yPad * 0.35,
-        yMax: yMax + yTopPad,
+        yMin: resolvedYMin,
+        yMax: resolvedYMax,
       },
     };
   }, [
     traces,
     zoomRange,
+    yZoomRange,
     isMultiOverlay,
     isActivePixelAxis,
     showCalLines,
@@ -1722,7 +1895,10 @@ export function SpectrumView({
       let started = false;
       for (let i = 0; i < pts.length; i++) {
         const p = pts[i];
-        if (p.x < viewDomain.xMin || p.x > viewDomain.xMax) continue;
+        const inRange = p.x >= viewDomain.xMin && p.x <= viewDomain.xMax;
+        const prevInRange = i > 0 && pts[i - 1].x >= viewDomain.xMin && pts[i - 1].x <= viewDomain.xMax;
+        const nextInRange = i + 1 < pts.length && pts[i + 1].x >= viewDomain.xMin && pts[i + 1].x <= viewDomain.xMax;
+        if (!inRange && !prevInRange && !nextInRange) continue;
         const sx = mapX(p.x).toFixed(2);
         const sy = mapY(getY(p)).toFixed(2);
         cmds.push(started ? `L${sx},${sy}` : `M${sx},${sy}`);
@@ -2053,48 +2229,104 @@ export function SpectrumView({
     setPickedPeaks((prev) => prev.filter((p) => !visibleIds.has(p.sampleId)));
   };
 
+  const plotBox: PlotBox = {
+    left: margin.left,
+    top: margin.top,
+    width: plotW,
+    height: plotH,
+  };
+
   const handlePointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
     if (traces.length === 0) return;
     const coords = getSvgCoords(e.clientX, e.clientY);
     if (!coords) return;
 
-    const clampedX = Math.max(margin.left, Math.min(margin.left + plotW, coords.x));
-    const clampedY = Math.max(margin.top, Math.min(margin.top + plotH, coords.y));
+    const clamped = clampToPlotBox(coords, plotBox);
     if (dragSelection) {
-      setDragSelection((prev) => (prev ? { ...prev, currentX: clampedX } : null));
+      setDragSelection((prev) =>
+        prev ? { ...prev, currentX: clamped.x, currentY: clamped.y } : null,
+      );
     }
 
-    setHoverDataX(unmapX(clampedX));
-    setHoverSvgY(clampedY);
+    setHoverDataX(unmapX(clamped.x));
+    setHoverSvgY(clamped.y);
   };
 
   const handlePointerDown = (e: React.PointerEvent<SVGSVGElement>) => {
-    if (e.button !== 0) return;
+    if (e.button !== 0 || traces.length === 0) return;
     const coords = getSvgCoords(e.clientX, e.clientY);
     if (!coords) return;
-    if (coords.x < margin.left || coords.x > margin.left + plotW) return;
-    if (coords.y < margin.top || coords.y > margin.top + plotH) return;
-    setDragSelection({ startX: coords.x, currentX: coords.x, startY: coords.y });
+    const startedInsidePlot =
+      coords.x >= margin.left &&
+      coords.x <= margin.left + plotW &&
+      coords.y >= margin.top &&
+      coords.y <= margin.top + plotH;
+    const clamped = clampToPlotBox(coords, plotBox);
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore synthetic events without an active pointer
+    }
+    setDragSelection({
+      startX: clamped.x,
+      startY: clamped.y,
+      currentX: clamped.x,
+      currentY: clamped.y,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      startedInsidePlot,
+    });
   };
 
-  const handlePointerUp = () => {
-    if (dragSelection) {
-      const dist = Math.abs(dragSelection.currentX - dragSelection.startX);
-      if (dist >= 12) {
-        const x1 = unmapX(Math.min(dragSelection.startX, dragSelection.currentX));
-        const x2 = unmapX(Math.max(dragSelection.startX, dragSelection.currentX));
-        if (x2 > x1) {
-          setZoomRange([x1, x2]);
-        }
-      } else if (peakPickingMode && dist < 8) {
-        const clickDataX = unmapX(dragSelection.startX);
-        const candidate = findPickCandidate(clickDataX, dragSelection.startY);
-        if (candidate) {
-          togglePickedPeakAt(candidate.trace, candidate.point.origIdx);
-        }
+  const handlePointerUp = (e: React.PointerEvent<SVGSVGElement>) => {
+    if (!dragSelection) return;
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
       }
-      setDragSelection(null);
+    } catch {
+      // Ignore synthetic events
     }
+    const coords = getSvgCoords(e.clientX, e.clientY);
+    const clientMovedPx = Math.max(
+      Math.abs(e.clientX - dragSelection.startClientX),
+      Math.abs(e.clientY - dragSelection.startClientY),
+    );
+    const endPoint = coords
+      ? clampToPlotBox(coords, plotBox)
+      : { x: dragSelection.currentX, y: dragSelection.currentY };
+
+    const result =
+      clientMovedPx >= 8
+        ? computeClampedDragZoom(
+            { x: dragSelection.startX, y: dragSelection.startY },
+            endPoint,
+            plotBox,
+            viewDomain,
+            8,
+          )
+        : { mode: 'none' as const, xRange: null, yRange: null, clampedStart: endPoint, clampedEnd: endPoint, dxPx: 0, dyPx: 0 };
+
+    if (result.mode !== 'none') {
+      if (result.xRange) {
+        setZoomRange(result.xRange);
+      }
+      if (result.yRange) {
+        setYZoomRange(result.yRange);
+      }
+    } else if (
+      peakPickingMode &&
+      dragSelection.startedInsidePlot &&
+      result.dxPx < 8 &&
+      result.dyPx < 8
+    ) {
+      const clickDataX = unmapX(dragSelection.startX);
+      const candidate = findPickCandidate(clickDataX, dragSelection.startY);
+      if (candidate) {
+        togglePickedPeakAt(candidate.trace, candidate.point.origIdx);
+      }
+    }
+    setDragSelection(null);
   };
 
   const hoveredMatches = useMemo(() => {
@@ -3328,6 +3560,128 @@ export function SpectrumView({
                 )}
               </div>
             )}
+
+            {/* Peak Matching (.lns -> WDF Peaks) Search Range, Offset & Scale Factor Controls */}
+            {activeCalLinesFile && (activePeakLineMatch || hasManualPeakMatchOverride) && (
+              <div
+                data-testid="lns-peak-match-controls"
+                className={`mt-1.5 pt-1.5 border-t flex flex-wrap items-center justify-between gap-2 ${
+                  activeCalInfoFile ? 'border-indigo-200/70' : 'border-amber-200/80'
+                }`}
+              >
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+                  <span className="text-[11px] font-semibold text-slate-700 whitespace-nowrap">
+                    Peak Matching (.lns):
+                  </span>
+
+                  <label
+                    className="inline-flex items-center gap-1.5 text-[11px] text-slate-600 whitespace-nowrap"
+                    title="Search range tolerance (±px) around each predicted .lns peak position"
+                  >
+                    <span className="font-medium text-slate-700">Search range</span>
+                    <input
+                      type="text"
+                      inputMode="decimal"
+                      aria-label="Search range (px)"
+                      data-testid="lns-search-range-input"
+                      value={peakSearchRangeInput}
+                      onChange={(e) => setPeakSearchRangeInput(e.target.value)}
+                      onBlur={() => applyPeakMatchField('searchRangePx', peakSearchRangeInput)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          applyPeakMatchField('searchRangePx', peakSearchRangeInput);
+                          (e.currentTarget as HTMLInputElement).blur();
+                        }
+                      }}
+                      className="w-16 px-1.5 py-0.5 rounded border border-indigo-200 bg-white font-mono text-[11px] tabular-nums text-slate-900 focus:outline-none focus:border-indigo-500"
+                    />
+                    <span className="font-mono text-[10px] text-slate-500">±px</span>
+                  </label>
+
+                  <label
+                    className="inline-flex items-center gap-1.5 text-[11px] text-slate-600 whitespace-nowrap"
+                    title="Wavenumber offset (cm⁻¹) applied to align .lns lines to peaks in this calibration file"
+                  >
+                    <span className="font-medium text-slate-700">Offset</span>
+                    <input
+                      type="text"
+                      inputMode="decimal"
+                      aria-label="Offset (cm⁻¹)"
+                      data-testid="lns-offset-input"
+                      value={peakOffsetInput}
+                      onChange={(e) => setPeakOffsetInput(e.target.value)}
+                      onBlur={() => applyPeakMatchField('offsetCm1', peakOffsetInput)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          applyPeakMatchField('offsetCm1', peakOffsetInput);
+                          (e.currentTarget as HTMLInputElement).blur();
+                        }
+                      }}
+                      className="w-20 px-1.5 py-0.5 rounded border border-indigo-200 bg-white font-mono text-[11px] tabular-nums text-slate-900 focus:outline-none focus:border-indigo-500"
+                    />
+                    <span className="font-mono text-[10px] text-slate-500">cm⁻¹</span>
+                  </label>
+
+                  <label
+                    className="inline-flex items-center gap-1.5 text-[11px] text-slate-600 whitespace-nowrap"
+                    title="Scale factor around sweep midpoint used to match .lns lines (<1 squashed, >1 stretched)"
+                  >
+                    <span className="font-medium text-slate-700">Scale factor</span>
+                    <input
+                      type="text"
+                      inputMode="decimal"
+                      aria-label="Scale factor"
+                      data-testid="lns-scale-factor-input"
+                      value={peakScaleFactorInput}
+                      onChange={(e) => setPeakScaleFactorInput(e.target.value)}
+                      onBlur={() => applyPeakMatchField('scaleFactor', peakScaleFactorInput)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          applyPeakMatchField('scaleFactor', peakScaleFactorInput);
+                          (e.currentTarget as HTMLInputElement).blur();
+                        }
+                      }}
+                      className="w-20 px-1.5 py-0.5 rounded border border-indigo-200 bg-white font-mono text-[11px] tabular-nums text-slate-900 focus:outline-none focus:border-indigo-500"
+                    />
+                  </label>
+                </div>
+
+                <div className="flex items-center gap-2 shrink-0">
+                  {activePeakLineMatch && (
+                    <span
+                      data-testid="lns-peak-match-summary"
+                      className="font-mono text-[11px] tabular-nums text-slate-600 whitespace-nowrap"
+                    >
+                      <strong className="font-semibold text-slate-800">
+                        {activePeakLineMatch.matchedPeaks}
+                      </strong>{' '}
+                      matched ({activePeakLineMatch.scansUsed} scans) ·{' '}
+                      <span
+                        className={
+                          hasManualPeakMatchOverride
+                            ? 'text-amber-700 font-semibold'
+                            : 'text-indigo-700 font-medium'
+                        }
+                      >
+                        {hasManualPeakMatchOverride ? 'Manual' : 'Auto'}
+                      </span>
+                    </span>
+                  )}
+                  {hasManualPeakMatchOverride && (
+                    <button
+                      type="button"
+                      data-testid="lns-peak-match-reset"
+                      onClick={resetPeakMatchOverrides}
+                      title="Reset Search range, Offset, and Scale factor back to automatic detection"
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-indigo-200 bg-white hover:bg-indigo-50 text-[11px] font-medium text-indigo-800 cursor-pointer whitespace-nowrap transition-colors"
+                    >
+                      <RotateCcw className="w-3 h-3" aria-hidden="true" />
+                      <span>Auto</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
           </div>
         )}
       </div>
@@ -3479,7 +3833,10 @@ export function SpectrumView({
             {primaryCurveFit.zoomMaxX > primaryCurveFit.zoomMinX && (
               <button
                 type="button"
-                onClick={() => setZoomRange([primaryCurveFit.zoomMinX, primaryCurveFit.zoomMaxX])}
+                onClick={() => {
+                  setZoomRange([primaryCurveFit.zoomMinX, primaryCurveFit.zoomMaxX]);
+                  setYZoomRange(null);
+                }}
                 className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-orange-300 bg-white/90 hover:bg-orange-100/70 text-[11px] font-sans font-medium text-orange-900 cursor-pointer whitespace-nowrap transition-colors"
                 title="Zoom X-axis onto the fitted peak region to inspect sub-pixel alignment to baseline"
               >
@@ -3590,7 +3947,7 @@ export function SpectrumView({
               </span>
             ) : (
               <span className="text-slate-500">
-                Hover plot to inspect exact coordinates · Drag horizontally across plot to zoom X range
+                Hover plot to inspect exact coordinates · Drag across plot to zoom X &amp; Y (snaps to axis edges)
               </span>
             )}
           </div>
@@ -3614,9 +3971,15 @@ export function SpectrumView({
                 )}
               </div>
             )}
-            {zoomRange && (
-              <span className="tabular-nums text-blue-600">
-                Zoom: {viewDomain.xMin.toFixed(1)} – {viewDomain.xMax.toFixed(1)} {primaryTrace.symbol}
+            {(zoomRange || yZoomRange) && (
+              <span data-testid="spectrum-zoom-readout" className="tabular-nums text-blue-600">
+                {zoomRange
+                  ? `X: ${viewDomain.xMin.toFixed(1)}–${viewDomain.xMax.toFixed(1)} ${primaryTrace.symbol}`
+                  : null}
+                {zoomRange && yZoomRange ? ' · ' : null}
+                {yZoomRange
+                  ? `Y: ${formatTick(viewDomain.yMin, yStep)}–${formatTick(viewDomain.yMax, yStep)}`
+                  : null}
               </span>
             )}
           </div>
@@ -3638,7 +4001,7 @@ export function SpectrumView({
                 : 'relative w-full'
             }
           >
-            {zoomRange && (
+            {(zoomRange || yZoomRange) && (
               <button
                 type="button"
                 data-floating-reset-zoom="true"
@@ -3647,10 +4010,11 @@ export function SpectrumView({
                 onClick={(e) => {
                   e.stopPropagation();
                   setZoomRange(null);
+                  setYZoomRange(null);
                 }}
                 style={{ top: margin.top + 8, right: margin.right + 10 }}
                 className="absolute z-10 inline-flex items-center gap-1.5 px-2.5 py-1 rounded border border-slate-300 bg-white/95 hover:bg-slate-50 text-xs font-medium text-slate-700 shadow-xs cursor-pointer whitespace-nowrap transition-colors"
-                title="Reset X-axis zoom to full spectral range"
+                title="Reset X and Y zoom to full spectral range"
               >
                 <RotateCcw className="w-3 h-3" aria-hidden="true" />
                 <span>Reset Zoom</span>
@@ -3677,10 +4041,13 @@ export function SpectrumView({
               onPointerMove={handlePointerMove}
               onPointerDown={handlePointerDown}
               onPointerUp={handlePointerUp}
-              onPointerLeave={() => {
+              onPointerCancel={() => setDragSelection(null)}
+              onPointerLeave={(e) => {
                 setHoverDataX(null);
                 setHoverSvgY(null);
-                setDragSelection(null);
+                if (e.buttons === 0) {
+                  setDragSelection(null);
+                }
               }}
             >
               <defs>
@@ -4305,25 +4672,44 @@ export function SpectrumView({
                   </g>
                 ))}
 
-                {/* Drag-to-Zoom Selection Overlay */}
-                {dragSelection && Math.abs(dragSelection.currentX - dragSelection.startX) > 4 && (
-                  <rect
-                    x={Math.min(dragSelection.startX, dragSelection.currentX)}
-                    y={margin.top}
-                    width={Math.abs(dragSelection.currentX - dragSelection.startX)}
-                    height={plotH}
-                    fill="#2563EB"
-                    fillOpacity="0.12"
-                    stroke="#2563EB"
-                    strokeWidth="1"
-                  />
-                )}
+                {/* Drag-to-Zoom 2D Selection Overlay */}
+                {dragSelection && (() => {
+                  const overlay = computeDragOverlayRect(
+                    { x: dragSelection.startX, y: dragSelection.startY },
+                    { x: dragSelection.currentX, y: dragSelection.currentY },
+                    plotBox,
+                    4,
+                  );
+                  if (overlay.mode === 'none') return null;
+                  return (
+                    <rect
+                      data-testid="spectrum-zoom-selection"
+                      data-zoom-mode={overlay.mode}
+                      x={overlay.x}
+                      y={overlay.y}
+                      width={overlay.width}
+                      height={overlay.height}
+                      fill="#2563EB"
+                      fillOpacity="0.12"
+                      stroke="#2563EB"
+                      strokeWidth="1"
+                      strokeDasharray={overlay.mode === 'xy' ? undefined : '3 2'}
+                    />
+                  );
+                })()}
 
                 {/* Peak Callouts */}
                 {showPeaks &&
                   traces.map((tr) =>
                     tr.peaks
-                      .filter((p) => p.x >= viewDomain.xMin && p.x <= viewDomain.xMax)
+                      .filter((p) => {
+                        if (p.x < viewDomain.xMin || p.x > viewDomain.xMax) return false;
+                        if (yZoomRange) {
+                          const shiftedY = p.intensity + getTraceYOffset(tr.id);
+                          if (shiftedY < viewDomain.yMin || shiftedY > viewDomain.yMax) return false;
+                        }
+                        return true;
+                      })
                       .map((pk) => {
                         const px = mapX(pk.x);
                         const py = mapY(pk.intensity + getTraceYOffset(tr.id));
@@ -4766,7 +5152,7 @@ export function SpectrumView({
                   </span>
                 </div>
                 <span className="text-[11px] font-mono tabular-nums text-slate-500">
-                  {zoomRange ? 'Zoomed range' : 'Full range'} · {activeStats.pointCount.toLocaleString()} pts
+                  {zoomRange || yZoomRange ? 'Zoomed range' : 'Full range'} · {activeStats.pointCount.toLocaleString()} pts
                   {baselineEnabled ? ` · AsLS (${baselineStrength})` : ''}
                 </span>
               </div>

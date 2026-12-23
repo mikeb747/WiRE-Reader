@@ -6,11 +6,13 @@ import {
   ChevronDown,
   ChevronRight,
   Download,
+  FilterX,
   RotateCcw,
   Ruler,
   SlidersHorizontal,
   Table2,
   Wrench,
+  X,
 } from 'lucide-react';
 import {
   computeCalInfoErrorScatterStats,
@@ -27,6 +29,14 @@ import {
   type GratingCalInfo,
   type PerBandCalibrationSummaryRow,
 } from '../lib/wdf';
+import {
+  clampToPlotBox,
+  computeClampedDragZoom,
+  computeDragOverlayRect,
+  computeOutlierFilteredCalMetrics,
+  getCalErrorRowKey,
+  type PlotBox,
+} from '../lib/plotZoom';
 
 export type ScatterXAxisUnit = 'wavenumber' | 'ramanShift';
 
@@ -143,9 +153,19 @@ export function CalInfoScatterPlot({
   const [showXDensity, setShowXDensity] = useState(true);
   const [xAxisUnit, setXAxisUnit] = useState<ScatterXAxisUnit>('wavenumber');
   const [zoomRange, setZoomRange] = useState<[number, number] | null>(null);
-  const [dragStartSvgX, setDragStartSvgX] = useState<number | null>(null);
-  const [dragCurrSvgX, setDragCurrSvgX] = useState<number | null>(null);
-  const [hoveredRow, setHoveredRow] = useState<GratingCalErrorRow | null>(null);
+  const [yZoomRange, setYZoomRange] = useState<[number, number] | null>(null);
+  const [dragSelection, setDragSelection] = useState<{
+    startX: number;
+    startY: number;
+    currentX: number;
+    currentY: number;
+    startClientX: number;
+    startClientY: number;
+  } | null>(null);
+  const [removeOutliersMode, setRemoveOutliersMode] = useState(false);
+  const [excludedPointKeys, setExcludedPointKeys] = useState<Set<string>>(() => new Set());
+  const [selectedPointKey, setSelectedPointKey] = useState<string | null>(null);
+  const [hoveredRow, setHoveredRow] = useState<{ row: GratingCalErrorRow; key: string } | null>(null);
   const [hoveredPlotX, setHoveredPlotX] = useState<number | null>(null);
   const [chartWidth, setChartWidth] = useState(DEFAULT_WIDTH);
 
@@ -156,9 +176,11 @@ export function CalInfoScatterPlot({
   const plotContainerRef = useRef<HTMLDivElement | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
 
-  // Reset live parameter overrides whenever the underlying CalInfo or file changes
+  // Reset live parameter overrides & outlier exclusions whenever the underlying CalInfo or file changes
   useEffect(() => {
     setParamOverrides({});
+    setExcludedPointKeys(new Set());
+    setSelectedPointKey(null);
   }, [calInfo, fileName]);
 
   const evaluatedCal = useMemo(
@@ -197,10 +219,11 @@ export function CalInfoScatterPlot({
   // Reset zoom & hover when switching CalInfo files or X-axis units
   useEffect(() => {
     setZoomRange(null);
+    setYZoomRange(null);
     setHoveredRow(null);
     setHoveredPlotX(null);
-    setDragStartSvgX(null);
-    setDragCurrSvgX(null);
+    setDragSelection(null);
+    setSelectedPointKey(null);
   }, [calInfo, fileName, effectiveXAxisUnit]);
 
   useEffect(() => {
@@ -216,17 +239,46 @@ export function CalInfoScatterPlot({
     return () => ro.disconnect();
   }, [collapsed]);
 
+  const indexedErrorRows = useMemo(
+    () =>
+      activeCalInfo.errorRows.map((row, index) => ({
+        row,
+        index,
+        key: getCalErrorRowKey(row, index),
+      })),
+    [activeCalInfo.errorRows],
+  );
+
+  const outlierMetrics = useMemo(
+    () => computeOutlierFilteredCalMetrics(activeCalInfo.errorRows, excludedPointKeys),
+    [activeCalInfo.errorRows, excludedPointKeys],
+  );
+  const hasExcludedOutliers = outlierMetrics.excludedCount > 0;
+
+  const outlierFilteredCalInfo = useMemo<GratingCalInfo>(() => {
+    if (!hasExcludedOutliers) return activeCalInfo;
+    const filteredRows = indexedErrorRows
+      .filter((item) => !excludedPointKeys.has(item.key))
+      .map((item) => item.row);
+    return {
+      ...activeCalInfo,
+      errorRows: filteredRows,
+      rmsDeviation: outlierMetrics.rmsCm1,
+      equalBandRmsDeviation: outlierMetrics.equalBandRmsCm1,
+    };
+  }, [activeCalInfo, hasExcludedOutliers, indexedErrorRows, excludedPointKeys, outlierMetrics]);
+
   const stats = useMemo(() => computeCalInfoErrorScatterStats(activeCalInfo), [activeCalInfo]);
 
   const perBandSummary = useMemo(
     () =>
-      computePerBandCalibrationSummary(activeCalInfo, {
+      computePerBandCalibrationSummary(outlierFilteredCalInfo, {
         linesFile,
         pixelMin: pixelRange?.[0],
         pixelMax: pixelRange?.[1],
         laserWavenumberCm1: resolvedLaser?.wavenumberCm1 ?? null,
       }),
-    [activeCalInfo, linesFile, pixelRange, resolvedLaser],
+    [outlierFilteredCalInfo, linesFile, pixelRange, resolvedLaser],
   );
 
   const perBandTotals = useMemo(() => {
@@ -347,41 +399,53 @@ export function CalInfoScatterPlot({
 
   const isHeatmapActive = showXDensity && densityProfile.enabled && heatmapGradientStops.length > 0;
 
-  const visibleRows = useMemo(() => {
-    if (!zoomRange) return activeCalInfo.errorRows;
+  const visibleIndexedRows = useMemo(() => {
+    if (!zoomRange) return indexedErrorRows;
     const [zMin, zMax] = zoomRange;
-    return activeCalInfo.errorRows.filter((r) => {
+    return indexedErrorRows.filter(({ row: r }) => {
       const x =
         effectiveXAxisUnit === 'ramanShift' && resolvedLaser
           ? resolvedLaser.wavenumberCm1 - r.lineCm1
           : r.lineCm1;
       return x >= zMin && x <= zMax;
     });
-  }, [activeCalInfo.errorRows, zoomRange, effectiveXAxisUnit, resolvedLaser]);
+  }, [indexedErrorRows, zoomRange, effectiveXAxisUnit, resolvedLaser]);
 
   const viewDomain = useMemo(() => {
-    if (!zoomRange) return fullDomain;
-    const [zMin, zMax] = zoomRange;
-    let yMin = 0;
-    let yMax = 0;
-    if (visibleRows.length > 0) {
-      for (const r of visibleRows) {
-        if (r.errorCm1 < yMin) yMin = r.errorCm1;
-        if (r.errorCm1 > yMax) yMax = r.errorCm1;
+    const xMin = zoomRange ? Math.min(zoomRange[0], zoomRange[1]) : fullDomain.xMin;
+    const xMax = zoomRange ? Math.max(zoomRange[0], zoomRange[1]) : fullDomain.xMax;
+
+    let yMin = fullDomain.yMin;
+    let yMax = fullDomain.yMax;
+    if (yZoomRange) {
+      yMin = Math.min(yZoomRange[0], yZoomRange[1]);
+      yMax = Math.max(yZoomRange[0], yZoomRange[1]);
+      if (yMax <= yMin) yMax = yMin + 0.05;
+    } else if (zoomRange) {
+      let localMin = 0;
+      let localMax = 0;
+      if (visibleIndexedRows.length > 0) {
+        for (const { row: r } of visibleIndexedRows) {
+          if (r.errorCm1 < localMin) localMin = r.errorCm1;
+          if (r.errorCm1 > localMax) localMax = r.errorCm1;
+        }
+      } else {
+        localMin = fullDomain.yMin;
+        localMax = fullDomain.yMax;
       }
-    } else {
-      yMin = fullDomain.yMin;
-      yMax = fullDomain.yMax;
+      const ySpan = Math.max(0.04, localMax - localMin);
+      const yPad = ySpan * 0.14;
+      yMin = localMin - yPad;
+      yMax = localMax + yPad;
     }
-    const ySpan = Math.max(0.04, yMax - yMin);
-    const yPad = ySpan * 0.14;
+
     return {
-      xMin: zMin,
-      xMax: zMax,
-      yMin: yMin - yPad,
-      yMax: yMax + yPad,
+      xMin,
+      xMax: xMax <= xMin ? xMin + 1 : xMax,
+      yMin,
+      yMax,
     };
-  }, [fullDomain, visibleRows, zoomRange]);
+  }, [fullDomain, visibleIndexedRows, zoomRange, yZoomRange]);
 
   const yTicks = useMemo(
     () => niceTicks(viewDomain.yMin, viewDomain.yMax, standalone ? 7 : 5),
@@ -417,16 +481,22 @@ export function CalInfoScatterPlot({
     viewDomain.xMin + ((svgX - marginLeft) / Math.max(1, plotW)) * (viewDomain.xMax - viewDomain.xMin);
 
   // Batch red 'x' cross markers into a single SVG path for instant rendering at any point count,
-  // while separating active-step markers so they draw cleanly on top in blue.
-  const { baseCrossPath, activeStepPoints } = useMemo(() => {
+  // while separating active-step markers (blue) and excluded outlier markers (muted dashed).
+  const { baseCrossPath, activeStepPoints, excludedPoints } = useMemo(() => {
     const parts: string[] = [];
-    const activePts: Array<{ row: GratingCalErrorRow; sx: number; sy: number }> = [];
+    const activePts: Array<{ row: GratingCalErrorRow; key: string; sx: number; sy: number }> = [];
+    const exclPts: Array<{ row: GratingCalErrorRow; key: string; sx: number; sy: number }> = [];
     const arm = 3.2;
 
-    for (const row of visibleRows) {
+    for (const { row, key } of visibleIndexedRows) {
       const sx = mapX(getRowX(row));
       const sy = mapY(row.errorCm1);
       if (!Number.isFinite(sx) || !Number.isFinite(sy)) continue;
+
+      if (excludedPointKeys.has(key)) {
+        exclPts.push({ row, key, sx, sy });
+        continue;
+      }
 
       const isActiveStep =
         activeMotorStep !== null &&
@@ -434,7 +504,7 @@ export function CalInfoScatterPlot({
         Math.abs(row.step - activeMotorStep) <= 2.5;
 
       if (isActiveStep) {
-        activePts.push({ row, sx, sy });
+        activePts.push({ row, key, sx, sy });
       } else {
         const x1 = (sx - arm).toFixed(1);
         const x2 = (sx + arm).toFixed(1);
@@ -447,8 +517,50 @@ export function CalInfoScatterPlot({
     return {
       baseCrossPath: parts.join(''),
       activeStepPoints: activePts,
+      excludedPoints: exclPts,
     };
-  }, [visibleRows, activeMotorStep, viewDomain, plotW, plotH, marginLeft, effectiveXAxisUnit, resolvedLaser]);
+  }, [
+    visibleIndexedRows,
+    excludedPointKeys,
+    activeMotorStep,
+    viewDomain,
+    plotW,
+    plotH,
+    marginLeft,
+    effectiveXAxisUnit,
+    resolvedLaser,
+  ]);
+
+  const selectedPoint = useMemo(() => {
+    if (!selectedPointKey) return null;
+    const match = indexedErrorRows.find((item) => item.key === selectedPointKey);
+    if (!match) return null;
+    return {
+      ...match,
+      sx: mapX(getRowX(match.row)),
+      sy: mapY(match.row.errorCm1),
+      isExcluded: excludedPointKeys.has(match.key),
+    };
+  }, [selectedPointKey, indexedErrorRows, excludedPointKeys, viewDomain, plotW, plotH, marginLeft, effectiveXAxisUnit, resolvedLaser]);
+
+  const togglePointOutlier = (key: string) => {
+    setExcludedPointKeys((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) {
+        next.delete(key);
+      } else {
+        next.add(key);
+      }
+      return next;
+    });
+  };
+
+  const plotBox: PlotBox = {
+    left: marginLeft,
+    top: MARGIN_TOP,
+    width: plotW,
+    height: plotH,
+  };
 
   const getSvgCoords = (e: React.PointerEvent<SVGSVGElement>): { x: number; y: number } | null => {
     const svg = svgRef.current;
@@ -461,7 +573,10 @@ export function CalInfoScatterPlot({
     };
   };
 
-  const findNearestPoint = (svgX: number, svgY: number): GratingCalErrorRow | null => {
+  const findNearestPoint = (
+    svgX: number,
+    svgY: number,
+  ): { row: GratingCalErrorRow; key: string } | null => {
     if (
       svgX < marginLeft - 10 ||
       svgX > marginLeft + plotW + 10 ||
@@ -470,15 +585,15 @@ export function CalInfoScatterPlot({
     ) {
       return null;
     }
-    let best: GratingCalErrorRow | null = null;
+    let best: { row: GratingCalErrorRow; key: string } | null = null;
     let bestDistSq = 28 * 28; // 28px magnetic hover radius
-    for (const row of visibleRows) {
-      const dx = mapX(getRowX(row)) - svgX;
-      const dy = mapY(row.errorCm1) - svgY;
+    for (const item of visibleIndexedRows) {
+      const dx = mapX(getRowX(item.row)) - svgX;
+      const dy = mapY(item.row.errorCm1) - svgY;
       const d2 = dx * dx + dy * dy;
       if (d2 < bestDistSq) {
         bestDistSq = d2;
-        best = row;
+        best = { row: item.row, key: item.key };
       }
     }
     return best;
@@ -487,9 +602,11 @@ export function CalInfoScatterPlot({
   const handlePointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
     const coords = getSvgCoords(e);
     if (!coords) return;
-    if (dragStartSvgX !== null) {
-      const clampedX = Math.max(marginLeft, Math.min(marginLeft + plotW, coords.x));
-      setDragCurrSvgX(clampedX);
+    const clamped = clampToPlotBox(coords, plotBox);
+    if (dragSelection) {
+      setDragSelection((prev) =>
+        prev ? { ...prev, currentX: clamped.x, currentY: clamped.y } : null,
+      );
       return;
     }
     setHoveredRow(findNearestPoint(coords.x, coords.y));
@@ -509,51 +626,88 @@ export function CalInfoScatterPlot({
     if (e.button !== 0) return;
     const coords = getSvgCoords(e);
     if (!coords) return;
-    if (
-      coords.x >= marginLeft &&
-      coords.x <= marginLeft + plotW &&
-      coords.y >= MARGIN_TOP &&
-      coords.y <= MARGIN_TOP + plotH
-    ) {
+    const clamped = clampToPlotBox(coords, plotBox);
+    try {
       e.currentTarget.setPointerCapture(e.pointerId);
-      setDragStartSvgX(coords.x);
-      setDragCurrSvgX(coords.x);
+    } catch {
+      // Ignore synthetic events
     }
+    setDragSelection({
+      startX: clamped.x,
+      startY: clamped.y,
+      currentX: clamped.x,
+      currentY: clamped.y,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+    });
   };
 
   const handlePointerUp = (e: React.PointerEvent<SVGSVGElement>) => {
-    if (dragStartSvgX === null) return;
-    const coords = getSvgCoords(e);
-    const endX = coords
-      ? Math.max(marginLeft, Math.min(marginLeft + plotW, coords.x))
-      : (dragCurrSvgX ?? dragStartSvgX);
-    const deltaPx = Math.abs(endX - dragStartSvgX);
-
-    if (deltaPx >= 10) {
-      const x1 = invX(Math.min(dragStartSvgX, endX));
-      const x2 = invX(Math.max(dragStartSvgX, endX));
-      if (x2 - x1 > 1) {
-        setZoomRange([x1, x2]);
+    if (!dragSelection) return;
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
       }
-    } else if (onSelectMotorStep && coords) {
+    } catch {
+      // Ignore synthetic events
+    }
+    const coords = getSvgCoords(e);
+    const clientMovedPx = Math.max(
+      Math.abs(e.clientX - dragSelection.startClientX),
+      Math.abs(e.clientY - dragSelection.startClientY),
+    );
+    const endPoint = coords
+      ? clampToPlotBox(coords, plotBox)
+      : { x: dragSelection.currentX, y: dragSelection.currentY };
+
+    const result =
+      clientMovedPx >= 8
+        ? computeClampedDragZoom(
+            { x: dragSelection.startX, y: dragSelection.startY },
+            endPoint,
+            plotBox,
+            viewDomain,
+            8,
+          )
+        : { mode: 'none' as const, xRange: null, yRange: null, clampedStart: endPoint, clampedEnd: endPoint, dxPx: 0, dyPx: 0 };
+
+    if (result.mode !== 'none') {
+      if (result.xRange && result.xRange[1] - result.xRange[0] > 1) {
+        setZoomRange(result.xRange);
+      }
+      if (result.yRange && result.yRange[1] - result.yRange[0] > 1e-4) {
+        setYZoomRange(result.yRange);
+      }
+      setSelectedPointKey(null);
+    } else if (coords) {
       const clicked = findNearestPoint(coords.x, coords.y);
       if (clicked) {
-        onSelectMotorStep(clicked.step);
+        if (removeOutliersMode || !onSelectMotorStep) {
+          setSelectedPointKey((prev) => (prev === clicked.key ? null : clicked.key));
+        } else {
+          onSelectMotorStep(clicked.row.step);
+        }
+      } else {
+        setSelectedPointKey(null);
       }
     }
 
-    setDragStartSvgX(null);
-    setDragCurrSvgX(null);
+    setDragSelection(null);
   };
 
-  const rmsValue = activeCalInfo.rmsDeviation ?? stats?.computedRmsCm1 ?? null;
+  const baseRmsValue = activeCalInfo.rmsDeviation ?? stats?.computedRmsCm1 ?? null;
+  const rmsValue = hasExcludedOutliers ? outlierMetrics.rmsCm1 : baseRmsValue;
+  const outlierDeltaRms =
+    hasExcludedOutliers && baseRmsValue !== null && rmsValue !== null
+      ? rmsValue - baseRmsValue
+      : null;
   const zeroY = mapY(0);
   const showZeroLine = zeroY >= MARGIN_TOP && zeroY <= MARGIN_TOP + plotH;
   const plusRmsY = rmsValue !== null ? mapY(rmsValue) : null;
   const minusRmsY = rmsValue !== null ? mapY(-rmsValue) : null;
 
   const hoveredSvg = hoveredRow
-    ? { x: mapX(getRowX(hoveredRow)), y: mapY(hoveredRow.errorCm1) }
+    ? { x: mapX(getRowX(hoveredRow.row)), y: mapY(hoveredRow.row.errorCm1) }
     : null;
 
   const hoveredDensity =
@@ -646,12 +800,18 @@ export function CalInfoScatterPlot({
                 data-testid="calinfo-scatter-summary"
                 className="font-mono text-[11px] tabular-nums text-slate-600 whitespace-nowrap"
               >
-                {stats.pointCount.toLocaleString()} pts · {stats.uniqueBandCount} bands ·{' '}
-                {stats.uniqueStepCount} steps
+                {hasExcludedOutliers
+                  ? `${outlierMetrics.includedCount.toLocaleString()}/${stats.pointCount.toLocaleString()} pts`
+                  : `${stats.pointCount.toLocaleString()} pts`}{' '}
+                · {hasExcludedOutliers ? outlierMetrics.uniqueBandCount : stats.uniqueBandCount} bands ·{' '}
+                {hasExcludedOutliers ? outlierMetrics.uniqueStepCount : stats.uniqueStepCount} steps
                 {rmsValue !== null && (
                   <>
                     {' · '}
-                    <strong className="font-semibold text-slate-900">
+                    <strong
+                      data-testid="calinfo-scatter-rms"
+                      className={`font-semibold ${hasExcludedOutliers ? 'text-emerald-700' : 'text-slate-900'}`}
+                    >
                       RMS {rmsValue.toFixed(4)} cm⁻¹
                     </strong>
                   </>
@@ -729,6 +889,33 @@ export function CalInfoScatterPlot({
 
             <button
               type="button"
+              data-testid="toggle-remove-outliers"
+              onClick={() => {
+                setRemoveOutliersMode((prev) => {
+                  const next = !prev;
+                  if (!next) setSelectedPointKey(null);
+                  return next;
+                });
+              }}
+              aria-pressed={removeOutliersMode}
+              disabled={activeCalInfo.errorRows.length === 0}
+              title="Click plot points to remove or restore outliers from the RMS calculation"
+              className={`inline-flex items-center gap-1 px-2 py-1 rounded border text-[11px] font-medium cursor-pointer whitespace-nowrap transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
+                removeOutliersMode
+                  ? 'bg-rose-50 border-rose-300 text-rose-900'
+                  : hasExcludedOutliers
+                    ? 'bg-rose-50/70 border-rose-300 text-rose-800 hover:bg-rose-100/70'
+                    : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              <FilterX className="w-3 h-3" aria-hidden="true" />
+              <span>
+                Remove Outliers{hasExcludedOutliers ? ` (${outlierMetrics.excludedCount})` : ''}
+              </span>
+            </button>
+
+            <button
+              type="button"
               data-testid="toggle-param-tuner"
               onClick={() => setShowTuner((prev) => !prev)}
               aria-pressed={showTuner}
@@ -783,11 +970,15 @@ export function CalInfoScatterPlot({
                 type="button"
                 data-testid="download-calinfo-scatter-btn"
                 onClick={() =>
-                  onDownloadCalInfo(evaluatedCal.isModified ? activeCalInfo : undefined)
+                  onDownloadCalInfo(
+                    evaluatedCal.isModified || hasExcludedOutliers
+                      ? outlierFilteredCalInfo
+                      : undefined,
+                  )
                 }
                 title={
-                  evaluatedCal.isModified
-                    ? `Download ${fileName} with live-tuned parameters`
+                  evaluatedCal.isModified || hasExcludedOutliers
+                    ? `Download ${fileName} with current adjustments`
                     : `Download ${fileName}`
                 }
                 className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-300 bg-white hover:bg-slate-50 text-[11px] font-medium text-slate-700 cursor-pointer whitespace-nowrap transition-colors"
@@ -1044,12 +1235,19 @@ export function CalInfoScatterPlot({
                         </dd>
                       </div>
                       <div className="flex justify-between gap-2 pt-1 border-t border-slate-200/80">
-                        <dt className="text-slate-800 font-sans font-semibold">RMS Deviation</dt>
+                        <dt className="text-slate-800 font-sans font-semibold">
+                          RMS Deviation{hasExcludedOutliers ? ' (Filtered)' : ''}
+                        </dt>
                         <dd className="text-slate-900 font-semibold">
                           {rmsValue !== null ? `${rmsValue.toFixed(4)} cm⁻¹` : '—'}
+                          {hasExcludedOutliers && baseRmsValue !== null && (
+                            <span className="ml-1 font-normal text-slate-400">
+                              (base {baseRmsValue.toFixed(4)})
+                            </span>
+                          )}
                         </dd>
                       </div>
-                      {activeCalInfo.weightedRmsDeviation != null && (
+                      {activeCalInfo.weightedRmsDeviation != null && !hasExcludedOutliers && (
                         <div className="flex justify-between gap-2">
                           <dt className="text-violet-700 font-sans font-medium">Weighted RMS</dt>
                           <dd className="text-violet-900 font-semibold">
@@ -1057,11 +1255,17 @@ export function CalInfoScatterPlot({
                           </dd>
                         </div>
                       )}
-                      {activeCalInfo.equalBandRmsDeviation != null && (
+                      {(hasExcludedOutliers
+                        ? outlierMetrics.equalBandRmsCm1
+                        : activeCalInfo.equalBandRmsDeviation) != null && (
                         <div className="flex justify-between gap-2">
                           <dt className="text-slate-500 font-sans">Equal-Band RMS</dt>
                           <dd className="text-slate-800">
-                            {activeCalInfo.equalBandRmsDeviation.toFixed(4)} cm⁻¹
+                            {(hasExcludedOutliers
+                              ? outlierMetrics.equalBandRmsCm1!
+                              : activeCalInfo.equalBandRmsDeviation!
+                            ).toFixed(4)}{' '}
+                            cm⁻¹
                           </dd>
                         </div>
                       )}
@@ -1138,8 +1342,11 @@ export function CalInfoScatterPlot({
                         <div className="flex justify-between gap-2">
                           <dt className="text-slate-500 font-sans">Error Min / Max</dt>
                           <dd className="text-slate-900">
-                            {formatSignedError(stats.minErrorCm1)} /{' '}
-                            {formatSignedError(stats.maxErrorCm1)} cm⁻¹
+                            {hasExcludedOutliers &&
+                            outlierMetrics.minErrorCm1 !== null &&
+                            outlierMetrics.maxErrorCm1 !== null
+                              ? `${formatSignedError(outlierMetrics.minErrorCm1)} / ${formatSignedError(outlierMetrics.maxErrorCm1)} cm⁻¹`
+                              : `${formatSignedError(stats.minErrorCm1)} / ${formatSignedError(stats.maxErrorCm1)} cm⁻¹`}
                           </dd>
                         </div>
                       )}
@@ -1368,6 +1575,96 @@ export function CalInfoScatterPlot({
               </div>
             ) : (
               <>
+                {/* Remove Outliers Status & Adjusted RMS Bar */}
+                {(removeOutliersMode || hasExcludedOutliers) && (
+                  <div
+                    data-testid="outlier-mode-bar"
+                    className="px-3 py-1.5 bg-rose-50/70 border-b border-rose-200/80 flex flex-wrap items-center justify-between gap-2 text-xs"
+                  >
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                      <span className="inline-flex items-center gap-1 font-semibold text-rose-900">
+                        <FilterX className="w-3.5 h-3.5 text-rose-600" aria-hidden="true" />
+                        <span>Remove Outliers</span>
+                      </span>
+                      {hasExcludedOutliers ? (
+                        <span
+                          data-testid="outlier-rms-comparison"
+                          className="font-mono tabular-nums text-[11px] text-slate-700 flex flex-wrap items-center gap-1.5"
+                        >
+                          <span className="font-sans text-rose-800 font-medium">
+                            {outlierMetrics.excludedCount}{' '}
+                            {outlierMetrics.excludedCount === 1 ? 'point' : 'points'} excluded
+                          </span>
+                          <span className="text-slate-300">|</span>
+                          <span>
+                            Base RMS:{' '}
+                            <strong className="font-semibold text-slate-800">
+                              {baseRmsValue !== null ? baseRmsValue.toFixed(4) : '—'}
+                            </strong>
+                          </span>
+                          <span className="text-slate-400">→</span>
+                          <span>
+                            Adjusted RMS:{' '}
+                            <strong
+                              data-testid="outlier-adjusted-rms"
+                              className="font-semibold text-emerald-700"
+                            >
+                              {rmsValue !== null ? `${rmsValue.toFixed(4)} cm⁻¹` : '—'}
+                            </strong>
+                          </span>
+                          {outlierDeltaRms !== null && (
+                            <span
+                              className={`px-1.5 py-0.5 rounded font-semibold text-[10px] ${
+                                outlierDeltaRms < -1e-5
+                                  ? 'bg-emerald-100 text-emerald-800'
+                                  : outlierDeltaRms > 1e-5
+                                    ? 'bg-rose-100 text-rose-800'
+                                    : 'bg-slate-200 text-slate-700'
+                              }`}
+                            >
+                              Δ {outlierDeltaRms >= 0 ? '+' : ''}
+                              {outlierDeltaRms.toFixed(4)} cm⁻¹
+                            </span>
+                          )}
+                        </span>
+                      ) : (
+                        <span className="text-[11px] text-rose-800">
+                          Click any point on the plot to remove it from the RMS calculation.
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      {hasExcludedOutliers && (
+                        <button
+                          type="button"
+                          data-testid="restore-all-outliers-btn"
+                          onClick={() => {
+                            setExcludedPointKeys(new Set());
+                            setSelectedPointKey(null);
+                          }}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-rose-300 bg-white hover:bg-rose-50 text-[11px] font-medium text-rose-800 cursor-pointer transition-colors"
+                        >
+                          <RotateCcw className="w-3 h-3" aria-hidden="true" />
+                          <span>Restore All</span>
+                        </button>
+                      )}
+                      {removeOutliersMode && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setRemoveOutliersMode(false);
+                            setSelectedPointKey(null);
+                          }}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-slate-300 bg-white hover:bg-slate-50 text-[11px] font-medium text-slate-700 cursor-pointer transition-colors"
+                        >
+                          <span>Done</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+
                 {/* Live Hover Readout & Legend Strip */}
                 <div className="px-3 py-1.5 bg-slate-50/80 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
                   <div className="font-mono tabular-nums text-slate-700 flex flex-wrap items-center gap-x-4 gap-y-1">
@@ -1377,17 +1674,17 @@ export function CalInfoScatterPlot({
                           <span>
                             <span className="text-slate-500 mr-1">Shift:</span>
                             <strong className="font-semibold text-slate-900">
-                              {(resolvedLaser.wavenumberCm1 - hoveredRow.lineCm1).toFixed(2)} cm⁻¹
+                              {(resolvedLaser.wavenumberCm1 - hoveredRow.row.lineCm1).toFixed(2)} cm⁻¹
                             </strong>
                             <span className="text-slate-400 ml-1">
-                              ({hoveredRow.lineCm1.toFixed(2)} Abs.)
+                              ({hoveredRow.row.lineCm1.toFixed(2)} Abs.)
                             </span>
                           </span>
                         ) : (
                           <span>
                             <span className="text-slate-500 mr-1">Band:</span>
                             <strong className="font-semibold text-slate-900">
-                              {hoveredRow.lineCm1.toFixed(2)} cm⁻¹
+                              {hoveredRow.row.lineCm1.toFixed(2)} cm⁻¹
                             </strong>
                           </span>
                         )}
@@ -1395,27 +1692,36 @@ export function CalInfoScatterPlot({
                           <span className="text-slate-500 mr-1">Error:</span>
                           <strong
                             className={`font-semibold ${
-                              Math.abs(hoveredRow.errorCm1) <= (rmsValue ?? 0.25)
+                              Math.abs(hoveredRow.row.errorCm1) <= (rmsValue ?? 0.25)
                                 ? 'text-slate-900'
                                 : 'text-red-700'
                             }`}
                           >
-                            {formatSignedError(hoveredRow.errorCm1)} cm⁻¹
+                            {formatSignedError(hoveredRow.row.errorCm1)} cm⁻¹
                           </strong>
                         </span>
                         <span>
                           <span className="text-slate-500 mr-1">Pixel:</span>
-                          <span className="text-slate-800">{hoveredRow.pixel.toFixed(2)}</span>
+                          <span className="text-slate-800">{hoveredRow.row.pixel.toFixed(2)}</span>
                         </span>
                         <span>
                           <span className="text-slate-500 mr-1">Step:</span>
-                          <span className="text-slate-800">{hoveredRow.step.toLocaleString()}</span>
+                          <span className="text-slate-800">{hoveredRow.row.step.toLocaleString()}</span>
                         </span>
+                        {excludedPointKeys.has(hoveredRow.key) && (
+                          <span className="px-1.5 py-0.5 rounded bg-slate-200 text-slate-700 font-sans text-[10px] font-medium">
+                            Excluded
+                          </span>
+                        )}
                       </>
                     ) : hoveredDensity ? null : (
                       <span className="text-slate-500 font-sans">
-                        Hover any point for exact {effectiveXAxisUnit === 'ramanShift' ? 'Shift' : 'Band'} / Error / Pixel / Step · Drag horizontally to zoom X range
-                        {onSelectMotorStep ? ' · Click a point to jump to that step' : ''}
+                        Hover any point for exact {effectiveXAxisUnit === 'ramanShift' ? 'Shift' : 'Band'} / Error / Pixel / Step · Drag to zoom X &amp; Y
+                        {removeOutliersMode
+                          ? ' · Click a point to remove or restore from RMS'
+                          : onSelectMotorStep
+                            ? ' · Click a point to jump to that step'
+                            : ' · Click a point to remove from RMS'}
                       </span>
                     )}
 
@@ -1503,15 +1809,25 @@ export function CalInfoScatterPlot({
                       <span className="text-red-600 font-bold leading-none">×</span>
                       <span>Calibration points</span>
                     </span>
+                    {hasExcludedOutliers && (
+                      <span className="inline-flex items-center gap-1 text-slate-500">
+                        <span className="font-bold leading-none">×</span>
+                        <span>Excluded ({outlierMetrics.excludedCount})</span>
+                      </span>
+                    )}
                     {activeStepPoints.length > 0 && (
                       <span className="inline-flex items-center gap-1 text-blue-700 font-medium">
                         <span className="font-bold leading-none">×</span>
                         <span>Active step ({activeStepPoints.length})</span>
                       </span>
                     )}
-                    {zoomRange && (
+                    {(zoomRange || yZoomRange) && (
                       <span className="tabular-nums text-blue-600">
-                        Zoom: {zoomRange[0].toFixed(0)}–{zoomRange[1].toFixed(0)} cm⁻¹
+                        {zoomRange ? `X: ${zoomRange[0].toFixed(0)}–${zoomRange[1].toFixed(0)} cm⁻¹` : null}
+                        {zoomRange && yZoomRange ? ' · ' : null}
+                        {yZoomRange
+                          ? `Y: ${formatErrorTick(yZoomRange[0])}–${formatErrorTick(yZoomRange[1])}`
+                          : null}
                       </span>
                     )}
                   </div>
@@ -1520,13 +1836,16 @@ export function CalInfoScatterPlot({
                 {/* Responsive SVG Scatter Plot */}
                 <div className="p-2">
                   <div ref={plotContainerRef} className="relative w-full">
-                    {zoomRange && (
+                    {(zoomRange || yZoomRange) && (
                       <button
                         type="button"
                         data-testid="calinfo-scatter-reset-zoom"
                         onPointerDown={(e) => e.stopPropagation()}
                         onPointerUp={(e) => e.stopPropagation()}
-                        onClick={() => setZoomRange(null)}
+                        onClick={() => {
+                          setZoomRange(null);
+                          setYZoomRange(null);
+                        }}
                         style={{ top: MARGIN_TOP + 6, right: MARGIN_RIGHT + 8 }}
                         className="absolute z-10 inline-flex items-center gap-1.5 px-2.5 py-1 rounded border border-slate-300 bg-white/95 hover:bg-slate-50 text-xs font-medium text-slate-700 shadow-xs cursor-pointer whitespace-nowrap transition-colors"
                       >
@@ -1534,6 +1853,103 @@ export function CalInfoScatterPlot({
                         <span>Reset Zoom</span>
                       </button>
                     )}
+
+                    {/* Interactive Clicked Point Popover (Remove / Restore from RMS) */}
+                    {selectedPoint && (() => {
+                      const popW = 224;
+                      const popH = onSelectMotorStep ? 132 : 104;
+                      const preferRight = selectedPoint.sx + 14 + popW <= chartWidth - 6;
+                      const leftPx = preferRight
+                        ? Math.max(6, selectedPoint.sx + 14)
+                        : Math.max(6, selectedPoint.sx - popW - 14);
+                      const topPx = Math.max(
+                        6,
+                        Math.min(chartHeight - popH - 6, selectedPoint.sy - popH * 0.45),
+                      );
+                      return (
+                        <div
+                          data-testid="outlier-point-popover"
+                          onPointerDown={(e) => e.stopPropagation()}
+                          onPointerUp={(e) => e.stopPropagation()}
+                          style={{ left: leftPx, top: topPx, width: popW }}
+                          className="absolute z-20 rounded border border-slate-300 bg-white/98 shadow-md p-2.5 text-xs space-y-2"
+                        >
+                          <div className="flex items-center justify-between gap-2 border-b border-slate-100 pb-1.5">
+                            <span className="font-semibold text-slate-800 text-[11px] uppercase tracking-wider">
+                              {selectedPoint.isExcluded ? 'Excluded Outlier' : 'Calibration Point'}
+                            </span>
+                            <button
+                              type="button"
+                              aria-label="Close point menu"
+                              onClick={() => setSelectedPointKey(null)}
+                              className="p-0.5 rounded text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer"
+                            >
+                              <X className="w-3.5 h-3.5" aria-hidden="true" />
+                            </button>
+                          </div>
+
+                          <div className="grid grid-cols-2 gap-x-2 gap-y-1 font-mono tabular-nums text-[11px]">
+                            <span className="text-slate-500 font-sans">
+                              {effectiveXAxisUnit === 'ramanShift' ? 'Shift' : 'Band'}
+                            </span>
+                            <span className="text-right text-slate-900 font-medium">
+                              {getRowX(selectedPoint.row).toFixed(2)} cm⁻¹
+                            </span>
+                            <span className="text-slate-500 font-sans">Error</span>
+                            <span className="text-right font-semibold text-red-700">
+                              {formatSignedError(selectedPoint.row.errorCm1)} cm⁻¹
+                            </span>
+                            <span className="text-slate-500 font-sans">Pixel / Step</span>
+                            <span className="text-right text-slate-700">
+                              {selectedPoint.row.pixel.toFixed(1)} · {selectedPoint.row.step}
+                            </span>
+                          </div>
+
+                          <div className="flex flex-col gap-1.5 pt-1">
+                            {selectedPoint.isExcluded ? (
+                              <button
+                                type="button"
+                                data-testid="popover-restore-to-rms"
+                                onClick={() => {
+                                  togglePointOutlier(selectedPoint.key);
+                                  setSelectedPointKey(null);
+                                }}
+                                className="w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-medium cursor-pointer transition-colors"
+                              >
+                                <RotateCcw className="w-3 h-3" aria-hidden="true" />
+                                <span>Restore to RMS</span>
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                data-testid="popover-remove-from-rms"
+                                onClick={() => {
+                                  togglePointOutlier(selectedPoint.key);
+                                  setSelectedPointKey(null);
+                                }}
+                                className="w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-medium cursor-pointer transition-colors"
+                              >
+                                <FilterX className="w-3 h-3" aria-hidden="true" />
+                                <span>Remove from RMS</span>
+                              </button>
+                            )}
+
+                            {onSelectMotorStep && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  onSelectMotorStep(selectedPoint.row.step);
+                                  setSelectedPointKey(null);
+                                }}
+                                className="w-full inline-flex items-center justify-center px-2.5 py-1 rounded border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-[11px] font-medium cursor-pointer transition-colors"
+                              >
+                                Jump to Step {selectedPoint.row.step}
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })()}
 
                     <svg
                       ref={svgRef}
@@ -1546,12 +1962,12 @@ export function CalInfoScatterPlot({
                       onPointerMove={handlePointerMove}
                       onPointerDown={handlePointerDown}
                       onPointerUp={handlePointerUp}
-                      onPointerLeave={() => {
+                      onPointerCancel={() => setDragSelection(null)}
+                      onPointerLeave={(e) => {
                         setHoveredRow(null);
                         setHoveredPlotX(null);
-                        if (dragStartSvgX !== null) {
-                          setDragStartSvgX(null);
-                          setDragCurrSvgX(null);
+                        if (e.buttons === 0 && dragSelection !== null) {
+                          setDragSelection(null);
                         }
                       }}
                     >
@@ -1766,9 +2182,32 @@ export function CalInfoScatterPlot({
                           />
                         )}
 
+                        {/* Excluded outlier points rendered as muted gray dashed hollow markers */}
+                        {excludedPoints.map(({ key, sx, sy }) => (
+                          <g key={`excl-${key}`} data-excluded-outlier="true" opacity="0.72">
+                            <circle
+                              cx={sx}
+                              cy={sy}
+                              r="5"
+                              fill="#F8FAFC"
+                              fillOpacity="0.85"
+                              stroke="#94A3B8"
+                              strokeWidth="1"
+                              strokeDasharray="2 1.5"
+                            />
+                            <path
+                              d={`M${(sx - 2.6).toFixed(1)} ${(sy - 2.6).toFixed(1)}L${(sx + 2.6).toFixed(1)} ${(sy + 2.6).toFixed(1)}M${(sx - 2.6).toFixed(1)} ${(sy + 2.6).toFixed(1)}L${(sx + 2.6).toFixed(1)} ${(sy - 2.6).toFixed(1)}`}
+                              fill="none"
+                              stroke="#94A3B8"
+                              strokeWidth="1.2"
+                              strokeLinecap="round"
+                            />
+                          </g>
+                        ))}
+
                         {/* Active scan step points highlighted in blue */}
-                        {activeStepPoints.map(({ row, sx, sy }, idx) => (
-                          <g key={`active-${row.step}-${row.lineCm1}-${idx}`}>
+                        {activeStepPoints.map(({ row, key, sx, sy }) => (
+                          <g key={`active-${key}`}>
                             <circle cx={sx} cy={sy} r="5.5" fill="#2563EB" fillOpacity="0.14" />
                             <path
                               d={`M${(sx - 3.8).toFixed(1)} ${(sy - 3.8).toFixed(1)}L${(sx + 3.8).toFixed(1)} ${(sy + 3.8).toFixed(1)}M${(sx - 3.8).toFixed(1)} ${(sy + 3.8).toFixed(1)}L${(sx + 3.8).toFixed(1)} ${(sy - 3.8).toFixed(1)}`}
@@ -1779,6 +2218,21 @@ export function CalInfoScatterPlot({
                             />
                           </g>
                         ))}
+
+                        {/* Selected point focus ring (while Remove from RMS popover is open) */}
+                        {selectedPoint && (
+                          <g pointerEvents="none">
+                            <circle
+                              cx={selectedPoint.sx}
+                              cy={selectedPoint.sy}
+                              r="7.5"
+                              fill={selectedPoint.isExcluded ? '#10B981' : '#E11D48'}
+                              fillOpacity="0.14"
+                              stroke={selectedPoint.isExcluded ? '#059669' : '#E11D48'}
+                              strokeWidth="1.8"
+                            />
+                          </g>
+                        )}
 
                         {/* Hover focus crosshair and ring */}
                         {hoveredSvg && (
@@ -1814,22 +2268,31 @@ export function CalInfoScatterPlot({
                           </g>
                         )}
 
-                        {/* Drag-to-zoom selection highlight */}
-                        {dragStartSvgX !== null &&
-                          dragCurrSvgX !== null &&
-                          Math.abs(dragCurrSvgX - dragStartSvgX) >= 4 && (
+                        {/* Drag-to-zoom 2D selection highlight */}
+                        {dragSelection && (() => {
+                          const overlay = computeDragOverlayRect(
+                            { x: dragSelection.startX, y: dragSelection.startY },
+                            { x: dragSelection.currentX, y: dragSelection.currentY },
+                            plotBox,
+                            4,
+                          );
+                          if (overlay.mode === 'none') return null;
+                          return (
                             <rect
-                              x={Math.min(dragStartSvgX, dragCurrSvgX)}
-                              y={MARGIN_TOP}
-                              width={Math.abs(dragCurrSvgX - dragStartSvgX)}
-                              height={plotH}
+                              data-testid="calinfo-zoom-selection"
+                              data-zoom-mode={overlay.mode}
+                              x={overlay.x}
+                              y={overlay.y}
+                              width={overlay.width}
+                              height={overlay.height}
                               fill="#2563EB"
                               fillOpacity="0.12"
                               stroke="#2563EB"
                               strokeWidth="1"
-                              strokeDasharray="3 2"
+                              strokeDasharray={overlay.mode === 'xy' ? undefined : '3 2'}
                             />
-                          )}
+                          );
+                        })()}
                       </g>
 
                       {/* Axis Titles */}

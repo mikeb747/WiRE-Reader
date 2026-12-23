@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import {
+  analyzeWdfPeakLineMatch,
   buildCalInfoFromRegistry,
   buildCalInfoFromRegistryForCalInfo,
   buildCalInfoFromWdf,
@@ -1163,9 +1164,71 @@ test('listCalibrationRegistries and buildCalInfoFromRegistryForCalInfo allow eva
   assert.ok(evalReg1.calInfo.rmsDeviation !== null && Number.isFinite(evalReg1.calInfo.rmsDeviation));
 });
 
+test('isGratingCalDataWdf and deriveBuiltCalInfoFileName recognize CalData, Calibration Data, and CalibrationData variants', () => {
+  const stdBytes = fs.readFileSync(
+    path.resolve('public/assets/aistudio/532nm_1800_520scan_62354700.txt'),
+  );
+  const stdWdf = parseWdf(
+    stdBytes.buffer.slice(stdBytes.byteOffset, stdBytes.byteOffset + stdBytes.byteLength),
+  );
 
+  for (const name of [
+    'GratingCalData.wdf',
+    '660nm_1500_GratingCalData.wdf',
+    'CalData.wdf',
+    '660nm_1500_CalData.wdf',
+    'Calibration Data.wdf',
+    '660nm_1500_Calibration Data.wdf',
+    'CalibrationData.wdf',
+    '660nm_1500_CalibrationData.wdf',
+  ]) {
+    assert.equal(isGratingCalDataWdf(stdWdf, name), true, `Expected "${name}" to match`);
+  }
 
+  assert.equal(isGratingCalDataWdf(stdWdf, '532nm_1800_520scan.wdf'), false);
+  assert.equal(isGratingCalDataWdf(stdWdf, '660nm_1500_Extended_Steel.wdf'), false);
 
+  assert.equal(deriveBuiltCalInfoFileName('660nm_1500_CalData.wdf'), '660nm_1500_CalInfo.txt');
+  assert.equal(deriveBuiltCalInfoFileName('660nm_1500_Calibration Data.wdf'), '660nm_1500_CalInfo.txt');
+  assert.equal(deriveBuiltCalInfoFileName('660nm_1500_CalibrationData.wdf'), '660nm_1500_CalInfo.txt');
+  assert.equal(deriveBuiltCalInfoFileName('CalData.wdf'), 'Grating_CalInfo.txt');
+});
 
+test('analyzeWdfPeakLineMatch and buildCalInfoFromWdfScansAndLines report and respect Search range, Offset, and Scale factor', () => {
+  const wdfBytes = fs.readFileSync(GRATING_CAL_660_WDF_PATH);
+  const wdf = parseWdf(
+    wdfBytes.buffer.slice(wdfBytes.byteOffset, wdfBytes.byteOffset + wdfBytes.byteLength),
+  );
+  const lns = parseCalibrationLines(fs.readFileSync(LNS_660_PATH, 'utf8'), 'Virsa_660_1500.lns');
+  const cal = parseGratingCalInfo(fs.readFileSync(CAL_INFO_660_PATH, 'utf8'), '660nm_1500_CalInfo.txt');
 
+  const autoAnalysis = analyzeWdfPeakLineMatch(wdf, lns, cal);
+  assert.ok(autoAnalysis !== null);
+  assert.equal(autoAnalysis.summary.searchRangePx, 8);
+  assert.equal(autoAnalysis.summary.isManualOverride, false);
+  assert.ok(autoAnalysis.summary.matchedPeaks > 300);
+  assert.ok(Math.abs(autoAnalysis.summary.offsetCm1) < 2.0);
+  assert.ok(Math.abs(autoAnalysis.summary.scaleFactor - 1) < 0.01);
 
+  const manualAnalysis = analyzeWdfPeakLineMatch(wdf, lns, cal, {
+    searchRangePx: 12,
+    offsetCm1: 0.5,
+    scaleFactor: 1.0001,
+  });
+  assert.ok(manualAnalysis !== null);
+  assert.equal(manualAnalysis.summary.searchRangePx, 12);
+  assert.equal(manualAnalysis.summary.offsetCm1, 0.5);
+  assert.equal(manualAnalysis.summary.scaleFactor, 1.0001);
+  assert.equal(manualAnalysis.summary.isManualOverride, true);
+  assert.ok(manualAnalysis.summary.matchedPeaks > 200);
+
+  const built = buildCalInfoFromWdfScansAndLines(wdf, lns, {
+    wdfFileName: '660nm_1500_Calibration Data.wdf',
+    peakMatch: { searchRangePx: 10 },
+  });
+  assert.ok(built.peakLineMatch);
+  assert.equal(built.peakLineMatch.searchRangePx, 10);
+  assert.equal(built.calInfo.peakLineMatch?.searchRangePx, 10);
+  assert.ok(Number.isFinite(built.peakLineMatch.offsetCm1));
+  assert.ok(Number.isFinite(built.peakLineMatch.scaleFactor));
+});

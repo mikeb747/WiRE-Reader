@@ -57,6 +57,8 @@ export interface GratingCalInfo {
   inferredPixelWidthMm: number;
   /** RMS discrepancy (cm^-1) between forward model and recorded Error column across errorRows */
   fitVerificationRmsDiff: number | null;
+  /** Peak-to-line matching parameters & diagnostics used to align .lns lines with WDF peaks */
+  peakLineMatch?: PeakLineMatchSummary | null;
 }
 
 export interface SpectrumGratingPosition {
@@ -782,11 +784,17 @@ export function convertPixelsWithGratingCal(
   return { values: out, ...labels[targetUnit] };
 }
 
+const GRATING_CAL_DATA_FILENAME_RE =
+  /(?:^|[\s_-])(?:grating[\s_-]*)?(?:calibration|cal)[\s_-]*data(?=$|[\s_.-])/i;
+
+const CAL_FILENAME_SUFFIX_RE =
+  /(?:[\s_-]+|^)(?:grating[\s_-]*)?(?:calibration[\s_-]*data|cal[\s_-]*data|calinfo)$/i;
+
 function normalizeCalibrationPrefix(fileName: string): string {
   return fileName
     .replace(/\.(wdf|txt)$/i, '')
     .replace(/_[0-9a-f]{8}$/i, '')
-    .replace(/_(GratingCalData|CalInfo|CalData)$/i, '')
+    .replace(CAL_FILENAME_SUFFIX_RE, '')
     .toLowerCase();
 }
 
@@ -1285,13 +1293,20 @@ export function solvePixelForAbsWavenumber(
   const c = cal.lensCorrection;
   let dp = Math.abs(c[1]) > 1e-6 ? (targetPCorr - c[0]) / c[1] : targetPCorr - c[0];
 
-  for (let iter = 0; iter < 12; iter++) {
+  for (let iter = 0; iter < 16; iter++) {
     const err = evalLensPoly(dp, c) - targetPCorr;
     if (Math.abs(err) < 1e-10) break;
     const deriv =
       c[1] + dp * (2 * c[2] + dp * (3 * c[3] + dp * (4 * c[4] + dp * 5 * c[5])));
-    if (!Number.isFinite(deriv) || Math.abs(deriv) < 1e-12) break;
-    dp -= err / deriv;
+    if (!Number.isFinite(deriv) || Math.abs(deriv) < 1e-12) return NaN;
+    const step = err / deriv;
+    dp -= step;
+    if (!Number.isFinite(dp) || Math.abs(dp) > 1e6) return NaN;
+  }
+
+  const finalErr = evalLensPoly(dp, c) - targetPCorr;
+  if (!Number.isFinite(dp) || !Number.isFinite(finalErr) || Math.abs(finalErr) > 1e-3) {
+    return NaN;
   }
 
   return centre + dp;
@@ -1591,14 +1606,16 @@ export interface BuiltGratingCalInfoResult {
   method: BuiltCalInfoMethod;
   matchedPeaks: number;
   scansUsed: number;
+  peakLineMatch?: PeakLineMatchSummary | null;
 }
 
 /**
- * Identify whether a WDF file is a Renishaw grating calibration sweep (`*_GratingCalData.wdf`),
+ * Identify whether a WDF file is a Renishaw grating calibration sweep
+ * (`GratingCalData.wdf`, `CalData.wdf`, `Calibration Data.wdf`, `CalibrationData.wdf`),
  * checking filename, WDF comment/title, and pixel-axis calibration property blocks (`WXDA`, `XCAL`, `WARA`).
  */
 export function isGratingCalDataWdf(wdf: WdfFile, fileName?: string | null): boolean {
-  if (fileName && /gratingcaldata/i.test(fileName)) return true;
+  if (fileName && GRATING_CAL_DATA_FILENAME_RE.test(fileName)) return true;
   if (wdf.summary.comment && /grating\s+calibration/i.test(wdf.summary.comment)) return true;
   if (wdf.header.title && /wavenumber\s+calibration\s+results/i.test(wdf.header.title)) return true;
   if (
@@ -1613,14 +1630,16 @@ export function isGratingCalDataWdf(wdf: WdfFile, fileName?: string | null): boo
 }
 
 /**
- * Derive a clean Renishaw `*_CalInfo.txt` filename corresponding to a `*_GratingCalData.wdf` file.
+ * Derive a clean Renishaw `*_CalInfo.txt` filename corresponding to a calibration data WDF file
+ * (`GratingCalData.wdf`, `CalData.wdf`, `Calibration Data.wdf`, `CalibrationData.wdf`).
  */
 export function deriveBuiltCalInfoFileName(wdfFileName: string): string {
   const cleaned = wdfFileName
     .replace(/\.(wdf|txt)$/i, '')
     .replace(/_[0-9a-f]{8}$/i, '')
     .replace(/\.wdf$/i, '')
-    .replace(/_(GratingCalData|CalData)$/i, '');
+    .replace(CAL_FILENAME_SUFFIX_RE, '')
+    .trim();
   return `${cleaned || 'Grating'}_CalInfo.txt`;
 }
 
@@ -2142,6 +2161,36 @@ export interface AffineLineMatchDiagnostics {
   alignmentMode: 'identity' | 'wavenumberAffine' | 'pixelAffine' | 'bilinear';
 }
 
+export interface PeakLineMatchOptions {
+  /** Search range radius (±px) around each predicted .lns peak (default: 8) */
+  searchRangePx?: number;
+  /** Optional manual wavenumber offset (cm^-1) around sweep midpoint */
+  offsetCm1?: number | null;
+  /** Optional manual wavenumber scale factor around sweep midpoint (1.0 = unstretched) */
+  scaleFactor?: number | null;
+}
+
+export interface PeakLineMatchSummary {
+  /** Search range radius (±px) used when matching detected peaks to .lns lines */
+  searchRangePx: number;
+  /** Wavenumber offset (cm^-1) applied around sweep midpoint */
+  offsetCm1: number;
+  /** Wavenumber scale factor applied around sweep midpoint (<1 squashed, >1 stretched) */
+  scaleFactor: number;
+  /** Equivalent CCD pixel offset at detector centre */
+  pixelOffset: number;
+  /** Equivalent CCD pixel scale factor */
+  pixelScale: number;
+  /** Number of matched (line, peak, step) pairs */
+  matchedPeaks: number;
+  /** Number of unique calibration sweep scans containing matched peaks */
+  scansUsed: number;
+  /** Alignment model selected during matching */
+  alignmentMode: AffineLineMatchDiagnostics['alignmentMode'];
+  /** True when user supplied custom search range, offset, or scale factor values */
+  isManualOverride: boolean;
+}
+
 export interface AffineLineMatchResult {
   pairs: Array<{ lineCm1: number; pixel: number; step: number }>;
   diagnostics: AffineLineMatchDiagnostics;
@@ -2167,13 +2216,18 @@ export function matchScanPeaksToLinesAffine(
     xMaxPix: number;
     edgeMargin?: number;
     tolPx?: number;
+    manualWnOffset?: number | null;
+    manualWnScale?: number | null;
   },
 ): AffineLineMatchResult {
   const { xMinPix, xMaxPix } = options;
   const ccdSpan = Math.max(64, xMaxPix - xMinPix);
   const ccdMid = 0.5 * (xMinPix + xMaxPix);
   const edgeMargin = options.edgeMargin ?? Math.max(8, Math.round(ccdSpan * 0.008));
-  const tolPx = options.tolPx ?? 8;
+  const tolPx =
+    options.tolPx !== undefined && Number.isFinite(options.tolPx) && options.tolPx > 0
+      ? options.tolPx
+      : 8;
   const maxOffsetPx = ccdSpan * 0.38;
 
   const defaultDiagnostics: AffineLineMatchDiagnostics = {
@@ -2264,8 +2318,15 @@ export function matchScanPeaksToLinesAffine(
     // Predict pixel locations of .lns lines within an expanded window around the CCD
     const expandedPxLo = xMinPix - maxOffsetPx;
     const expandedPxHi = xMaxPix + maxOffsetPx;
+    const expandedWnMargin = Math.max(250, scanWnSpan * 0.75);
     const lines: PrecomputedLine[] = [];
     for (const entry of linesFile.lines) {
+      if (
+        entry.wavenumberCm1 < scanWnLo - expandedWnMargin ||
+        entry.wavenumberCm1 > scanWnHi + expandedWnMargin
+      ) {
+        continue;
+      }
       const predPx = solvePixelForAbsWavenumber(entry.wavenumberCm1, sc.step, model);
       if (Number.isFinite(predPx) && predPx >= expandedPxLo && predPx <= expandedPxHi) {
         lines.push({ lineCm1: entry.wavenumberCm1, predPx });
@@ -2397,6 +2458,55 @@ export function matchScanPeaksToLinesAffine(
     return { slope, intercept };
   };
 
+  const predictFromWnAffine = (a: number, b: number) => (sc: PrecomputedScan, line: PrecomputedLine) => {
+    const targetObsWn = wnMid + a * (line.lineCm1 - wnMid) + b;
+    return solvePixelForAbsWavenumber(targetObsWn, sc.step, model);
+  };
+
+  // Manual override shortcut: directly apply user-specified offset (cm^-1) and scale factor
+  const hasManualOffset =
+    options.manualWnOffset !== undefined &&
+    options.manualWnOffset !== null &&
+    Number.isFinite(options.manualWnOffset);
+  const hasManualScale =
+    options.manualWnScale !== undefined &&
+    options.manualWnScale !== null &&
+    Number.isFinite(options.manualWnScale) &&
+    options.manualWnScale > 0;
+  if (hasManualOffset || hasManualScale) {
+    const manualA = hasManualScale ? options.manualWnScale! : 1;
+    const manualB = hasManualOffset ? options.manualWnOffset! : 0;
+    const manualEval = evaluateWarp(predictFromWnAffine(manualA, manualB), tolPx, 0);
+    let pxScale = 1;
+    let pxOffset = 0;
+    if (manualEval.matches.length >= 3) {
+      const pxFit = fitLine1D(
+        manualEval.matches.map((m) => m.predPx - ccdMid),
+        manualEval.matches.map((m) => m.pixel - ccdMid),
+      );
+      if (pxFit) {
+        pxScale = pxFit.slope;
+        pxOffset = pxFit.intercept;
+      }
+    }
+    return {
+      pairs: manualEval.matches.map((m) => ({
+        lineCm1: m.lineCm1,
+        pixel: m.pixel,
+        step: m.step,
+      })),
+      diagnostics: {
+        pixelScale: pxScale,
+        pixelOffset: pxOffset,
+        rangeOffsetSlope: 0,
+        rangeScaleSlope: 0,
+        wnScale: manualA,
+        wnOffset: manualB,
+        alignmentMode: 'wavenumberAffine',
+      },
+    };
+  }
+
   // 1. Identity baseline (a = 1, b = 0, s = 1, d = 0)
   const identityEval = evaluateWarp((_sc, line) => line.predPx, tolPx, 0);
 
@@ -2519,11 +2629,6 @@ export function matchScanPeaksToLinesAffine(
   for (const bin of topWnPairs) {
     wnCandidates.push({ a: bin.sumA / bin.count, b: bin.sumB / bin.count });
   }
-
-  const predictFromWnAffine = (a: number, b: number) => (sc: PrecomputedScan, line: PrecomputedLine) => {
-    const targetObsWn = wnMid + a * (line.lineCm1 - wnMid) + b;
-    return solvePixelForAbsWavenumber(targetObsWn, sc.step, model);
-  };
 
   let bestWnA = 1;
   let bestWnB = 0;
@@ -2793,9 +2898,118 @@ export function matchScanPeaksToLinesAffine(
   };
 }
 
+const cachedWdfCalibrationScans = new WeakMap<
+  WdfFile,
+  Array<{ index: number; centerWn: number; peaks: DetectedScanPeak[] }>
+>();
+
+function extractWdfCalibrationScans(
+  wdf: WdfFile,
+): Array<{ index: number; centerWn: number; peaks: DetectedScanPeak[] }> {
+  const existing = cachedWdfCalibrationScans.get(wdf);
+  if (existing) return existing;
+  if (!wdf.xAxis || wdf.xAxis.values.length < 16) return [];
+
+  const centerOrigin = wdf.origins.find(
+    (o) =>
+      /^CenterWaveNo/i.test(o.label) ||
+      (o.dataType === WdfDataType.Spectral && o.units === WdfDataUnits.Wavenumber),
+  );
+  if (!centerOrigin) return [];
+
+  const collectOrigin = wdf.origins.find((o) => /^CollectType/i.test(o.label));
+  const hasType1 = Boolean(
+    collectOrigin && collectOrigin.values.some((v) => Number(v) === 1),
+  );
+
+  const xVals = wdf.xAxis.values;
+  const scans: Array<{ index: number; centerWn: number; peaks: DetectedScanPeak[] }> = [];
+  const totalSpectra = Math.min(wdf.header.spectraCollected, centerOrigin.values.length);
+  for (let s = 0; s < totalSpectra; s++) {
+    const cwn = Number(centerOrigin.values[s]);
+    if (!Number.isFinite(cwn) || cwn <= 0) continue;
+    if (hasType1 && collectOrigin && Number(collectOrigin.values[s]) === 0) continue;
+    const y = getSpectrum(wdf, s);
+    const peaks = detectCalibrationScanPeaks(y, xVals);
+    if (peaks.length > 0) {
+      scans.push({ index: s, centerWn: cwn, peaks });
+    }
+  }
+  cachedWdfCalibrationScans.set(wdf, scans);
+  return scans;
+}
+
+/**
+ * Evaluate the Search Range, Offset (cm^-1), and Scale Factor used to match `.lns` lines
+ * against the detected emission peaks in a calibration WDF under a given optical model.
+ */
+export function analyzeWdfPeakLineMatch(
+  wdf: WdfFile,
+  linesFile: CalibrationLinesFile,
+  model: OpticalCalModelLike,
+  options?: PeakLineMatchOptions,
+): { pairs: Array<{ lineCm1: number; pixel: number; step: number }>; summary: PeakLineMatchSummary } | null {
+  if (!wdf.xAxis || wdf.xAxis.values.length < 16) return null;
+  const scans = extractWdfCalibrationScans(wdf);
+  if (scans.length === 0) return null;
+
+  const xVals = wdf.xAxis.values;
+  const xMinPix = xVals[0];
+  const xMaxPix = xVals[xVals.length - 1];
+  const edgeMargin = Math.max(8, Math.round(xVals.length * 0.008));
+  const searchRangePx =
+    options?.searchRangePx !== undefined &&
+    Number.isFinite(options.searchRangePx) &&
+    options.searchRangePx > 0
+      ? options.searchRangePx
+      : 8;
+
+  const scanInputs: CalibrationScanPeaksInput[] = [];
+  for (const sc of scans) {
+    const step = Math.round(solveMotorStepForCenterWavenumber(sc.centerWn, model));
+    if (!Number.isFinite(step)) continue;
+    scanInputs.push({ centerWn: sc.centerWn, step, peaks: sc.peaks });
+  }
+  if (scanInputs.length === 0) return null;
+
+  const hasManual = Boolean(
+    (options?.searchRangePx !== undefined &&
+      Number.isFinite(options.searchRangePx) &&
+      Math.abs(options.searchRangePx - 8) > 1e-6) ||
+      (options?.offsetCm1 !== undefined && options.offsetCm1 !== null && Number.isFinite(options.offsetCm1)) ||
+      (options?.scaleFactor !== undefined && options.scaleFactor !== null && Number.isFinite(options.scaleFactor)),
+  );
+
+  const result = matchScanPeaksToLinesAffine(scanInputs, linesFile, model, {
+    xMinPix,
+    xMaxPix,
+    edgeMargin,
+    tolPx: searchRangePx,
+    manualWnOffset: options?.offsetCm1 ?? null,
+    manualWnScale: options?.scaleFactor ?? null,
+  });
+
+  const uniqueSteps = new Set(result.pairs.map((p) => p.step));
+  return {
+    pairs: result.pairs,
+    summary: {
+      searchRangePx,
+      offsetCm1: result.diagnostics.wnOffset,
+      scaleFactor: result.diagnostics.wnScale,
+      pixelOffset: result.diagnostics.pixelOffset,
+      pixelScale: result.diagnostics.pixelScale,
+      matchedPeaks: result.pairs.length,
+      scansUsed: uniqueSteps.size,
+      alignmentMode: result.diagnostics.alignmentMode,
+      isManualOverride: hasManual,
+    },
+  };
+}
+
 /**
  * Build a full Renishaw `GratingCalInfo` purely from the raw CCD scans inside a
- * `*_GratingCalData.wdf` file and the expected emission peak positions in a `.lns` file,
+ * `*_GratingCalData.wdf` (or `CalData.wdf` / `Calibration Data.wdf` / `CalibrationData.wdf`)
+ * file and the expected emission peak positions in a `.lns` file,
  * using sub-pixel peak detection and damped Levenberg-Marquardt Czerny-Turner optimization.
  *
  * Supports both `'unweighted'` (standard cm^-1 SSE, matching WiRE) and `'weighted'`
@@ -2810,6 +3024,7 @@ export function buildCalInfoFromWdfScansAndLines(
     instrumentSerial?: string | null;
     cameraSerial?: string | null;
     weighting?: 'unweighted' | 'weighted';
+    peakMatch?: PeakLineMatchOptions;
   },
 ): BuiltGratingCalInfoResult {
   if (!wdf.xAxis || wdf.xAxis.values.length < 16) {
@@ -2825,28 +3040,12 @@ export function buildCalInfoFromWdfScansAndLines(
     throw new Error('WDF file has no CenterWaveNo. origin list needed to build grating calibration.');
   }
 
-  const collectOrigin = wdf.origins.find((o) => /^CollectType/i.test(o.label));
-  const hasType1 = Boolean(
-    collectOrigin && collectOrigin.values.some((v) => Number(v) === 1),
-  );
-
   const xVals = wdf.xAxis.values;
   const xMinPix = xVals[0];
   const xMaxPix = xVals[xVals.length - 1];
   const edgeMargin = Math.max(8, Math.round(xVals.length * 0.008));
 
-  const scans: Array<{ index: number; centerWn: number; peaks: DetectedScanPeak[] }> = [];
-  const totalSpectra = Math.min(wdf.header.spectraCollected, centerOrigin.values.length);
-  for (let s = 0; s < totalSpectra; s++) {
-    const cwn = Number(centerOrigin.values[s]);
-    if (!Number.isFinite(cwn) || cwn <= 0) continue;
-    if (hasType1 && collectOrigin && Number(collectOrigin.values[s]) === 0) continue;
-    const y = getSpectrum(wdf, s);
-    const peaks = detectCalibrationScanPeaks(y, xVals);
-    if (peaks.length > 0) {
-      scans.push({ index: s, centerWn: cwn, peaks });
-    }
-  }
+  const scans = extractWdfCalibrationScans(wdf);
 
   if (scans.length < 2) {
     throw new Error('Not enough calibration sweep scans with detected peaks to build CalInfo.');
@@ -2966,10 +3165,38 @@ export function buildCalInfoFromWdfScansAndLines(
     return kept.length >= 10 ? kept : rawPairs;
   };
 
-  const matchScanPeaksAffine = (
+  const requestedSearchRangePx =
+    options?.peakMatch?.searchRangePx !== undefined &&
+    Number.isFinite(options.peakMatch.searchRangePx) &&
+    options.peakMatch.searchRangePx > 0
+      ? options.peakMatch.searchRangePx
+      : 8;
+  const requestedOffsetCm1 =
+    options?.peakMatch?.offsetCm1 !== undefined &&
+    options.peakMatch.offsetCm1 !== null &&
+    Number.isFinite(options.peakMatch.offsetCm1)
+      ? options.peakMatch.offsetCm1
+      : null;
+  const requestedScaleFactor =
+    options?.peakMatch?.scaleFactor !== undefined &&
+    options.peakMatch.scaleFactor !== null &&
+    Number.isFinite(options.peakMatch.scaleFactor) &&
+    options.peakMatch.scaleFactor > 0
+      ? options.peakMatch.scaleFactor
+      : null;
+  const hasManualPeakMatch = Boolean(
+    (options?.peakMatch?.searchRangePx !== undefined &&
+      Number.isFinite(options.peakMatch.searchRangePx) &&
+      Math.abs(options.peakMatch.searchRangePx - 8) > 1e-6) ||
+      requestedOffsetCm1 !== null ||
+      requestedScaleFactor !== null,
+  );
+
+  const matchScanPeaksAffineWithDiag = (
     params: number[],
     tolPx: number,
-  ): Array<{ lineCm1: number; pixel: number; step: number }> => {
+    useManualAffine = false,
+  ): AffineLineMatchResult => {
     const model = makeModel(params);
     const scanInputs: CalibrationScanPeaksInput[] = [];
     for (const sc of scans) {
@@ -2982,17 +3209,34 @@ export function buildCalInfoFromWdfScansAndLines(
       xMaxPix,
       edgeMargin,
       tolPx,
-    }).pairs;
+      manualWnOffset: useManualAffine ? requestedOffsetCm1 : null,
+      manualWnScale: useManualAffine ? requestedScaleFactor : null,
+    });
   };
+
+  const matchScanPeaksAffine = (
+    params: number[],
+    tolPx: number,
+  ): Array<{ lineCm1: number; pixel: number; step: number }> =>
+    matchScanPeaksAffineWithDiag(params, tolPx, false).pairs;
 
   let bestParams = initGuesses[0];
   let bestInitScore = -1;
   let bestInitCount = 0;
   let startsTightlyAligned = false;
+  let winningInitMatch: AffineLineMatchResult | null = null;
 
   for (const guess of initGuesses) {
-    const tightPairs = matchScanPeaksToLines(guess, 4);
-    const affinePairs = matchScanPeaksAffine(guess, 8);
+    const tightPairs =
+      requestedOffsetCm1 !== null || requestedScaleFactor !== null
+        ? []
+        : matchScanPeaksToLines(guess, Math.min(4, requestedSearchRangePx));
+    const affineRes = matchScanPeaksAffineWithDiag(
+      guess,
+      requestedSearchRangePx,
+      requestedOffsetCm1 !== null || requestedScaleFactor !== null,
+    );
+    const affinePairs = affineRes.pairs;
     let tightBonus = 0;
     let isTight = false;
     if (tightPairs.length >= 16 && tightPairs.length >= affinePairs.length * 0.75) {
@@ -3013,6 +3257,7 @@ export function buildCalInfoFromWdfScansAndLines(
       bestInitCount = Math.max(tightPairs.length, affinePairs.length);
       bestParams = [...guess];
       startsTightlyAligned = isTight;
+      winningInitMatch = affineRes;
     }
   }
 
@@ -3226,11 +3471,24 @@ export function buildCalInfoFromWdfScansAndLines(
   const equalBandRmsDeviation = computeEqualBandRms(errorRows);
   const uniqueSteps = Array.from(new Set(errorRows.map((r) => r.step))).sort((a, b) => a - b);
 
+  const peakLineMatch: PeakLineMatchSummary = {
+    searchRangePx: requestedSearchRangePx,
+    offsetCm1: winningInitMatch?.diagnostics.wnOffset ?? 0,
+    scaleFactor: winningInitMatch?.diagnostics.wnScale ?? 1,
+    pixelOffset: winningInitMatch?.diagnostics.pixelOffset ?? 0,
+    pixelScale: winningInitMatch?.diagnostics.pixelScale ?? 1,
+    matchedPeaks: errorRows.length,
+    scansUsed: uniqueSteps.length,
+    alignmentMode: winningInitMatch?.diagnostics.alignmentMode ?? 'identity',
+    isManualOverride: hasManualPeakMatch,
+  };
+
   return {
     fileName: builtFileName,
     method: weighting === 'weighted' ? 'scansWeighted' : 'scansAndLines',
     matchedPeaks: errorRows.length,
     scansUsed: uniqueSteps.length,
+    peakLineMatch,
     calInfo: {
       sourceName: builtFileName,
       ...meta,
@@ -3252,6 +3510,7 @@ export function buildCalInfoFromWdfScansAndLines(
       inferredCentrePixel: centrePixel,
       inferredPixelWidthMm: pixelWidthMm,
       fitVerificationRmsDiff: 0,
+      peakLineMatch,
     },
   };
 }
