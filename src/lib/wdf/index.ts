@@ -93,6 +93,7 @@ export {
   selectLatestCalibrationRegistry,
   buildCalInfoFromRegistry,
   buildCalInfoFromRegistryForCalInfo,
+  formatCalibrationParamDecimal,
   formatGratingCalInfoText,
   computePerBandCalibrationSummary,
   evaluateCalInfoWithOverrides,

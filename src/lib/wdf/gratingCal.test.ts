@@ -19,6 +19,7 @@ import {
   detectPeaks,
   evaluateCalInfoWithOverrides,
   findSpectrumIndexForMotorStep,
+  formatCalibrationParamDecimal,
   formatGratingCalInfoText,
   getSpectrum,
   hasCalibrationLinesSignature,
@@ -58,6 +59,15 @@ const LNS_785_PATH = path.resolve('public/assets/aistudio/Virsa_785nm_1500_02e1f
 const REG_VIRSA_2025_PATH = path.resolve('public/assets/aistudio/AJ4F17_20250813_sys_47160748.txt');
 const REG_INVIA_PATH = path.resolve('public/assets/aistudio/ANJ351_AGENZIA_inVia_7988e490.txt');
 const REG_INVIA_2026_PATH = path.resolve('public/assets/aistudio/F8UE48_20260407_sys_719b89e1.txt');
+const GRATING_CAL_600_WDF_PATH = path.resolve(
+  'public/assets/aistudio/600nm_1500_CalData.wdf_7246c982.txt',
+);
+const LNS_660_NEWER_PATH = path.resolve(
+  'public/assets/aistudio/Virsa_660_1500_-_newer.lns_9785a004.txt',
+);
+const CAL_INFO_WIRE_REF_PATH = path.resolve(
+  'public/assets/aistudio/Calibration_Info_5366e232.txt',
+);
 
 test('parseGratingCalInfo parses 405nm_2400_CalInfo.txt metadata, optical parameters, and 486 error rows', () => {
   const rawBytes = fs.readFileSync(CAL_INFO_PATH);
@@ -1232,3 +1242,121 @@ test('analyzeWdfPeakLineMatch and buildCalInfoFromWdfScansAndLines report and re
   assert.ok(Number.isFinite(built.peakLineMatch.offsetCm1));
   assert.ok(Number.isFinite(built.peakLineMatch.scaleFactor));
 });
+
+test('600nm_1500_CalData + newer .lns achieves WiRE-grade ~0.077 RMS, optimizes Offset on both Unweighted & Weighted, and marks all 5 Scan-56 peaks Found', () => {
+  const wdfBytes = fs.readFileSync(GRATING_CAL_600_WDF_PATH);
+  const wdf = parseWdf(
+    wdfBytes.buffer.slice(wdfBytes.byteOffset, wdfBytes.byteOffset + wdfBytes.byteLength),
+  );
+  const lns = parseCalibrationLines(
+    fs.readFileSync(LNS_660_NEWER_PATH, 'utf8'),
+    'Virsa_660_1500 - newer.lns',
+  );
+  const refCal = parseGratingCalInfo(
+    fs.readFileSync(CAL_INFO_WIRE_REF_PATH, 'utf8'),
+    'Calibration Info.txt',
+  );
+
+  const unweighted = buildCalInfoFromWdfScansAndLines(wdf, lns, {
+    wdfFileName: '600nm_1500_CalData.wdf',
+    weighting: 'unweighted',
+  });
+  const weighted = buildCalInfoFromWdfScansAndLines(wdf, lns, {
+    wdfFileName: '600nm_1500_CalData.wdf',
+    weighting: 'weighted',
+  });
+
+  // WiRE-grade RMS (~0.077 cm^-1) and full matched peak count
+  assert.ok(
+    unweighted.calInfo.rmsDeviation !== null && unweighted.calInfo.rmsDeviation < 0.085,
+    `Expected unweighted RMS < 0.085 cm^-1, got ${unweighted.calInfo.rmsDeviation}`,
+  );
+  assert.ok(
+    weighted.calInfo.rmsDeviation !== null && weighted.calInfo.rmsDeviation < 0.095,
+    `Expected weighted RMS < 0.095 cm^-1, got ${weighted.calInfo.rmsDeviation}`,
+  );
+  assert.ok(unweighted.matchedPeaks >= 480, `Expected >= 480 matched peaks, got ${unweighted.matchedPeaks}`);
+  assert.ok(weighted.matchedPeaks >= 480, `Expected >= 480 matched peaks, got ${weighted.matchedPeaks}`);
+
+  // Both Unweighted and Weighted must optimize zeroOffsetDeg away from 0
+  assert.ok(
+    Math.abs(unweighted.calInfo.zeroOffsetDeg) > 1e-4,
+    `Expected non-zero unweighted zeroOffsetDeg, got ${unweighted.calInfo.zeroOffsetDeg}`,
+  );
+  assert.ok(
+    Math.abs(weighted.calInfo.zeroOffsetDeg) > 1e-4,
+    `Expected non-zero weighted zeroOffsetDeg, got ${weighted.calInfo.zeroOffsetDeg}`,
+  );
+
+  // Physical focal length & included angle match WiRE reference closely
+  assert.ok(Math.abs(unweighted.calInfo.focalLengthMm - refCal.focalLengthMm) < 2.0);
+  assert.ok(Math.abs(unweighted.calInfo.includedAngleDeg - refCal.includedAngleDeg) < 0.05);
+
+  // Scan index 55 (UI Spectrum Index 56, Centre 13,450 cm^-1, hardware step -47518): all 5 peaks Found, 0 Missing
+  for (const cal of [unweighted.calInfo, weighted.calInfo, refCal]) {
+    const pos = resolveSpectrumGratingPosition(wdf, 55, cal);
+    assert.equal(pos.isCalibratable, true);
+    assert.equal(pos.motorStep, -47518);
+    const projected = projectCalibrationLinesForDisplay(
+      lns,
+      'wavenumber',
+      { min: 13080, max: 14240 },
+      {
+        gratingCal: {
+          calInfo: cal,
+          motorStep: pos.motorStep!,
+          stepSource: pos.stepSource,
+          centerWavenumberCm1: pos.centerWavenumberCm1,
+        },
+        laserWavenumberCm1: 16666.67,
+      },
+    );
+    assert.equal(projected.length, 5);
+    assert.equal(
+      projected.filter((p) => p.detectionStatus === 'found').length,
+      5,
+      'Expected all 5 peaks on Scan 56 to be Found',
+    );
+    assert.equal(
+      projected.filter((p) => p.detectionStatus === 'missing').length,
+      0,
+      'Expected 0 Missing peaks on Scan 56',
+    );
+  }
+});
+
+test('18-decimal calibration parameters format, export, round-trip, and evaluate without precision loss', () => {
+  const refCal = parseGratingCalInfo(
+    fs.readFileSync(CAL_INFO_WIRE_REF_PATH, 'utf8'),
+    'Calibration Info.txt',
+  );
+
+  assert.equal(
+    formatCalibrationParamDecimal(refCal.lensCorrection[4], { maxDecimals: 18 }),
+    '0.0000000000010359',
+  );
+  assert.equal(
+    formatCalibrationParamDecimal(refCal.lensCorrection[5], { maxDecimals: 18 }),
+    '-0.000000000000006656',
+  );
+  assert.equal(
+    formatCalibrationParamDecimal(1e-18, { maxDecimals: 18 }),
+    '0.000000000000000001',
+  );
+
+  const exported = formatGratingCalInfoText(refCal);
+  assert.ok(exported.includes('0.0000000000010359'));
+  assert.ok(exported.includes('-0.000000000000006656'));
+
+  const reparsed = parseGratingCalInfo(exported, 'roundtrip_CalInfo.txt');
+  assert.equal(reparsed.lensCorrection[4], refCal.lensCorrection[4]);
+  assert.equal(reparsed.lensCorrection[5], refCal.lensCorrection[5]);
+
+  // Tuner evaluation recognizes 18-decimal overrides on c4 and c5
+  const tuned = evaluateCalInfoWithOverrides(refCal, {
+    lensCorrection5: -0.0000000000000075,
+  });
+  assert.equal(tuned.isModified, true);
+  assert.equal(tuned.calInfo.lensCorrection[5], -0.0000000000000075);
+});
+

@@ -19,6 +19,7 @@ import {
   computePerBandCalibrationSummary,
   computeXPositionDensityProfile,
   evaluateCalInfoWithOverrides,
+  formatCalibrationParamDecimal,
   lookupXDensityAt,
   mapRelativeDensityToColor,
   resolveCalibrationLaserWavenumber,
@@ -107,14 +108,9 @@ function formatErrorTick(val: number): string {
   return Number(val.toFixed(3)).toString();
 }
 
-function formatSciOrFixed(val: number, digits = 6): string {
+function formatCalParam(val: number, minDecimals = 0): string {
   if (!Number.isFinite(val)) return '—';
-  if (val === 0) return '0';
-  const abs = Math.abs(val);
-  if (abs >= 1e-3 && abs < 1e4) {
-    return val.toFixed(digits).replace(/\.?0+$/, (m) => (m.startsWith('.') ? '' : m));
-  }
-  return val.toExponential(5).replace('e', 'E');
+  return formatCalibrationParamDecimal(val, { minDecimals, maxDecimals: 18 });
 }
 
 function formatSignedError(val: number): string {
@@ -150,6 +146,7 @@ export function CalInfoScatterPlot({
   const [bandSortKey, setBandSortKey] = useState<BandSortKey>('lineCm1');
   const [bandSortDir, setBandSortDir] = useState<'asc' | 'desc'>('asc');
   const [paramOverrides, setParamOverrides] = useState<CalibrationParameterOverrides>({});
+  const [tunerDrafts, setTunerDrafts] = useState<Record<string, string>>({});
   const [showXDensity, setShowXDensity] = useState(true);
   const [xAxisUnit, setXAxisUnit] = useState<ScatterXAxisUnit>('wavenumber');
   const [zoomRange, setZoomRange] = useState<[number, number] | null>(null);
@@ -179,6 +176,7 @@ export function CalInfoScatterPlot({
   // Reset live parameter overrides & outlier exclusions whenever the underlying CalInfo or file changes
   useEffect(() => {
     setParamOverrides({});
+    setTunerDrafts({});
     setExcludedPointKeys(new Set());
     setSelectedPointKey(null);
   }, [calInfo, fileName]);
@@ -1064,7 +1062,10 @@ export function CalInfoScatterPlot({
                     type="button"
                     data-testid="tuner-reset-btn"
                     disabled={!evaluatedCal.isModified}
-                    onClick={() => setParamOverrides({})}
+                    onClick={() => {
+                      setParamOverrides({});
+                      setTunerDrafts({});
+                    }}
                     className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-slate-300 bg-white hover:bg-slate-50 text-[11px] font-medium text-slate-700 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
                   >
                     <RotateCcw className="w-3 h-3" aria-hidden="true" />
@@ -1127,7 +1128,12 @@ export function CalInfoScatterPlot({
                       },
                     ] as const
                   ).map((param) => {
-                    const changed = Math.abs(param.value - param.base) > 1e-12;
+                    const changed = Math.abs(param.value - param.base) > 1e-22;
+                    const draftText = tunerDrafts[param.key];
+                    const inputDisplay =
+                      draftText !== undefined
+                        ? draftText
+                        : formatCalParam(param.value, param.digits);
                     return (
                       <div
                         key={param.key}
@@ -1145,24 +1151,38 @@ export function CalInfoScatterPlot({
                           {changed && (
                             <span className="text-[10px] font-mono tabular-nums text-amber-700 font-medium whitespace-nowrap">
                               {param.value - param.base >= 0 ? '+' : ''}
-                              {(param.value - param.base).toFixed(param.digits)}
+                              {formatCalParam(param.value - param.base, Math.min(param.digits, 6))}
                             </span>
                           )}
                         </div>
                         <input
-                          type="number"
+                          type="text"
+                          inputMode="decimal"
                           aria-label={`${param.label} value`}
                           data-testid={`tuner-input-${param.key}`}
-                          step={param.step}
-                          value={Number(param.value.toFixed(param.digits))}
+                          value={inputDisplay}
                           onChange={(e) => {
-                            const parsed = Number(e.target.value);
+                            const raw = e.target.value;
+                            setTunerDrafts((prev) => ({ ...prev, [param.key]: raw }));
+                            const trimmed = raw.trim();
+                            if (trimmed === '' || trimmed === '-' || trimmed === '.' || trimmed === '-.') {
+                              return;
+                            }
+                            const parsed = Number(trimmed);
                             if (Number.isFinite(parsed)) {
                               setParamOverrides((prev) => ({
                                 ...prev,
                                 [param.key]: parsed,
                               }));
                             }
+                          }}
+                          onBlur={() => {
+                            setTunerDrafts((prev) => {
+                              if (!(param.key in prev)) return prev;
+                              const next = { ...prev };
+                              delete next[param.key];
+                              return next;
+                            });
                           }}
                           className="w-full px-2 py-0.5 rounded border border-slate-200 bg-slate-50/70 text-[11px] font-mono tabular-nums text-right text-slate-900 focus:outline-none focus:bg-white focus:border-amber-500"
                         />
@@ -1177,6 +1197,12 @@ export function CalInfoScatterPlot({
                           onChange={(e) => {
                             const nextVal = Number(e.target.value);
                             if (Number.isFinite(nextVal)) {
+                              setTunerDrafts((prev) => {
+                                if (!(param.key in prev)) return prev;
+                                const next = { ...prev };
+                                delete next[param.key];
+                                return next;
+                              });
                               setParamOverrides((prev) => ({
                                 ...prev,
                                 [param.key]: nextVal,
@@ -1185,8 +1211,81 @@ export function CalInfoScatterPlot({
                           }}
                           className="w-full accent-amber-600 cursor-pointer"
                         />
-                        <div className="text-[10px] font-mono tabular-nums text-slate-400">
-                          Base {param.base.toFixed(param.digits)}
+                        <div className="text-[10px] font-mono tabular-nums text-slate-400 truncate" title={formatCalParam(param.base, param.digits)}>
+                          Base {formatCalParam(param.base, param.digits)}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {/* High-precision (up to 18 decimal places) Lens 1st–5th Order inputs */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5 pt-1 border-t border-amber-200/60">
+                  {(
+                    [
+                      { key: 'lensCorrection1' as const, label: 'Lens 1st Order (c₁)', idx: 1 },
+                      { key: 'lensCorrection2' as const, label: 'Lens 2nd Order (c₂)', idx: 2 },
+                      { key: 'lensCorrection3' as const, label: 'Lens 3rd Order (c₃)', idx: 3 },
+                      { key: 'lensCorrection4' as const, label: 'Lens 4th Order (c₄)', idx: 4 },
+                      { key: 'lensCorrection5' as const, label: 'Lens 5th Order (c₅)', idx: 5 },
+                    ] as const
+                  ).map((param) => {
+                    const base = calInfo.lensCorrection[param.idx];
+                    const value = activeCalInfo.lensCorrection[param.idx];
+                    const changed = Math.abs(value - base) > 1e-22;
+                    const draftText = tunerDrafts[param.key];
+                    const inputDisplay =
+                      draftText !== undefined ? draftText : formatCalParam(value, 0);
+                    return (
+                      <div
+                        key={param.key}
+                        className={`p-2 rounded border bg-white space-y-1 min-w-0 ${
+                          changed ? 'border-amber-300' : 'border-slate-200'
+                        }`}
+                      >
+                        <label
+                          htmlFor={`tuner-input-${param.key}-${svgUid}`}
+                          className="block text-[11px] font-medium text-slate-700 whitespace-nowrap"
+                        >
+                          {param.label}
+                        </label>
+                        <input
+                          id={`tuner-input-${param.key}-${svgUid}`}
+                          type="text"
+                          inputMode="decimal"
+                          aria-label={`${param.label} value`}
+                          data-testid={`tuner-input-${param.key}`}
+                          value={inputDisplay}
+                          onChange={(e) => {
+                            const raw = e.target.value;
+                            setTunerDrafts((prev) => ({ ...prev, [param.key]: raw }));
+                            const trimmed = raw.trim();
+                            if (trimmed === '' || trimmed === '-' || trimmed === '.' || trimmed === '-.') {
+                              return;
+                            }
+                            const parsed = Number(trimmed);
+                            if (Number.isFinite(parsed)) {
+                              setParamOverrides((prev) => ({
+                                ...prev,
+                                [param.key]: parsed,
+                              }));
+                            }
+                          }}
+                          onBlur={() => {
+                            setTunerDrafts((prev) => {
+                              if (!(param.key in prev)) return prev;
+                              const next = { ...prev };
+                              delete next[param.key];
+                              return next;
+                            });
+                          }}
+                          className="w-full px-2 py-0.5 rounded border border-slate-200 bg-slate-50/70 text-[11px] font-mono tabular-nums text-right text-slate-900 focus:outline-none focus:bg-white focus:border-amber-500"
+                        />
+                        <div
+                          className="text-[10px] font-mono tabular-nums text-slate-400 truncate"
+                          title={`Base ${formatCalParam(base, 0)}`}
+                        >
+                          Base {formatCalParam(base, 0)}
                         </div>
                       </div>
                     );
@@ -1203,35 +1302,45 @@ export function CalInfoScatterPlot({
               >
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                   {/* Column 1: Spectrometer Calibration Parameters */}
-                  <div>
+                  <div className="min-w-0">
                     <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 mb-1.5">
                       Calibration Parameters
                     </div>
                     <dl className="space-y-1 font-mono tabular-nums text-[11px]">
                       <div className="flex justify-between gap-2">
-                        <dt className="text-slate-500 font-sans">Offset (deg)</dt>
-                        <dd className="text-slate-900">{activeCalInfo.zeroOffsetDeg.toFixed(6)}</dd>
-                      </div>
-                      <div className="flex justify-between gap-2">
-                        <dt className="text-slate-500 font-sans">Motor step size</dt>
-                        <dd className="text-slate-900">
-                          {activeCalInfo.motorStepSizeStepsPerDeg.toFixed(2)}
+                        <dt className="text-slate-500 font-sans shrink-0">Offset (deg)</dt>
+                        <dd
+                          data-testid="calparam-zero-offset"
+                          className="text-slate-900 text-right break-all"
+                        >
+                          {formatCalParam(activeCalInfo.zeroOffsetDeg, 6)}
                         </dd>
                       </div>
                       <div className="flex justify-between gap-2">
-                        <dt className="text-slate-500 font-sans">Included angle (deg)</dt>
-                        <dd className="text-slate-900">
-                          {activeCalInfo.includedAngleDeg.toFixed(4)}
+                        <dt className="text-slate-500 font-sans shrink-0">Motor step size</dt>
+                        <dd className="text-slate-900 text-right break-all">
+                          {formatCalParam(activeCalInfo.motorStepSizeStepsPerDeg, 2)}
                         </dd>
                       </div>
                       <div className="flex justify-between gap-2">
-                        <dt className="text-slate-500 font-sans">Focal length (mm)</dt>
-                        <dd className="text-slate-900">{activeCalInfo.focalLengthMm.toFixed(2)}</dd>
+                        <dt className="text-slate-500 font-sans shrink-0">Included angle (deg)</dt>
+                        <dd className="text-slate-900 text-right break-all">
+                          {formatCalParam(activeCalInfo.includedAngleDeg, 4)}
+                        </dd>
                       </div>
                       <div className="flex justify-between gap-2">
-                        <dt className="text-slate-500 font-sans">Focal correction</dt>
-                        <dd className="text-slate-900">
-                          {formatSciOrFixed(activeCalInfo.focalLengthCorrection, 8)}
+                        <dt className="text-slate-500 font-sans shrink-0">Focal length (mm)</dt>
+                        <dd className="text-slate-900 text-right break-all">
+                          {formatCalParam(activeCalInfo.focalLengthMm, 2)}
+                        </dd>
+                      </div>
+                      <div className="flex justify-between gap-2">
+                        <dt className="text-slate-500 font-sans shrink-0">Focal correction</dt>
+                        <dd
+                          data-testid="calparam-focal-correction"
+                          className="text-slate-900 text-right break-all"
+                        >
+                          {formatCalParam(activeCalInfo.focalLengthCorrection, 6)}
                         </dd>
                       </div>
                       <div className="flex justify-between gap-2 pt-1 border-t border-slate-200/80">
@@ -1272,8 +1381,8 @@ export function CalInfoScatterPlot({
                     </dl>
                   </div>
 
-                  {/* Column 2: Lens Correction Polynomial */}
-                  <div>
+                  {/* Column 2: Lens Correction Polynomial (up to 18 decimal places) */}
+                  <div className="min-w-0">
                     <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 mb-1.5">
                       Lens Correction Parameters
                     </div>
@@ -1285,14 +1394,26 @@ export function CalInfoScatterPlot({
                         'Third order',
                         'Fourth order',
                         'Fifth order',
-                      ].map((label, idx) => (
-                        <div key={label} className="flex justify-between gap-2">
-                          <dt className="text-slate-500 font-sans">{label}</dt>
-                          <dd className="text-slate-900">
-                            {formatSciOrFixed(activeCalInfo.lensCorrection[idx], 6)}
-                          </dd>
-                        </div>
-                      ))}
+                      ].map((label, idx) => {
+                        const coeff = activeCalInfo.lensCorrection[idx];
+                        const formatted = formatCalParam(coeff, 0);
+                        return (
+                          <div key={label} className="flex justify-between gap-2">
+                            <dt className="text-slate-500 font-sans shrink-0">{label}</dt>
+                            <dd
+                              data-testid={`calparam-lens-${idx}`}
+                              title={
+                                Number.isFinite(coeff) && coeff !== 0
+                                  ? `${formatted} (${coeff.toExponential(6).replace('e', 'E')})`
+                                  : formatted
+                              }
+                              className="text-slate-900 text-right break-all"
+                            >
+                              {formatted}
+                            </dd>
+                          </div>
+                        );
+                      })}
                     </dl>
                   </div>
 

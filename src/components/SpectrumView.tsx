@@ -3360,8 +3360,8 @@ export function SpectrumView({
                       className="font-mono text-[11px] tabular-nums text-slate-600 whitespace-nowrap"
                     >
                       {activeCalInfoFile.calInfo.grooveDensity} l/mm · Offset{' '}
-                      {activeCalInfoFile.calInfo.zeroOffsetDeg.toFixed(4)}° · Angle{' '}
-                      {activeCalInfoFile.calInfo.includedAngleDeg.toFixed(3)}° · F=
+                      {activeCalInfoFile.calInfo.zeroOffsetDeg.toFixed(6)}° · Angle{' '}
+                      {activeCalInfoFile.calInfo.includedAngleDeg.toFixed(4)}° · F=
                       {activeCalInfoFile.calInfo.focalLengthMm.toFixed(2)} mm
                       {activeCalInfoFile.calInfo.rmsDeviation !== null
                         ? ` · RMS ${activeCalInfoFile.calInfo.rmsDeviation.toFixed(4)} cm⁻¹`

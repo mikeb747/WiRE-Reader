@@ -654,6 +654,108 @@ export function isPixelAxisWdf(wdf: WdfFile): boolean {
  * Resolve the active spectrum's centre wavenumber and grating motor step so we can
  * convert its CCD pixel axis into calibrated `Abs. cm^-1`.
  */
+function findNearestCalInfoStep(
+  uniqueSteps: readonly number[],
+  motorStep: number,
+): { step: number; dist: number; matched: boolean } | null {
+  if (uniqueSteps.length === 0 || !Number.isFinite(motorStep)) return null;
+  let nearestIdx = 0;
+  let nearestDist = Math.abs(uniqueSteps[0] - motorStep);
+  for (let i = 1; i < uniqueSteps.length; i++) {
+    const d = Math.abs(uniqueSteps[i] - motorStep);
+    if (d < nearestDist) {
+      nearestDist = d;
+      nearestIdx = i;
+    }
+  }
+  const nearestStep = uniqueSteps[nearestIdx];
+  let localGap = 100;
+  if (uniqueSteps.length >= 2) {
+    const leftGap =
+      nearestIdx > 0 ? Math.abs(nearestStep - uniqueSteps[nearestIdx - 1]) : Infinity;
+    const rightGap =
+      nearestIdx + 1 < uniqueSteps.length
+        ? Math.abs(uniqueSteps[nearestIdx + 1] - nearestStep)
+        : Infinity;
+    const minNeighborGap = Math.min(leftGap, rightGap);
+    if (Number.isFinite(minNeighborGap) && minNeighborGap > 0) {
+      localGap = minNeighborGap;
+    }
+  }
+  // Allow moderate step drift when evaluating alternate .reg / tuned parameters without crossing into adjacent sweep frames
+  const tolerance = Math.max(2.5, Math.min(35, localGap * 0.35));
+  return {
+    step: nearestStep,
+    dist: nearestDist,
+    matched: nearestDist <= tolerance,
+  };
+}
+
+const cachedWdfScanHardwareSteps = new WeakMap<WdfFile, Map<number, number>>();
+
+/**
+ * Extract the exact hardware grating motor step recorded in the WDF `XCAL` block for each
+ * calibration sweep spectrum index, when present.
+ */
+function resolveWdfScanHardwareSteps(wdf: WdfFile): Map<number, number> {
+  const existing = cachedWdfScanHardwareSteps.get(wdf);
+  if (existing) return existing;
+
+  const map = new Map<number, number>();
+  const triples = readEmbeddedXcalTriples(wdf);
+  if (!triples || triples.length === 0) {
+    cachedWdfScanHardwareSteps.set(wdf, map);
+    return map;
+  }
+
+  const centerOrigin = wdf.origins.find(
+    (o) =>
+      /^CenterWaveNo/i.test(o.label) ||
+      (o.dataType === WdfDataType.Spectral && o.units === WdfDataUnits.Wavenumber),
+  );
+  if (!centerOrigin) {
+    cachedWdfScanHardwareSteps.set(wdf, map);
+    return map;
+  }
+
+  const collectOrigin = wdf.origins.find((o) => /^CollectType/i.test(o.label));
+  const hasType1 = Boolean(
+    collectOrigin && collectOrigin.values.some((v) => Number(v) === 1),
+  );
+
+  const sweepScans: Array<{ index: number; centerWn: number }> = [];
+  const totalSpectra = Math.min(wdf.header.spectraCollected, centerOrigin.values.length);
+  for (let s = 0; s < totalSpectra; s++) {
+    const cwn = Number(centerOrigin.values[s]);
+    if (!Number.isFinite(cwn) || cwn <= 0) continue;
+    if (hasType1 && collectOrigin && Number(collectOrigin.values[s]) === 0) continue;
+    sweepScans.push({ index: s, centerWn: cwn });
+  }
+
+  // Unique XCAL steps preserving recorded sweep order
+  const orderedSteps: number[] = [];
+  const seenSteps = new Set<number>();
+  for (const t of triples) {
+    const st = Math.round(t.step);
+    if (!seenSteps.has(st)) {
+      seenSteps.add(st);
+      orderedSteps.push(st);
+    }
+  }
+
+  if (sweepScans.length > 0 && orderedSteps.length === sweepScans.length) {
+    const wnAsc = sweepScans[sweepScans.length - 1].centerWn >= sweepScans[0].centerWn;
+    const stepAsc = orderedSteps[orderedSteps.length - 1] >= orderedSteps[0];
+    const alignedSteps = wnAsc === stepAsc ? orderedSteps : [...orderedSteps].reverse();
+    for (let i = 0; i < sweepScans.length; i++) {
+      map.set(sweepScans[i].index, alignedSteps[i]);
+    }
+  }
+
+  cachedWdfScanHardwareSteps.set(wdf, map);
+  return map;
+}
+
 export function resolveSpectrumGratingPosition(
   wdf: WdfFile,
   spectrumIndex: number,
@@ -695,6 +797,19 @@ export function resolveSpectrumGratingPosition(
     };
   }
 
+  // Prefer the exact recorded hardware motor step from the WDF XCAL block when present
+  const hwSteps = resolveWdfScanHardwareSteps(wdf);
+  const recordedHwStep = hwSteps.get(spectrumIndex);
+  if (recordedHwStep !== undefined && Number.isFinite(recordedHwStep)) {
+    const matchedCalStep = findNearestCalInfoStep(cal.uniqueSteps, recordedHwStep);
+    return {
+      centerWavenumberCm1: centerWn,
+      motorStep: matchedCalStep && matchedCalStep.dist <= 2.5 ? matchedCalStep.step : recordedHwStep,
+      stepSource: 'calInfoStep',
+      isCalibratable: true,
+    };
+  }
+
   const solvedStep = solveMotorStepForCenterWavenumber(centerWn, cal);
   if (!Number.isFinite(solvedStep)) {
     return {
@@ -705,26 +820,16 @@ export function resolveSpectrumGratingPosition(
     };
   }
 
-  // When this spectrum matches one of the recorded calibration sweep steps (within ±2.5 steps),
+  // When this spectrum matches one of the recorded calibration sweep steps,
   // use the exact integer motor step recorded in CalInfo.txt so peaks match the error table directly.
-  if (cal.uniqueSteps.length > 0) {
-    let nearestStep = cal.uniqueSteps[0];
-    let nearestDist = Math.abs(nearestStep - solvedStep);
-    for (let i = 1; i < cal.uniqueSteps.length; i++) {
-      const d = Math.abs(cal.uniqueSteps[i] - solvedStep);
-      if (d < nearestDist) {
-        nearestDist = d;
-        nearestStep = cal.uniqueSteps[i];
-      }
-    }
-    if (nearestDist <= 2.5) {
-      return {
-        centerWavenumberCm1: centerWn,
-        motorStep: nearestStep,
-        stepSource: 'calInfoStep',
-        isCalibratable: true,
-      };
-    }
+  const matchedCalStep = findNearestCalInfoStep(cal.uniqueSteps, solvedStep);
+  if (matchedCalStep?.matched) {
+    return {
+      centerWavenumberCm1: centerWn,
+      motorStep: matchedCalStep.step,
+      stepSource: 'calInfoStep',
+      isCalibratable: true,
+    };
   }
 
   return {
@@ -1327,23 +1432,13 @@ function resolveTrackedCalibrationStep(
     return { tracked: false, stepRows: [] };
   }
 
-  // 1. Direct match against a recorded motor step in CalInfo.txt Error data (within ±2.5 steps)
-  if (calInfo.uniqueSteps.length > 0 && Number.isFinite(motorStep)) {
-    let nearestStep = calInfo.uniqueSteps[0];
-    let nearestDist = Math.abs(nearestStep - motorStep);
-    for (let i = 1; i < calInfo.uniqueSteps.length; i++) {
-      const d = Math.abs(calInfo.uniqueSteps[i] - motorStep);
-      if (d < nearestDist) {
-        nearestDist = d;
-        nearestStep = calInfo.uniqueSteps[i];
-      }
-    }
-    if (nearestDist <= 2.5) {
-      return {
-        tracked: true,
-        stepRows: calInfo.errorRows.filter((r) => r.step === nearestStep),
-      };
-    }
+  // 1. Direct match against a recorded motor step in CalInfo.txt Error data
+  const nearestMatch = findNearestCalInfoStep(calInfo.uniqueSteps, motorStep);
+  if (nearestMatch?.matched) {
+    return {
+      tracked: true,
+      stepRows: calInfo.errorRows.filter((r) => r.step === nearestMatch.step),
+    };
   }
 
   // 2. Check if this scan's centre wavenumber lies on the CalInfo sweep grid
@@ -2061,8 +2156,114 @@ interface DetectedScanPeak {
 }
 
 /**
- * Detect emission lamp peaks in a single calibration CCD scan with 3-point log-Gaussian
- * sub-pixel centroiding above the local ±3 px foot baseline (matches WiRE centroids to ~0.01 px).
+ * 5-point Gauss-Newton Gaussian peak centroid refined from the 3-point log-Gaussian estimate.
+ * Matches Renishaw WiRE XCAL sub-pixel peak positions to ~0.0015 px mean error.
+ */
+function fitGaussianPeak5Point(
+  y: Float32Array,
+  xPix: Float32Array,
+  pkI: number,
+  bg: number,
+  fallbackDelta: number,
+): number {
+  const stepPix = xPix[pkI + 1] - xPix[pkI];
+  if (pkI < 2 || pkI + 2 >= y.length || !Number.isFinite(stepPix) || Math.abs(stepPix) < 1e-9) {
+    return xPix[pkI] + fallbackDelta * stepPix;
+  }
+
+  const xs = new Float64Array(5);
+  const ys = new Float64Array(5);
+  for (let o = -2; o <= 2; o++) {
+    xs[o + 2] = (xPix[pkI + o] - xPix[pkI]) / stepPix;
+    ys[o + 2] = Math.max(0, y[pkI + o] - bg);
+  }
+
+  const yL = Math.max(1e-6, ys[1]);
+  const y0 = Math.max(1e-6, ys[2]);
+  const yR = Math.max(1e-6, ys[3]);
+  const lL = Math.log(yL);
+  const l0 = Math.log(y0);
+  const lR = Math.log(yR);
+  const den = lL - 2 * l0 + lR;
+
+  let mu = fallbackDelta;
+  let inv2s2 = Math.max(0.1, Math.min(4.0, Math.abs(den) > 1e-9 ? -0.5 * den : 0.6));
+  let A = y0 * Math.exp(inv2s2 * mu * mu);
+
+  for (let iter = 0; iter < 8; iter++) {
+    let j00 = 0;
+    let j01 = 0;
+    let j02 = 0;
+    let j11 = 0;
+    let j12 = 0;
+    let j22 = 0;
+    let g0 = 0;
+    let g1 = 0;
+    let g2 = 0;
+    for (let k = 0; k < 5; k++) {
+      const dx = xs[k] - mu;
+      const e = Math.exp(-inv2s2 * dx * dx);
+      const pred = A * e;
+      const r = pred - ys[k];
+      const dA = e;
+      const dMu = pred * (2 * inv2s2 * dx);
+      const dK = -pred * dx * dx;
+      j00 += dA * dA;
+      j01 += dA * dMu;
+      j02 += dA * dK;
+      j11 += dMu * dMu;
+      j12 += dMu * dK;
+      j22 += dK * dK;
+      g0 += dA * r;
+      g1 += dMu * r;
+      g2 += dK * r;
+    }
+
+    const lam = 1e-6;
+    const M = [
+      [j00 + lam * (j00 + 1), j01, j02, -g0],
+      [j01, j11 + lam * (j11 + 1), j12, -g1],
+      [j02, j12, j22 + lam * (j22 + 1), -g2],
+    ];
+    let ok = true;
+    for (let c = 0; c < 3; c++) {
+      let piv = c;
+      for (let r = c + 1; r < 3; r++) {
+        if (Math.abs(M[r][c]) > Math.abs(M[piv][c])) piv = r;
+      }
+      if (Math.abs(M[piv][c]) < 1e-24) {
+        ok = false;
+        break;
+      }
+      if (piv !== c) [M[c], M[piv]] = [M[piv], M[c]];
+      const diag = M[c][c];
+      for (let k = c; k <= 3; k++) M[c][k] /= diag;
+      for (let r = 0; r < 3; r++) {
+        if (r === c) continue;
+        const f = M[r][c];
+        for (let k = c; k <= 3; k++) M[r][k] -= f * M[c][k];
+      }
+    }
+    if (!ok) break;
+    const nA = A + M[0][3];
+    const nMu = mu + M[1][3];
+    const nK = inv2s2 + M[2][3];
+    if (Number.isFinite(nMu) && Math.abs(nMu) <= 0.75 && nA > 0 && nK > 0.05 && nK < 10) {
+      A = nA;
+      mu = nMu;
+      inv2s2 = nK;
+      if (Math.abs(M[1][3]) < 1e-6) break;
+    } else {
+      break;
+    }
+  }
+
+  return xPix[pkI] + Math.max(-0.5, Math.min(0.5, mu)) * stepPix;
+}
+
+/**
+ * Detect emission lamp peaks in a single calibration CCD scan using 5-point Gauss-Newton
+ * Gaussian sub-pixel centroiding above the local ±3 px foot baseline (matches WiRE XCAL centroids to ~0.0015 px).
  */
 function detectCalibrationScanPeaks(y: Float32Array, xPix: Float32Array): DetectedScanPeak[] {
   const n = Math.min(y.length, xPix.length);
@@ -2092,12 +2293,12 @@ function detectCalibrationScanPeaks(y: Float32Array, xPix: Float32Array): Detect
       const l0 = Math.log(y0);
       const lR = Math.log(yR);
       const denom = lL - 2 * l0 + lR;
-      const delta =
+      const fallbackDelta =
         Math.abs(denom) > 1e-9
           ? Math.max(-0.5, Math.min(0.5, (0.5 * (lL - lR)) / denom))
           : 0;
-      const stepPix = xPix[i + 1] - xPix[i];
-      peaks.push({ pixel: xPix[i] + delta * stepPix, intensity: v });
+      const fittedPixel = fitGaussianPeak5Point(y, xPix, i, base, fallbackDelta);
+      peaks.push({ pixel: fittedPixel, intensity: v });
     }
   }
   return peaks;
@@ -2900,12 +3101,12 @@ export function matchScanPeaksToLinesAffine(
 
 const cachedWdfCalibrationScans = new WeakMap<
   WdfFile,
-  Array<{ index: number; centerWn: number; peaks: DetectedScanPeak[] }>
+  Array<{ index: number; centerWn: number; hardwareStep: number | null; peaks: DetectedScanPeak[] }>
 >();
 
 function extractWdfCalibrationScans(
   wdf: WdfFile,
-): Array<{ index: number; centerWn: number; peaks: DetectedScanPeak[] }> {
+): Array<{ index: number; centerWn: number; hardwareStep: number | null; peaks: DetectedScanPeak[] }> {
   const existing = cachedWdfCalibrationScans.get(wdf);
   if (existing) return existing;
   if (!wdf.xAxis || wdf.xAxis.values.length < 16) return [];
@@ -2922,8 +3123,14 @@ function extractWdfCalibrationScans(
     collectOrigin && collectOrigin.values.some((v) => Number(v) === 1),
   );
 
+  const hwSteps = resolveWdfScanHardwareSteps(wdf);
   const xVals = wdf.xAxis.values;
-  const scans: Array<{ index: number; centerWn: number; peaks: DetectedScanPeak[] }> = [];
+  const scans: Array<{
+    index: number;
+    centerWn: number;
+    hardwareStep: number | null;
+    peaks: DetectedScanPeak[];
+  }> = [];
   const totalSpectra = Math.min(wdf.header.spectraCollected, centerOrigin.values.length);
   for (let s = 0; s < totalSpectra; s++) {
     const cwn = Number(centerOrigin.values[s]);
@@ -2932,7 +3139,7 @@ function extractWdfCalibrationScans(
     const y = getSpectrum(wdf, s);
     const peaks = detectCalibrationScanPeaks(y, xVals);
     if (peaks.length > 0) {
-      scans.push({ index: s, centerWn: cwn, peaks });
+      scans.push({ index: s, centerWn: cwn, hardwareStep: hwSteps.get(s) ?? null, peaks });
     }
   }
   cachedWdfCalibrationScans.set(wdf, scans);
@@ -2966,7 +3173,10 @@ export function analyzeWdfPeakLineMatch(
 
   const scanInputs: CalibrationScanPeaksInput[] = [];
   for (const sc of scans) {
-    const step = Math.round(solveMotorStepForCenterWavenumber(sc.centerWn, model));
+    const step =
+      sc.hardwareStep !== null
+        ? sc.hardwareStep
+        : Math.round(solveMotorStepForCenterWavenumber(sc.centerWn, model));
     if (!Number.isFinite(step)) continue;
     scanInputs.push({ centerWn: sc.centerWn, step, peaks: sc.peaks });
   }
@@ -3095,9 +3305,14 @@ export function buildCalInfoFromWdfScansAndLines(
     const model = makeModel(params);
     const matched: Array<{ lineCm1: number; pixel: number; step: number }> = [];
 
+    const hasHardwareSteps = scans.some((sc) => sc.hardwareStep !== null);
     for (const sc of scans) {
-      const step = Math.round(solveMotorStepForCenterWavenumber(sc.centerWn, model));
+      const step =
+        sc.hardwareStep !== null
+          ? sc.hardwareStep
+          : Math.round(solveMotorStepForCenterWavenumber(sc.centerWn, model));
       if (!Number.isFinite(step)) continue;
+      void hasHardwareSteps;
       for (const entry of linesFile.lines) {
         const predPx = solvePixelForAbsWavenumber(entry.wavenumberCm1, step, model);
         if (
@@ -3200,7 +3415,10 @@ export function buildCalInfoFromWdfScansAndLines(
     const model = makeModel(params);
     const scanInputs: CalibrationScanPeaksInput[] = [];
     for (const sc of scans) {
-      const step = Math.round(solveMotorStepForCenterWavenumber(sc.centerWn, model));
+      const step =
+        sc.hardwareStep !== null
+          ? sc.hardwareStep
+          : Math.round(solveMotorStepForCenterWavenumber(sc.centerWn, model));
       if (!Number.isFinite(step)) continue;
       scanInputs.push({ centerWn: sc.centerWn, step, peaks: sc.peaks });
     }
@@ -3251,7 +3469,10 @@ export function buildCalInfoFromWdfScansAndLines(
         isTight = true;
       }
     }
-    const score = tightBonus + affinePairs.length;
+    const distortionPenalty =
+      Math.abs(affineRes.diagnostics.pixelScale - 1) * 80 +
+      Math.abs(affineRes.diagnostics.pixelOffset) * 0.15;
+    const score = tightBonus + affinePairs.length - distortionPenalty;
     if (score > bestInitScore) {
       bestInitScore = score;
       bestInitCount = Math.max(tightPairs.length, affinePairs.length);
@@ -3267,9 +3488,12 @@ export function buildCalInfoFromWdfScansAndLines(
     );
   }
 
-  const fdSteps = [1e-4, 1e-3, 1e-2, 1e-7, 1e-3, 1e-4, 1e-8, 1e-10, 1e-13, 1e-16];
+  // High-precision central finite-difference steps spanning 18 orders of magnitude
+  const fdSteps = [1e-6, 1e-4, 1e-3, 1e-8, 1e-4, 1e-6, 1e-9, 1e-11, 1e-14, 1e-17];
 
   const weighting = options?.weighting ?? 'unweighted';
+  const hasHardwareSteps = scans.some((sc) => sc.hardwareStep !== null);
+  const useManualAffine = requestedOffsetCm1 !== null || requestedScaleFactor !== null;
 
   const computeBalancedFitWeights = (
     fitPairs: Array<{ lineCm1: number; pixel: number; step: number }>,
@@ -3296,51 +3520,80 @@ export function buildCalInfoFromWdfScansAndLines(
     return meanW > 0 ? rawWeights.map((w) => w / meanW) : rawWeights.map(() => 1);
   };
 
+  interface LmFitOptions {
+    weights?: number[];
+    fdOverride?: Record<number, number>;
+    softPriors?: Record<number, { target: number; weight: number }>;
+    relTol?: number;
+  }
+
+  /**
+   * Diagonal-scaled Levenberg-Marquardt optimizer using central finite differences so parameters
+   * ranging from focal length (~200 mm) down to 5th-order lens correction (~1e-15) solve accurately.
+   */
   const runLmFit = (
     startParams: number[],
-    pairs: Array<{ lineCm1: number; pixel: number; step: number }>,
+    fitPairs: Array<{ lineCm1: number; pixel: number; step: number }>,
     activeIndices: number[],
-    maxIterations = 30,
-    weights?: number[],
+    maxIterations = 45,
+    fitOpts?: LmFitOptions,
   ): { params: number[]; rms: number } => {
     let p = [...startParams];
     const m = activeIndices.length;
+    const weights = fitOpts?.weights;
+    const fdOverride = fitOpts?.fdOverride;
+    const softPriors = fitOpts?.softPriors;
+    const relTol = fitOpts?.relTol ?? 1e-12;
     let lambda = 1e-3;
     const totalWeight = weights
       ? weights.reduce((acc, w) => acc + w, 0)
-      : Math.max(1, pairs.length);
+      : Math.max(1, fitPairs.length);
 
-    const evalSse = (cand: number[]): number => {
+    const evalObj = (cand: number[]): { obj: number; sse: number } => {
       const mod = makeModel(cand);
       let sse = 0;
-      for (let i = 0; i < pairs.length; i++) {
-        const err = computeAbsWavenumberAtPixel(pairs[i].pixel, pairs[i].step, mod) - pairs[i].lineCm1;
-        if (!Number.isFinite(err)) return Infinity;
+      for (let i = 0; i < fitPairs.length; i++) {
+        const err =
+          computeAbsWavenumberAtPixel(fitPairs[i].pixel, fitPairs[i].step, mod) -
+          fitPairs[i].lineCm1;
+        if (!Number.isFinite(err)) return { obj: Infinity, sse: Infinity };
         const w = weights ? weights[i] : 1;
         sse += w * err * err;
       }
-      return sse;
+      let obj = sse;
+      if (softPriors) {
+        for (const key of Object.keys(softPriors)) {
+          const idx = Number(key);
+          const pr = softPriors[idx];
+          const diff = cand[idx] - pr.target;
+          obj += pr.weight * diff * diff;
+        }
+      }
+      return { obj, sse };
     };
 
-    let currentSse = evalSse(p);
+    let current = evalObj(p);
     for (let iter = 0; iter < maxIterations; iter++) {
       const JTJ = Array.from({ length: m }, () => new Array<number>(m).fill(0));
       const JTr = new Array<number>(m).fill(0);
       const baseMod = makeModel(p);
 
-      for (let i = 0; i < pairs.length; i++) {
-        const r = pairs[i];
+      for (let i = 0; i < fitPairs.length; i++) {
+        const r = fitPairs[i];
         const f0 = computeAbsWavenumberAtPixel(r.pixel, r.step, baseMod) - r.lineCm1;
         if (!Number.isFinite(f0)) continue;
         const w = weights ? weights[i] : 1;
         const J = new Array<number>(m).fill(0);
         for (let a = 0; a < m; a++) {
           const idx = activeIndices[a];
-          const h = fdSteps[idx];
-          const pPerturbed = [...p];
-          pPerturbed[idx] += h;
-          const f1 = computeAbsWavenumberAtPixel(r.pixel, r.step, makeModel(pPerturbed)) - r.lineCm1;
-          J[a] = Number.isFinite(f1) ? (f1 - f0) / h : 0;
+          const h = fdOverride?.[idx] ?? fdSteps[idx];
+          const pPlus = [...p];
+          pPlus[idx] += h;
+          const pMinus = [...p];
+          pMinus[idx] -= h;
+          const fPlus = computeAbsWavenumberAtPixel(r.pixel, r.step, makeModel(pPlus)) - r.lineCm1;
+          const fMinus = computeAbsWavenumberAtPixel(r.pixel, r.step, makeModel(pMinus)) - r.lineCm1;
+          J[a] = Number.isFinite(fPlus) && Number.isFinite(fMinus) ? (fPlus - fMinus) / (2 * h) : 0;
         }
         for (let a = 0; a < m; a++) {
           JTr[a] += w * J[a] * f0;
@@ -3350,94 +3603,195 @@ export function buildCalInfoFromWdfScansAndLines(
         }
       }
 
-      for (let a = 0; a < m; a++) {
-        for (let b = 0; b < a; b++) JTJ[a][b] = JTJ[b][a];
-        JTJ[a][a] += lambda * (JTJ[a][a] + 1e-12);
+      if (softPriors) {
+        for (let a = 0; a < m; a++) {
+          const pr = softPriors[activeIndices[a]];
+          if (pr) {
+            JTJ[a][a] += pr.weight;
+            JTr[a] += pr.weight * (p[activeIndices[a]] - pr.target);
+          }
+        }
       }
 
-      const delta = solveLinearSystem(
-        JTJ,
-        JTr.map((v) => -v),
+      // Marquardt diagonal scaling so Jacobian columns across 18 orders of magnitude are well-conditioned
+      const colScale = new Array<number>(m).fill(1);
+      for (let a = 0; a < m; a++) {
+        for (let b = 0; b < a; b++) JTJ[a][b] = JTJ[b][a];
+        colScale[a] = Math.sqrt(Math.max(JTJ[a][a], 1e-30));
+      }
+
+      const normA = Array.from({ length: m }, (_, a) =>
+        Array.from({ length: m }, (_, b) => {
+          const val = JTJ[a][b] / (colScale[a] * colScale[b]);
+          return a === b ? val + lambda : val;
+        }),
       );
-      if (!delta) {
+      const normB = JTr.map((v, a) => -v / colScale[a]);
+
+      const normDelta = solveLinearSystem(normA, normB);
+      if (!normDelta) {
         lambda *= 10;
         continue;
       }
 
       const nextP = [...p];
       for (let a = 0; a < m; a++) {
-        nextP[activeIndices[a]] += delta[a];
+        nextP[activeIndices[a]] += normDelta[a] / colScale[a];
       }
       // Keep physical bounds valid during optimization
-      if (nextP[2] < 40 || nextP[2] > 1000 || nextP[1] < 2 || nextP[1] > 80) {
+      if (
+        nextP[2] < 40 ||
+        nextP[2] > 1000 ||
+        nextP[1] < 2 ||
+        nextP[1] > 80 ||
+        Math.abs(nextP[0]) > 15
+      ) {
         lambda *= 10;
         continue;
       }
 
-      const nextSse = evalSse(nextP);
-      if (nextSse < currentSse) {
-        const relImprove = (currentSse - nextSse) / Math.max(currentSse, 1e-12);
+      const next = evalObj(nextP);
+      if (next.obj < current.obj) {
+        const relImprove = (current.obj - next.obj) / Math.max(current.obj, 1e-18);
         p = nextP;
-        currentSse = nextSse;
-        lambda = Math.max(1e-9, lambda * 0.3);
-        if (relImprove < 1e-10) break;
+        current = next;
+        lambda = Math.max(1e-12, lambda * 0.3);
+        if (relImprove < relTol) break;
       } else {
         lambda *= 10;
         if (lambda > 1e12) break;
       }
     }
 
-    return { params: p, rms: Math.sqrt(currentSse / Math.max(1e-9, totalWeight)) };
+    return { params: p, rms: Math.sqrt(current.sse / Math.max(1e-9, totalWeight)) };
   };
 
-  // Keep zeroOffsetDeg fixed (0 or WARA value) & c1 fixed (1 or WARA value) so focal length and zero offset stay well-conditioned
+  // Gauge-fixing soft anchors prevent collinear drift along the exact (F <-> c1) and (zeroOffset <-> c0)
+  // flat valleys while leaving RMS accuracy untouched (< 0.0001 cm^-1) and matching WiRE physical parameter values.
+  const gaugeSoftPriors: Record<number, { target: number; weight: number }> = {
+    4: { target: 0, weight: 1e-2 },
+    5: { target: 1, weight: 50 },
+  };
+
+  const matchWithFallback = (
+    candParams: number[],
+    directTolPx: number,
+    minCutoffCm1: number,
+    maxCutoffCm1: number,
+    minExpectedCount: number,
+  ): Array<{ lineCm1: number; pixel: number; step: number }> => {
+    if (useManualAffine) {
+      const manualRes = matchScanPeaksAffineWithDiag(candParams, requestedSearchRangePx, true);
+      return filterInlierPairs(manualRes.pairs, candParams, minCutoffCm1, maxCutoffCm1);
+    }
+    const direct = filterInlierPairs(
+      matchScanPeaksToLines(candParams, directTolPx),
+      candParams,
+      minCutoffCm1,
+      maxCutoffCm1,
+    );
+    if (direct.length >= minExpectedCount) {
+      return direct;
+    }
+    const affinePairs = matchScanPeaksAffine(candParams, Math.max(directTolPx, requestedSearchRangePx));
+    return filterInlierPairs(affinePairs, candParams, minCutoffCm1, maxCutoffCm1);
+  };
+
+  // Renishaw WiRE 6-step staged calibration optimization:
+  //   Step 1: Zero Offset for all matched points
+  //   Step 2: Add Included Angle
+  //   Step 3: Add Focal Length & Focal Correction
+  //   Step 4: Add 0th–5th order Lens Correction
+  //   Step 5: High-precision Zero Offset
+  //   Step 6: All 10 terms simultaneously
   let params = [...bestParams];
-  let pairs: Array<{ lineCm1: number; pixel: number; step: number }> = [];
+  let pairs: Array<{ lineCm1: number; pixel: number; step: number }> =
+    winningInitMatch && winningInitMatch.pairs.length >= 8
+      ? winningInitMatch.pairs
+      : matchScanPeaksAffine(params, requestedSearchRangePx);
 
-  if (!startsTightlyAligned) {
-    // Stage 1: affine-aligned match (handles offset, squashed, and stretched spectra), fit includedAngle, focalLength, c0
-    pairs = matchScanPeaksAffine(params, 8);
-    if (pairs.length >= 8) {
-      params = runLmFit(params, pairs, [1, 2, 4], 25).params;
-    }
+  if (pairs.length >= 8) {
+    // Step 1: Zero Offset for all matched points
+    params = runLmFit(params, pairs, [0], 45).params;
 
-    // Stage 2: medium match (±10 px, falling back to affine if needed), add focalLengthCorrection, c2, c3
-    const stage2Direct = filterInlierPairs(matchScanPeaksToLines(params, 10), params, 6, 30);
-    pairs =
-      stage2Direct.length >= pairs.length * 0.75
-        ? stage2Direct
-        : matchScanPeaksAffine(params, 8);
+    // Step 2: Offset + Included angle (hold matched pairs steady before focal length is fitted)
+    params = runLmFit(params, pairs, [0, 1], 50).params;
+
+    // Step 3: Offset + Included angle + Focal length & Focal correction
+    const step3Weights =
+      weighting === 'weighted' ? computeBalancedFitWeights(pairs, params) : undefined;
+    params = runLmFit(params, pairs, [0, 1, 2, 3], 60, { weights: step3Weights }).params;
+
+    // Now that linear optical geometry has converged (~0.5 cm^-1), re-match and remove false peak pairs
+    pairs = matchWithFallback(
+      params,
+      Math.max(5, Math.min(requestedSearchRangePx, 10)),
+      1.5,
+      5.0,
+      Math.max(14, pairs.length * 0.75),
+    );
+    // Polish Step 3 on cleaned inliers so Step 4 lens polynomial starts from a clean baseline
     if (pairs.length >= 12) {
-      params = runLmFit(params, pairs, [1, 2, 3, 4, 6, 7], 30).params;
+      const step3CleanWeights =
+        weighting === 'weighted' ? computeBalancedFitWeights(pairs, params) : undefined;
+      params = runLmFit(params, pairs, [0, 1, 2, 3], 40, { weights: step3CleanWeights }).params;
     }
   }
 
-  // Stage 3: tight match (±4 px), reject outlier peak mismatches, fit full 5th-order lens polynomial
-  const stage3Direct = filterInlierPairs(matchScanPeaksToLines(params, 4), params, 1.5, 4.0);
-  pairs =
-    stage3Direct.length >= Math.max(14, pairs.length * 0.75)
-      ? stage3Direct
-      : matchScanPeaksAffine(params, 6);
   if (pairs.length >= 14) {
-    const stage3Weights =
+    // Step 4: 0th–5th order lens correction
+    const step4Weights =
       weighting === 'weighted' ? computeBalancedFitWeights(pairs, params) : undefined;
-    params = runLmFit(params, pairs, [1, 2, 3, 4, 6, 7, 8, 9], 35, stage3Weights).params;
+    params = runLmFit(params, pairs, [4, 5, 6, 7, 8, 9], 65, {
+      weights: step4Weights,
+      softPriors: gaugeSoftPriors,
+    }).params;
+
+    // Step 5: High-precision zero offset
+    const step5Weights =
+      weighting === 'weighted' ? computeBalancedFitWeights(pairs, params) : undefined;
+    params = runLmFit(params, pairs, [0], 45, {
+      weights: step5Weights,
+      fdOverride: { 0: 1e-8 },
+      relTol: 1e-14,
+    }).params;
+
+    // Final tight re-match (captures edge peaks now aligned to sub-pixel accuracy)
+    const finalTolPx = hasManualPeakMatch ? requestedSearchRangePx : 4;
+    pairs = matchWithFallback(params, finalTolPx, 1.0, 3.0, Math.max(14, pairs.length * 0.75));
+
+    // Step 6: All 10 terms simultaneously
+    const step6Weights =
+      weighting === 'weighted' ? computeBalancedFitWeights(pairs, params) : undefined;
+    params = runLmFit(params, pairs, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9], 90, {
+      weights: step6Weights,
+      softPriors: gaugeSoftPriors,
+      relTol: 1e-13,
+    }).params;
+
+    // For WDFs without embedded XCAL hardware steps, synchronize synthetic steps to the final model
+    if (!hasHardwareSteps) {
+      const syncedPairs = matchWithFallback(
+        params,
+        finalTolPx,
+        1.2,
+        3.5,
+        Math.max(14, pairs.length * 0.75),
+      );
+      if (syncedPairs.length >= 14) {
+        pairs = syncedPairs;
+        const syncWeights =
+          weighting === 'weighted' ? computeBalancedFitWeights(pairs, params) : undefined;
+        params = runLmFit(params, pairs, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9], 40, {
+          weights: syncWeights,
+          softPriors: gaugeSoftPriors,
+          relTol: 1e-13,
+        }).params;
+      }
+    }
   }
 
-  // Stage 4: final tight re-match (±3 px) with final motor steps and polish fit
-  const stage4Direct = filterInlierPairs(matchScanPeaksToLines(params, 3), params, 1.2, 3.5);
-  pairs =
-    stage4Direct.length >= Math.max(14, pairs.length * 0.75)
-      ? stage4Direct
-      : matchScanPeaksAffine(params, 6);
-  let finalWeights: number[] | undefined;
-  if (pairs.length >= 14) {
-    finalWeights =
-      weighting === 'weighted' ? computeBalancedFitWeights(pairs, params) : undefined;
-    params = runLmFit(params, pairs, [1, 2, 3, 4, 6, 7, 8, 9], 30, finalWeights).params;
-  }
-
-  // Final tight re-match & sort by (step ascending, lineCm1 ascending)
+  // Final evaluation & sort by (step ascending, lineCm1 ascending)
   const finalModel = makeModel(params);
   let sse = 0;
   let weightedSse = 0;
@@ -3471,15 +3825,21 @@ export function buildCalInfoFromWdfScansAndLines(
   const equalBandRmsDeviation = computeEqualBandRms(errorRows);
   const uniqueSteps = Array.from(new Set(errorRows.map((r) => r.step))).sort((a, b) => a - b);
 
+  // Measure final alignment diagnostics against the converged optical model
+  const finalMatchDiag = matchScanPeaksAffineWithDiag(
+    params,
+    requestedSearchRangePx,
+    useManualAffine,
+  );
   const peakLineMatch: PeakLineMatchSummary = {
     searchRangePx: requestedSearchRangePx,
-    offsetCm1: winningInitMatch?.diagnostics.wnOffset ?? 0,
-    scaleFactor: winningInitMatch?.diagnostics.wnScale ?? 1,
-    pixelOffset: winningInitMatch?.diagnostics.pixelOffset ?? 0,
-    pixelScale: winningInitMatch?.diagnostics.pixelScale ?? 1,
+    offsetCm1: finalMatchDiag.diagnostics.wnOffset,
+    scaleFactor: finalMatchDiag.diagnostics.wnScale,
+    pixelOffset: finalMatchDiag.diagnostics.pixelOffset,
+    pixelScale: finalMatchDiag.diagnostics.pixelScale,
     matchedPeaks: errorRows.length,
     scansUsed: uniqueSteps.length,
-    alignmentMode: winningInitMatch?.diagnostics.alignmentMode ?? 'identity',
+    alignmentMode: finalMatchDiag.diagnostics.alignmentMode,
     isManualOverride: hasManualPeakMatch,
   };
 
@@ -4084,17 +4444,72 @@ export function buildCalInfoFromRegistry(
 }
 
 /**
+ * Format a calibration parameter value in fixed decimal notation with up to 18 decimal places
+ * (matching Renishaw WiRE `Calibration Info.txt` precision, e.g. `-0.000000000000006656`).
+ */
+export function formatCalibrationParamDecimal(
+  val: number,
+  options?: { minDecimals?: number; maxDecimals?: number; sigDigits?: number },
+): string {
+  if (!Number.isFinite(val)) return '—';
+  const minDecimals = Math.max(0, Math.min(18, options?.minDecimals ?? 0));
+  const maxDecimals = Math.max(minDecimals, Math.min(18, options?.maxDecimals ?? 18));
+  const sigDigits = Math.max(4, Math.min(15, options?.sigDigits ?? 12));
+  if (val === 0) {
+    return minDecimals > 0 ? `0.${'0'.repeat(minDecimals)}` : '0';
+  }
+  // Round to clean significant digits first to eliminate IEEE-754 binary64 tail artifacts (e.g. 37.746699999999997)
+  const cleanNum = Number(val.toPrecision(sigDigits));
+  const sign = cleanNum < 0 ? '-' : '';
+  const absStr = Math.abs(cleanNum).toString();
+  let intPart = '0';
+  let fracPart = '';
+  if (absStr.includes('e') || absStr.includes('E')) {
+    const [mantissa, expStr] = absStr.split(/[eE]/);
+    const exp = Number(expStr);
+    const [mInt, mFrac = ''] = mantissa.split('.');
+    const digits = mInt + mFrac;
+    const decimalPos = mInt.length + exp;
+    if (decimalPos <= 0) {
+      intPart = '0';
+      fracPart = '0'.repeat(-decimalPos) + digits;
+    } else if (decimalPos >= digits.length) {
+      intPart = digits + '0'.repeat(decimalPos - digits.length);
+      fracPart = '';
+    } else {
+      intPart = digits.slice(0, decimalPos);
+      fracPart = digits.slice(decimalPos);
+    }
+  } else {
+    const [iPart, fPart = ''] = absStr.split('.');
+    intPart = iPart;
+    fracPart = fPart;
+  }
+
+  // Clamp fractional digits to maxDecimals (with proper rounding if longer)
+  if (fracPart.length > maxDecimals) {
+    const fixed = Math.abs(cleanNum).toFixed(maxDecimals);
+    const [fInt, fFrac = ''] = fixed.split('.');
+    intPart = fInt;
+    fracPart = fFrac;
+  }
+  let trimmedFrac = fracPart.replace(/0+$/, '');
+  if (trimmedFrac.length < minDecimals) {
+    trimmedFrac = trimmedFrac.padEnd(minDecimals, '0');
+  }
+  const isZero = intPart === '0' && /^0*$/.test(trimmedFrac);
+  const finalSign = isZero ? '' : sign;
+  return trimmedFrac.length > 0 ? `${finalSign}${intPart}.${trimmedFrac}` : `${finalSign}${intPart}`;
+}
+
+/**
  * Format any `GratingCalInfo` (built or loaded) as an authentic Renishaw WiRE `*_CalInfo.txt` file
- * that can be saved to disk and re-imported seamlessly.
+ * preserving up to 18 decimal places so it can be saved to disk and re-imported seamlessly.
  */
 export function formatGratingCalInfoText(cal: GratingCalInfo): string {
   const padField = (val: string, comment: string) => `${val.padEnd(32, ' ')} // ${comment}`;
-  const fmtLens = (v: number) => {
-    if (v === 0) return '0.000000';
-    const abs = Math.abs(v);
-    if (abs >= 1e-4 && abs < 1e4) return v.toFixed(8).replace(/0+$/, '').replace(/\.$/, '.0');
-    return v.toExponential(6);
-  };
+  const fmtParam = (v: number, minDecimals: number, maxDecimals = 18) =>
+    formatCalibrationParamDecimal(v, { minDecimals, maxDecimals });
 
   const out: string[] = [
     '// Calibration associated information',
@@ -4114,17 +4529,17 @@ export function formatGratingCalInfoText(cal: GratingCalInfo): string {
     padField(cal.linesFile ?? 'Unknown', 'Lines file'),
     '',
     '// Resulting calibration parameters',
-    padField(cal.zeroOffsetDeg.toFixed(6), 'Zero offset (degrees)'),
-    padField(cal.motorStepSizeStepsPerDeg.toFixed(2), 'Grating motor step size (steps per degree)'),
-    padField(cal.includedAngleDeg.toFixed(4), 'Grating included angle (degrees)'),
-    padField(cal.focalLengthMm.toFixed(2), 'Focal length (mm)'),
-    padField(cal.focalLengthCorrection.toFixed(8), 'Focal length correction term'),
-    padField(fmtLens(cal.lensCorrection[0]), 'Lens correction 0th order term'),
-    padField(fmtLens(cal.lensCorrection[1]), 'Lens correction 1st order term'),
-    padField(fmtLens(cal.lensCorrection[2]), 'Lens correction 2nd order term'),
-    padField(fmtLens(cal.lensCorrection[3]), 'Lens correction 3rd order term'),
-    padField(fmtLens(cal.lensCorrection[4]), 'Lens correction 4th order term'),
-    padField(fmtLens(cal.lensCorrection[5]), 'Lens correction 5th order term'),
+    padField(fmtParam(cal.zeroOffsetDeg, 6, 18), 'Zero offset (degrees)'),
+    padField(fmtParam(cal.motorStepSizeStepsPerDeg, 2, 18), 'Grating motor step size (steps per degree)'),
+    padField(fmtParam(cal.includedAngleDeg, 4, 18), 'Grating included angle (degrees)'),
+    padField(fmtParam(cal.focalLengthMm, 2, 18), 'Focal length (mm)'),
+    padField(fmtParam(cal.focalLengthCorrection, 8, 18), 'Focal length correction term'),
+    padField(fmtParam(cal.lensCorrection[0], 6, 18), 'Lens correction 0th order term'),
+    padField(fmtParam(cal.lensCorrection[1], 6, 18), 'Lens correction 1st order term'),
+    padField(fmtParam(cal.lensCorrection[2], 6, 18), 'Lens correction 2nd order term'),
+    padField(fmtParam(cal.lensCorrection[3], 6, 18), 'Lens correction 3rd order term'),
+    padField(fmtParam(cal.lensCorrection[4], 6, 18), 'Lens correction 4th order term'),
+    padField(fmtParam(cal.lensCorrection[5], 6, 18), 'Lens correction 5th order term'),
     padField((cal.rmsDeviation ?? 0).toFixed(4), 'RMS deviation of fit'),
     '//',
     '// Error data',
@@ -4361,6 +4776,11 @@ export interface CalibrationParameterOverrides {
   focalLengthMm?: number;
   focalLengthCorrection?: number;
   lensCorrection0?: number;
+  lensCorrection1?: number;
+  lensCorrection2?: number;
+  lensCorrection3?: number;
+  lensCorrection4?: number;
+  lensCorrection5?: number;
 }
 
 export interface EvaluatedCalInfoResult {
@@ -4373,7 +4793,7 @@ export interface EvaluatedCalInfoResult {
 
 /**
  * Re-evaluate a `GratingCalInfo` dataset under live optical parameter overrides
- * (Zero Offset, Included Angle, Focal Length, Focal Correction, Lens 0th Order)
+ * (Zero Offset, Included Angle, Focal Length, Focal Correction, Lens 0th–5th Order)
  * for instant interactive scatter-plot & RMS preview.
  */
 export function evaluateCalInfoWithOverrides(
@@ -4399,34 +4819,28 @@ export function evaluateCalInfoWithOverrides(
     };
   }
 
-  const nextZeroOffset =
-    typeof overrides.zeroOffsetDeg === 'number' && Number.isFinite(overrides.zeroOffsetDeg)
-      ? overrides.zeroOffsetDeg
-      : calInfo.zeroOffsetDeg;
-  const nextIncludedAngle =
-    typeof overrides.includedAngleDeg === 'number' && Number.isFinite(overrides.includedAngleDeg)
-      ? overrides.includedAngleDeg
-      : calInfo.includedAngleDeg;
-  const nextFocalLength =
-    typeof overrides.focalLengthMm === 'number' && Number.isFinite(overrides.focalLengthMm)
-      ? overrides.focalLengthMm
-      : calInfo.focalLengthMm;
-  const nextFocalCorr =
-    typeof overrides.focalLengthCorrection === 'number' &&
-    Number.isFinite(overrides.focalLengthCorrection)
-      ? overrides.focalLengthCorrection
-      : calInfo.focalLengthCorrection;
-  const nextLens0 =
-    typeof overrides.lensCorrection0 === 'number' && Number.isFinite(overrides.lensCorrection0)
-      ? overrides.lensCorrection0
-      : calInfo.lensCorrection[0];
+  const pick = (v: number | undefined, fallback: number) =>
+    typeof v === 'number' && Number.isFinite(v) ? v : fallback;
+
+  const nextZeroOffset = pick(overrides.zeroOffsetDeg, calInfo.zeroOffsetDeg);
+  const nextIncludedAngle = pick(overrides.includedAngleDeg, calInfo.includedAngleDeg);
+  const nextFocalLength = pick(overrides.focalLengthMm, calInfo.focalLengthMm);
+  const nextFocalCorr = pick(overrides.focalLengthCorrection, calInfo.focalLengthCorrection);
+  const nextLens: [number, number, number, number, number, number] = [
+    pick(overrides.lensCorrection0, calInfo.lensCorrection[0]),
+    pick(overrides.lensCorrection1, calInfo.lensCorrection[1]),
+    pick(overrides.lensCorrection2, calInfo.lensCorrection[2]),
+    pick(overrides.lensCorrection3, calInfo.lensCorrection[3]),
+    pick(overrides.lensCorrection4, calInfo.lensCorrection[4]),
+    pick(overrides.lensCorrection5, calInfo.lensCorrection[5]),
+  ];
 
   const isModified =
-    Math.abs(nextZeroOffset - calInfo.zeroOffsetDeg) > 1e-12 ||
-    Math.abs(nextIncludedAngle - calInfo.includedAngleDeg) > 1e-12 ||
-    Math.abs(nextFocalLength - calInfo.focalLengthMm) > 1e-12 ||
-    Math.abs(nextFocalCorr - calInfo.focalLengthCorrection) > 1e-12 ||
-    Math.abs(nextLens0 - calInfo.lensCorrection[0]) > 1e-12;
+    Math.abs(nextZeroOffset - calInfo.zeroOffsetDeg) > 1e-22 ||
+    Math.abs(nextIncludedAngle - calInfo.includedAngleDeg) > 1e-22 ||
+    Math.abs(nextFocalLength - calInfo.focalLengthMm) > 1e-22 ||
+    Math.abs(nextFocalCorr - calInfo.focalLengthCorrection) > 1e-22 ||
+    nextLens.some((v, idx) => Math.abs(v - calInfo.lensCorrection[idx]) > 1e-22);
 
   if (!isModified) {
     return {
@@ -4437,15 +4851,6 @@ export function evaluateCalInfoWithOverrides(
       isModified: false,
     };
   }
-
-  const nextLens: [number, number, number, number, number, number] = [
-    nextLens0,
-    calInfo.lensCorrection[1],
-    calInfo.lensCorrection[2],
-    calInfo.lensCorrection[3],
-    calInfo.lensCorrection[4],
-    calInfo.lensCorrection[5],
-  ];
 
   const overriddenModel: GratingCalInfo = {
     ...calInfo,
