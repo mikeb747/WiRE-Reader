@@ -3,8 +3,10 @@ import assert from 'node:assert/strict';
 import {
   computeClampedDragZoom,
   computeDragOverlayRect,
+  computeOutlierBoxRect,
   computeOutlierFilteredCalMetrics,
   getCalErrorRowKey,
+  selectPointKeysInBox,
   type PlotBox,
   type PlotDomain2D,
 } from './plotZoom';
@@ -132,5 +134,31 @@ describe('computeOutlierFilteredCalMetrics', () => {
     assert.equal(m.excludedCount, 4);
     assert.equal(m.rmsCm1, null);
     assert.equal(m.equalBandRmsCm1, null);
+  });
+});
+
+describe('computeOutlierBoxRect & selectPointKeysInBox', () => {
+  it('selects all points falling inside a clamped 2D marquee box in one drag', () => {
+    const rect = computeOutlierBoxRect({ x: 10, y: 10 }, { x: 260, y: 160 }, BOX);
+    assert.equal(rect.active, true);
+    assert.equal(rect.x, 60);
+    assert.equal(rect.y, 20);
+    assert.equal(rect.width, 200);
+    assert.equal(rect.height, 140);
+
+    const pts = [
+      { key: 'a', sx: 80, sy: 40 },
+      { key: 'b', sx: 255, sy: 158 },
+      { key: 'c', sx: 262, sy: 100 }, // within 3px hitPad
+      { key: 'd', sx: 400, sy: 50 }, // outside X
+      { key: 'e', sx: 150, sy: 250 }, // outside Y
+    ];
+    assert.deepEqual(selectPointKeysInBox(pts, rect), ['a', 'b', 'c']);
+  });
+
+  it('ignores tiny click-sized drags below threshold', () => {
+    const rect = computeOutlierBoxRect({ x: 120, y: 120 }, { x: 123, y: 124 }, BOX, 6);
+    assert.equal(rect.active, false);
+    assert.deepEqual(selectPointKeysInBox([{ key: 'a', sx: 121, sy: 122 }], rect), []);
   });
 });

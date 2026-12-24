@@ -27,9 +27,11 @@ import {
   buildCalInfoFromWdfScansAndLines,
   convertPixelsWithGratingCal,
   convertXAxis,
+  DEFAULT_CALIBRATION_WEIGHTING_AXES,
   detectPeaks,
   findSpectrumIndexForMotorStep,
   fitPeakCurve,
+  formatCalibrationWeightingAxesLabel,
   getSpectrum,
   hasEmbeddedWdfGratingCal,
   interpolateAxisAtPixel,
@@ -49,6 +51,7 @@ import {
   type AutoBaselineResult,
   type AutoSmoothResult,
   type CalibrationParameterSource,
+  type CalibrationWeightingAxes,
   type CurveFitMethod,
   type CurveFitResult,
   type GratingCalInfo,
@@ -726,6 +729,9 @@ export function SpectrumView({
   const [calParamSourceBySample, setCalParamSourceBySample] = useState<
     Record<string, CalibrationParameterSource>
   >({});
+  const [calWeightedAxesBySample, setCalWeightedAxesBySample] = useState<
+    Record<string, CalibrationWeightingAxes>
+  >({});
   const [calRegistryOverrideBySample, setCalRegistryOverrideBySample] = useState<
     Record<string, string>
   >({});
@@ -736,6 +742,7 @@ export function SpectrumView({
   const [peakSearchRangeInput, setPeakSearchRangeInput] = useState('8');
   const [peakOffsetInput, setPeakOffsetInput] = useState('0.00');
   const [peakScaleFactorInput, setPeakScaleFactorInput] = useState('1.00000');
+  const [recalculatedCalByKey, setRecalculatedCalByKey] = useState<Record<string, GratingCalInfo>>({});
   const scansFitCacheRef = useRef<
     Map<string, { file: LoadedCalInfoFile | null; error: string | null }>
   >(new Map());
@@ -1083,12 +1090,15 @@ export function SpectrumView({
       ? userChosenCalSource
       : autoCalParamSource;
 
+  const activeWeightedAxes: CalibrationWeightingAxes =
+    calWeightedAxesBySample[activeSampleId] ?? DEFAULT_CALIBRATION_WEIGHTING_AXES;
+
   const activePeakMatchOverride = peakMatchOverrideBySample[activeSampleId];
   const peakMatchKeyPart = activePeakMatchOverride
     ? `${activePeakMatchOverride.searchRangePx ?? 'auto'}:${activePeakMatchOverride.offsetCm1 ?? 'auto'}:${activePeakMatchOverride.scaleFactor ?? 'auto'}`
     : 'auto';
 
-  // Sources 4 & 5: Calculated from WDF scans + .lns (Unweighted or Band/Dispersion-Weighted), computed lazily & cached
+  // Sources 4 & 5: Calculated from WDF scans + .lns (Unweighted or X/Y Weighted), computed lazily & cached
   const activeScansFitResult = useMemo<{ file: LoadedCalInfoFile | null; error: string | null }>(() => {
     if (
       !isActivePixelAxis ||
@@ -1098,7 +1108,11 @@ export function SpectrumView({
       return { file: null, error: null };
     }
     const weighting = effectiveCalParamSource === 'scansWeighted' ? 'weighted' : 'unweighted';
-    const cacheKey = `${activeSampleId}:${activeCalLinesFile.id}:${weighting}:${peakMatchKeyPart}`;
+    const axesKeyPart =
+      weighting === 'weighted'
+        ? `${activeWeightedAxes.weightY ? 'Y' : ''}${activeWeightedAxes.weightX ? 'X' : ''}` || 'none'
+        : 'u';
+    const cacheKey = `${activeSampleId}:${activeCalLinesFile.id}:${weighting}:${axesKeyPart}:${peakMatchKeyPart}`;
     const cached = scansFitCacheRef.current.get(cacheKey);
     if (cached) return cached;
 
@@ -1106,6 +1120,7 @@ export function SpectrumView({
       const built = buildCalInfoFromWdfScansAndLines(wdf, activeCalLinesFile.linesFile, {
         wdfFileName: fileName,
         weighting,
+        weightingAxes: weighting === 'weighted' ? activeWeightedAxes : undefined,
         peakMatch: activePeakMatchOverride,
       });
       const entry = {
@@ -1115,7 +1130,7 @@ export function SpectrumView({
           folderName: activeSampleObj?.folderName ?? null,
           sourceLabel:
             weighting === 'weighted'
-              ? `${fileName} + ${activeCalLinesFile.fileName} (weighted)`
+              ? `${fileName} + ${activeCalLinesFile.fileName} (weighted ${formatCalibrationWeightingAxesLabel(activeWeightedAxes)})`
               : `${fileName} + ${activeCalLinesFile.fileName} (unweighted)`,
           calInfo: built.calInfo,
           isBuilt: true,
@@ -1142,11 +1157,12 @@ export function SpectrumView({
     wdf,
     fileName,
     activeSampleObj,
+    activeWeightedAxes,
     activePeakMatchOverride,
     peakMatchKeyPart,
   ]);
 
-  const activeCalInfoFile = useMemo<LoadedCalInfoFile | null>(() => {
+  const baseActiveCalInfoFile = useMemo<LoadedCalInfoFile | null>(() => {
     if (!isActivePixelAxis) return null;
     switch (effectiveCalParamSource) {
       case 'calInfo':
@@ -1169,6 +1185,12 @@ export function SpectrumView({
     embeddedWdfCalInfo,
     activeScansFitResult,
   ]);
+
+  const activeCalInfoFile = useMemo<LoadedCalInfoFile | null>(() => {
+    if (!baseActiveCalInfoFile) return null;
+    const recalc = recalculatedCalByKey[baseActiveCalInfoFile.id];
+    return recalc ? { ...baseActiveCalInfoFile, calInfo: recalc } : baseActiveCalInfoFile;
+  }, [baseActiveCalInfoFile, recalculatedCalByKey]);
 
   // Compute Search Range, Offset, and Scale Factor used to match .lns lines to peaks in the calibration WDF
   const activePeakLineMatch = useMemo<PeakLineMatchSummary | null>(() => {
@@ -4098,7 +4120,7 @@ export function SpectrumView({
                       y={py + 3.5}
                       textAnchor="end"
                       fontSize="11"
-                      fontFamily="IBM Plex Mono, monospace"
+                      fontFamily="var(--font-mono)"
                       fill="#475569"
                     >
                       {formatTick(tick, yStep)}
@@ -4142,7 +4164,7 @@ export function SpectrumView({
                       y={margin.top + plotH + 16}
                       textAnchor={textAnchor}
                       fontSize="11"
-                      fontFamily="IBM Plex Mono, monospace"
+                      fontFamily="var(--font-mono)"
                       fill="#475569"
                     >
                       {formatTick(tick, xStep)}
@@ -4212,7 +4234,7 @@ export function SpectrumView({
                             y={labelY}
                             textAnchor={anchor}
                             fontSize="10"
-                            fontFamily="IBM Plex Mono, monospace"
+                            fontFamily="var(--font-mono)"
                             fontWeight="500"
                             fill="#1D4ED8"
                             stroke="#FFFFFF"
@@ -4326,7 +4348,7 @@ export function SpectrumView({
                                 y={labelY}
                                 textAnchor="middle"
                                 fontSize="9.5"
-                                fontFamily="IBM Plex Mono, monospace"
+                                fontFamily="var(--font-mono)"
                                 fontWeight="600"
                                 fill={textColor}
                                 stroke="#FFFFFF"
@@ -4401,7 +4423,7 @@ export function SpectrumView({
                           y={Math.max(margin.top + 12, py - 5)}
                           textAnchor={placeOnLeft ? 'start' : 'end'}
                           fontSize="10"
-                          fontFamily="IBM Plex Mono, monospace"
+                          fontFamily="var(--font-mono)"
                           fontWeight="600"
                           fill={tr.color}
                           stroke="#FFFFFF"
@@ -4661,7 +4683,7 @@ export function SpectrumView({
                           y={fwhmOverlay.boxY + fwhmOverlay.boxH * 0.5 + 3.5}
                           textAnchor="middle"
                           fontSize="10.5"
-                          fontFamily="IBM Plex Mono, monospace"
+                          fontFamily="var(--font-mono)"
                           fontWeight="600"
                           fill={fwhmOverlay.text}
                         >
@@ -4742,7 +4764,7 @@ export function SpectrumView({
                               y={labelY}
                               textAnchor="middle"
                               fontSize="10.5"
-                              fontFamily="IBM Plex Mono, monospace"
+                              fontFamily="var(--font-mono)"
                               fontWeight="500"
                               fill={isMultiOverlay ? tr.color : '#0F172A'}
                               stroke="#FFFFFF"
@@ -4802,7 +4824,7 @@ export function SpectrumView({
                       y={ann.boxTop + 12}
                       textAnchor="middle"
                       fontSize="10"
-                      fontFamily="IBM Plex Mono, monospace"
+                      fontFamily="var(--font-mono)"
                       fontWeight="600"
                       fill="#0F172A"
                     >
@@ -4813,7 +4835,7 @@ export function SpectrumView({
                       y={ann.boxTop + 24}
                       textAnchor="middle"
                       fontSize="9.5"
-                      fontFamily="IBM Plex Mono, monospace"
+                      fontFamily="var(--font-mono)"
                       fontWeight="500"
                       fill="#475569"
                     >
@@ -5042,6 +5064,13 @@ export function SpectrumView({
           hasEmbeddedWdf={Boolean(embeddedWdfCalInfo)}
           hasCalLines={Boolean(activeCalLinesFile)}
           calLinesFileName={activeCalLinesFile?.fileName ?? null}
+          weightedAxes={activeWeightedAxes}
+          onChangeWeightedAxes={(nextAxes) =>
+            setCalWeightedAxesBySample((prev) => ({
+              ...prev,
+              [activeSampleId]: nextAxes,
+            }))
+          }
           rmsDeviation={activeCalInfoFile?.calInfo.rmsDeviation}
           weightedRmsDeviation={activeCalInfoFile?.calInfo.weightedRmsDeviation}
           sourceDetail={activeCalInfoFile?.calInfo.sourceDetail ?? null}
@@ -5053,19 +5082,19 @@ export function SpectrumView({
       {!isFullscreen &&
         !isMultiOverlay &&
         isActivePixelAxis &&
-        activeCalInfoFile &&
-        activeCalInfoFile.calInfo.errorRows.length > 0 && (
+        baseActiveCalInfoFile &&
+        baseActiveCalInfoFile.calInfo.errorRows.length > 0 && (
           <CalInfoScatterPlot
-            calInfo={activeCalInfoFile.calInfo}
-            fileName={activeCalInfoFile.fileName}
+            calInfo={baseActiveCalInfoFile.calInfo}
+            fileName={baseActiveCalInfoFile.fileName}
             linesFile={activeCalLinesFile?.linesFile ?? null}
             pixelRange={
               wdf.xAxis && wdf.xAxis.values.length >= 2
                 ? [wdf.xAxis.values[0], wdf.xAxis.values[wdf.xAxis.values.length - 1]]
                 : null
             }
-            isBuilt={activeCalInfoFile.isBuilt}
-            buildMethod={activeCalInfoFile.buildMethod}
+            isBuilt={baseActiveCalInfoFile.isBuilt}
+            buildMethod={baseActiveCalInfoFile.buildMethod}
             registryBadgeLabel={
               selectedRegistryCandidate
                 ? latestRegistryCandidate?.id === selectedRegistryCandidate.id
@@ -5073,11 +5102,25 @@ export function SpectrumView({
                   : selectedRegistryCandidate.fileName
                 : undefined
             }
+            onRecalculatedCalInfo={(nextCal) => {
+              const key = baseActiveCalInfoFile.id;
+              setRecalculatedCalByKey((prev) => {
+                if (!nextCal) {
+                  if (!(key in prev)) return prev;
+                  const next = { ...prev };
+                  delete next[key];
+                  return next;
+                }
+                return { ...prev, [key]: nextCal };
+              });
+            }}
             onDownloadCalInfo={
               onDownloadCalInfo
                 ? (overrideCal) =>
                     onDownloadCalInfo(
-                      overrideCal ? { ...activeCalInfoFile, calInfo: overrideCal } : activeCalInfoFile,
+                      overrideCal
+                        ? { ...baseActiveCalInfoFile, calInfo: overrideCal }
+                        : (activeCalInfoFile ?? baseActiveCalInfoFile),
                     )
                 : undefined
             }
@@ -5087,7 +5130,7 @@ export function SpectrumView({
             onSelectMotorStep={(step) => {
               const targetIdx = findSpectrumIndexForMotorStep(
                 wdf,
-                activeCalInfoFile.calInfo,
+                (activeCalInfoFile ?? baseActiveCalInfoFile).calInfo,
                 step,
               );
               if (targetIdx !== null) {

@@ -1,4 +1,8 @@
-import type { CalibrationParameterSource } from '../lib/wdf';
+import {
+  DEFAULT_CALIBRATION_WEIGHTING_AXES,
+  type CalibrationParameterSource,
+  type CalibrationWeightingAxes,
+} from '../lib/wdf';
 
 export interface CalibrationRegistryOption {
   id: string;
@@ -18,6 +22,8 @@ interface CalibrationParametersBarProps {
   hasEmbeddedWdf: boolean;
   hasCalLines: boolean;
   calLinesFileName?: string | null;
+  weightedAxes?: CalibrationWeightingAxes;
+  onChangeWeightedAxes?: (axes: CalibrationWeightingAxes) => void;
   rmsDeviation?: number | null;
   weightedRmsDeviation?: number | null;
   sourceDetail?: string | null;
@@ -36,6 +42,8 @@ export function CalibrationParametersBar({
   hasEmbeddedWdf,
   hasCalLines,
   calLinesFileName,
+  weightedAxes = DEFAULT_CALIBRATION_WEIGHTING_AXES,
+  onChangeWeightedAxes,
   rmsDeviation,
   weightedRmsDeviation,
   sourceDetail,
@@ -44,12 +52,25 @@ export function CalibrationParametersBar({
   const selectedReg =
     registryOptions.find((r) => r.id === selectedRegistryId) ?? registryOptions[0] ?? null;
   const isRegistryActive = effectiveSource === 'registry';
+  const isWeightedActive = effectiveSource === 'scansWeighted';
 
   const registryButtonLabel = selectedReg
     ? selectedReg.isLatest
       ? 'Latest .reg'
       : '.reg Version'
     : 'Latest .reg';
+
+  const handleToggleWeightedAxis = (axis: 'weightY' | 'weightX') => {
+    if (!hasCalLines || !onChangeWeightedAxes) return;
+    const next: CalibrationWeightingAxes = {
+      ...weightedAxes,
+      [axis]: !weightedAxes[axis],
+    };
+    onChangeWeightedAxes(next);
+    if (!isWeightedActive) {
+      onSelectSource('scansWeighted');
+    }
+  };
 
   const sourceOptions = [
     {
@@ -92,7 +113,7 @@ export function CalibrationParametersBar({
       available: hasCalLines,
       tooltip:
         hasCalLines && calLinesFileName
-          ? `Fit band-count & dispersion-weighted model (1 / [N_band · (cm⁻¹/px)²]) from scan peaks + ${calLinesFileName}`
+          ? `Fit weighted model using selected Y (peak count) and/or X (range line density) weighting from scan peaks + ${calLinesFileName}`
           : 'Load a matching GratingCalData .wdf and .lns file to fit weighted model from scans',
     },
   ];
@@ -138,6 +159,51 @@ export function CalibrationParametersBar({
               );
             })}
           </div>
+
+          {hasCalLines && onChangeWeightedAxes && (
+            <div
+              role="group"
+              aria-label="Weighted calibration axes"
+              data-testid="cal-weighted-axes-group"
+              className={`inline-flex items-center gap-2.5 px-2.5 py-0.5 rounded border text-[11px] transition-colors ${
+                isWeightedActive
+                  ? 'border-violet-300 bg-violet-50/70 text-violet-950'
+                  : 'border-slate-200 bg-slate-50/60 text-slate-600'
+              }`}
+            >
+              <span className="font-semibold text-[10px] uppercase tracking-wide whitespace-nowrap">
+                Weight:
+              </span>
+              <label
+                title="Y weighting (1 / N_band): balance peaks detected in more scans so heavily repeated peaks don't skew the calibration"
+                className="inline-flex items-center gap-1 cursor-pointer select-none whitespace-nowrap"
+              >
+                <input
+                  type="checkbox"
+                  data-testid="cal-weight-axis-y"
+                  checked={weightedAxes.weightY}
+                  onChange={() => handleToggleWeightedAxis('weightY')}
+                  className="h-3.5 w-3.5 rounded border-slate-300 accent-violet-600 cursor-pointer"
+                />
+                <span className="font-medium">Y</span>
+                <span className="text-[10px] text-slate-500">(Peak count)</span>
+              </label>
+              <label
+                title="X weighting (1 / X_density): balance line density across the spectral range so clustered lines at one end don't skew the calibration"
+                className="inline-flex items-center gap-1 cursor-pointer select-none whitespace-nowrap"
+              >
+                <input
+                  type="checkbox"
+                  data-testid="cal-weight-axis-x"
+                  checked={weightedAxes.weightX}
+                  onChange={() => handleToggleWeightedAxis('weightX')}
+                  className="h-3.5 w-3.5 rounded border-slate-300 accent-violet-600 cursor-pointer"
+                />
+                <span className="font-medium">X</span>
+                <span className="text-[10px] text-slate-500">(Line density)</span>
+              </label>
+            </div>
+          )}
 
           {registryOptions.length > 0 && selectedReg && (
             <label className="inline-flex items-center gap-1.5 min-w-0">

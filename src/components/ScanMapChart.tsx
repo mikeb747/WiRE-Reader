@@ -728,7 +728,7 @@ export function ScanMapChart({
                   y={py + 3.5}
                   textAnchor="end"
                   fontSize="10.5"
-                  fontFamily="IBM Plex Mono, monospace"
+                  fontFamily="var(--font-mono)"
                   fill="#475569"
                 >
                   {formatTick(tick, yStep)}
@@ -772,7 +772,7 @@ export function ScanMapChart({
                   y={MARGIN_TOP + plotH + 15}
                   textAnchor={anchor}
                   fontSize="10.5"
-                  fontFamily="IBM Plex Mono, monospace"
+                  fontFamily="var(--font-mono)"
                   fill="#475569"
                 >
                   {formatTick(tick, xStep)}

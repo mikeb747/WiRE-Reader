@@ -8,8 +8,11 @@ import {
   listCalibrationRegistries,
   matchCalInfoToWdf,
   matchLinesFileToWdf,
+  DEFAULT_CALIBRATION_WEIGHTING_AXES,
+  formatCalibrationWeightingAxesLabel,
   resolveCalibrationLaserWavenumber,
   type CalibrationParameterSource,
+  type CalibrationWeightingAxes,
   type GratingCalInfo,
 } from '../lib/wdf';
 import {
@@ -45,6 +48,10 @@ export function StandaloneCalInfoView({
 }: StandaloneCalInfoViewProps) {
   const [selectedSource, setSelectedSource] = useState<CalibrationParameterSource>('calInfo');
   const [selectedRegistryId, setSelectedRegistryId] = useState<string | null>(null);
+  const [weightedAxes, setWeightedAxes] = useState<CalibrationWeightingAxes>(
+    DEFAULT_CALIBRATION_WEIGHTING_AXES,
+  );
+  const [recalculatedCal, setRecalculatedCal] = useState<GratingCalInfo | null>(null);
   const scansFitCacheRef = useRef<
     Map<string, { file: LoadedCalInfoFile | null; error: string | null }>
   >(new Map());
@@ -53,6 +60,7 @@ export function StandaloneCalInfoView({
   useEffect(() => {
     setSelectedSource('calInfo');
     setSelectedRegistryId(null);
+    setRecalculatedCal(null);
   }, [calInfoFile.id]);
 
   const matchedWdfSample = useMemo(
@@ -178,7 +186,11 @@ export function StandaloneCalInfoView({
       return { file: null, error: null };
     }
     const weighting = effectiveSource === 'scansWeighted' ? 'weighted' : 'unweighted';
-    const cacheKey = `${matchedWdfSample.id}:${matchedLinesFile.id}:${weighting}`;
+    const axesKey =
+      weighting === 'weighted'
+        ? `${weightedAxes.weightY ? 'Y' : ''}${weightedAxes.weightX ? 'X' : ''}` || 'none'
+        : 'u';
+    const cacheKey = `${matchedWdfSample.id}:${matchedLinesFile.id}:${weighting}:${axesKey}`;
     const cached = scansFitCacheRef.current.get(cacheKey);
     if (cached) return cached;
 
@@ -189,6 +201,7 @@ export function StandaloneCalInfoView({
         {
           wdfFileName: matchedWdfSample.fileName,
           weighting,
+          weightingAxes: weighting === 'weighted' ? weightedAxes : undefined,
         },
       );
       const entry = {
@@ -198,7 +211,7 @@ export function StandaloneCalInfoView({
           folderName: matchedWdfSample.folderName,
           sourceLabel:
             weighting === 'weighted'
-              ? `${matchedWdfSample.fileName} + ${matchedLinesFile.fileName} (weighted)`
+              ? `${matchedWdfSample.fileName} + ${matchedLinesFile.fileName} (weighted ${formatCalibrationWeightingAxesLabel(weightedAxes)})`
               : `${matchedWdfSample.fileName} + ${matchedLinesFile.fileName} (unweighted)`,
           calInfo: built.calInfo,
           isBuilt: true,
@@ -217,7 +230,7 @@ export function StandaloneCalInfoView({
       scansFitCacheRef.current.set(cacheKey, entry);
       return entry;
     }
-  }, [matchedWdfSample, matchedLinesFile, effectiveSource]);
+  }, [matchedWdfSample, matchedLinesFile, effectiveSource, weightedAxes]);
 
   const displayedCalFile: LoadedCalInfoFile = useMemo(() => {
     if (effectiveSource === 'registry' && registryCalInfo) return registryCalInfo;
@@ -245,6 +258,8 @@ export function StandaloneCalInfoView({
   const selectedRegOption =
     registryOptions.find((r) => r.id === activeRegistryCandidate?.id) ?? null;
 
+  const effectiveStandaloneCal = recalculatedCal ?? displayedCalFile.calInfo;
+
   return (
     <div className="p-4 lg:p-6 space-y-4 max-w-6xl mx-auto">
       <CalibrationParametersBar
@@ -259,10 +274,15 @@ export function StandaloneCalInfoView({
         hasEmbeddedWdf={Boolean(embeddedWdfCalInfo)}
         hasCalLines={Boolean(matchedWdfSample && matchedLinesFile)}
         calLinesFileName={matchedLinesFile?.fileName ?? null}
-        rmsDeviation={displayedCalFile.calInfo.rmsDeviation}
-        weightedRmsDeviation={displayedCalFile.calInfo.weightedRmsDeviation}
+        weightedAxes={weightedAxes}
+        onChangeWeightedAxes={(nextAxes) => {
+          setWeightedAxes(nextAxes);
+          setRecalculatedCal(null);
+        }}
+        rmsDeviation={effectiveStandaloneCal.rmsDeviation}
+        weightedRmsDeviation={effectiveStandaloneCal.weightedRmsDeviation}
         sourceDetail={
-          displayedCalFile.calInfo.sourceDetail ??
+          effectiveStandaloneCal.sourceDetail ??
           (effectiveSource === 'calInfo' ? `Saved in ${calInfoFile.fileName}` : null)
         }
         error={scansFitResult.error}
@@ -291,6 +311,7 @@ export function StandaloneCalInfoView({
               : selectedRegOption.fileName
             : undefined
         }
+        onRecalculatedCalInfo={setRecalculatedCal}
         onDownloadCalInfo={(overrideCal?: GratingCalInfo) =>
           onDownloadCalInfo(
             overrideCal ? { ...displayedCalFile, calInfo: overrideCal } : displayedCalFile,

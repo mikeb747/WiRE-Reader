@@ -1,5 +1,6 @@
 import { WdfDataType, WdfDataUnits, type WdfFile } from './types';
 import { getSpectrum, type SpectralTargetUnit } from './parser';
+import { computeXPositionDensityProfile, lookupXDensityAt } from './xDensity';
 import type {
   GratingCalibrationTrack,
   GratingRecord,
@@ -43,8 +44,10 @@ export interface GratingCalInfo {
   focalLengthCorrection: number;
   lensCorrection: [number, number, number, number, number, number];
   rmsDeviation: number | null;
-  /** Weighted RMS (cm^-1) when fitted with band-count & dispersion balancing weights */
+  /** Weighted RMS (cm^-1) when fitted with X/Y balancing weights */
   weightedRmsDeviation?: number | null;
+  /** Active X/Y weighting axes when fitted with the Weighted model */
+  weightingAxes?: CalibrationWeightingAxes | null;
   /** Equal-weight-per-calibration-band RMS (cm^-1) across all bands present in errorRows */
   equalBandRmsDeviation?: number | null;
   /** Human-readable description of the active calibration parameter source / track */
@@ -59,6 +62,99 @@ export interface GratingCalInfo {
   fitVerificationRmsDiff: number | null;
   /** Peak-to-line matching parameters & diagnostics used to align .lns lines with WDF peaks */
   peakLineMatch?: PeakLineMatchSummary | null;
+}
+
+export interface CalibrationWeightingAxes {
+  /** Balance by spectral X-range line density so dense clusters at one end don't skew the fit. */
+  weightX: boolean;
+  /** Balance by peak detection count (1 / N_band) so peaks found in more scans don't skew the fit. */
+  weightY: boolean;
+}
+
+export const DEFAULT_CALIBRATION_WEIGHTING_AXES: CalibrationWeightingAxes = {
+  weightX: true,
+  weightY: true,
+};
+
+/**
+ * Format active calibration weighting axes for UI badges and descriptions.
+ */
+export function formatCalibrationWeightingAxesLabel(axes: CalibrationWeightingAxes): string {
+  if (axes.weightX && axes.weightY) return 'X + Y';
+  if (axes.weightY) return 'Y';
+  if (axes.weightX) return 'X';
+  return 'None';
+}
+
+/**
+ * Compute normalized per-point least-squares weights for calibration fitting:
+ *
+ * - `weightY`: divides by the number of scans in which each calibration peak (`lineCm1`) was
+ *   detected (`1 / N_band`), preventing heavily-detected peaks from dominating the fit.
+ * - `weightX`: divides by the local rolling-window unique-line density across the spectral X range
+ *   (`1 / relativeXDensity`), preventing dense clusters of lines at one end of the range from
+ *   skewing the calibration toward that end.
+ *
+ * Either or both axes may be enabled; weights are normalized so their mean is 1.0.
+ */
+export function computeCalibrationPointWeights(
+  rows: ReadonlyArray<{ lineCm1: number }>,
+  axes: CalibrationWeightingAxes,
+): number[] {
+  const n = rows.length;
+  if (n === 0) return [];
+  if (!axes.weightX && !axes.weightY) {
+    return new Array<number>(n).fill(1);
+  }
+
+  let bandCounts: Map<string, number> | null = null;
+  if (axes.weightY) {
+    bandCounts = new Map<string, number>();
+    for (let i = 0; i < n; i++) {
+      const k = rows[i].lineCm1.toFixed(2);
+      bandCounts.set(k, (bandCounts.get(k) ?? 0) + 1);
+    }
+  }
+
+  let xProfile: ReturnType<typeof computeXPositionDensityProfile> | null = null;
+  if (axes.weightX) {
+    let minBand = Infinity;
+    let maxBand = -Infinity;
+    const bandWns = new Array<number>(n);
+    for (let i = 0; i < n; i++) {
+      const wn = rows[i].lineCm1;
+      bandWns[i] = wn;
+      if (wn < minBand) minBand = wn;
+      if (wn > maxBand) maxBand = wn;
+    }
+    if (Number.isFinite(minBand) && Number.isFinite(maxBand) && maxBand > minBand) {
+      xProfile = computeXPositionDensityProfile(bandWns, minBand, maxBand);
+    }
+  }
+
+  const rawWeights = new Array<number>(n);
+  let sumW = 0;
+  for (let i = 0; i < n; i++) {
+    const wn = rows[i].lineCm1;
+    let w = 1;
+    if (axes.weightY && bandCounts) {
+      const count = bandCounts.get(wn.toFixed(2)) ?? 1;
+      w /= Math.max(1, count);
+    }
+    if (axes.weightX && xProfile?.enabled) {
+      const sample = lookupXDensityAt(xProfile, wn);
+      const relDensity =
+        sample && Number.isFinite(sample.relativeDensity) && sample.relativeDensity > 0
+          ? Math.max(0.15, sample.relativeDensity)
+          : 1;
+      w /= relDensity;
+    }
+    rawWeights[i] = w;
+    sumW += w;
+  }
+
+  const meanW = sumW / n;
+  return meanW > 0 ? rawWeights.map((w) => w / meanW) : new Array<number>(n).fill(1);
 }
 
 export interface SpectrumGratingPosition {
@@ -3223,8 +3319,7 @@ export function analyzeWdfPeakLineMatch(
  * using sub-pixel peak detection and damped Levenberg-Marquardt Czerny-Turner optimization.
  *
  * Supports both `'unweighted'` (standard cm^-1 SSE, matching WiRE) and `'weighted'`
- * (balanced by `1 / [bandCount * (cm^-1/pixel)^2]` to compensate for wider high-wavenumber
- * CCD windows and dispersion scaling).
+ * (independently toggleable `Y` peak-count balancing and `X` spectral-range line-density balancing).
  */
 export function buildCalInfoFromWdfScansAndLines(
   wdf: WdfFile,
@@ -3234,6 +3329,7 @@ export function buildCalInfoFromWdfScansAndLines(
     instrumentSerial?: string | null;
     cameraSerial?: string | null;
     weighting?: 'unweighted' | 'weighted';
+    weightingAxes?: CalibrationWeightingAxes;
     peakMatch?: PeakLineMatchOptions;
   },
 ): BuiltGratingCalInfoResult {
@@ -3492,32 +3588,24 @@ export function buildCalInfoFromWdfScansAndLines(
   const fdSteps = [1e-6, 1e-4, 1e-3, 1e-8, 1e-4, 1e-6, 1e-9, 1e-11, 1e-14, 1e-17];
 
   const weighting = options?.weighting ?? 'unweighted';
+  const effectiveWeightingAxes: CalibrationWeightingAxes | null =
+    weighting === 'weighted'
+      ? {
+          weightX: options?.weightingAxes?.weightX ?? DEFAULT_CALIBRATION_WEIGHTING_AXES.weightX,
+          weightY: options?.weightingAxes?.weightY ?? DEFAULT_CALIBRATION_WEIGHTING_AXES.weightY,
+        }
+      : null;
+  const hasActiveWeighting = Boolean(
+    effectiveWeightingAxes && (effectiveWeightingAxes.weightX || effectiveWeightingAxes.weightY),
+  );
   const hasHardwareSteps = scans.some((sc) => sc.hardwareStep !== null);
   const useManualAffine = requestedOffsetCm1 !== null || requestedScaleFactor !== null;
 
   const computeBalancedFitWeights = (
     fitPairs: Array<{ lineCm1: number; pixel: number; step: number }>,
-    candParams: number[],
-  ): number[] => {
-    const mod = makeModel(candParams);
-    const bandCounts = new Map<string, number>();
-    for (const r of fitPairs) {
-      const k = r.lineCm1.toFixed(2);
-      bandCounts.set(k, (bandCounts.get(k) ?? 0) + 1);
-    }
-    const rawWeights = fitPairs.map((r) => {
-      const count = bandCounts.get(r.lineCm1.toFixed(2)) ?? 1;
-      const wnHi = computeAbsWavenumberAtPixel(r.pixel + 0.5, r.step, mod);
-      const wnLo = computeAbsWavenumberAtPixel(r.pixel - 0.5, r.step, mod);
-      const disp =
-        Number.isFinite(wnHi) && Number.isFinite(wnLo)
-          ? Math.max(Math.abs(wnHi - wnLo), 0.05)
-          : 1.0;
-      return 1 / (count * disp * disp);
-    });
-    const meanW =
-      rawWeights.reduce((acc, v) => acc + v, 0) / Math.max(1, rawWeights.length);
-    return meanW > 0 ? rawWeights.map((w) => w / meanW) : rawWeights.map(() => 1);
+  ): number[] | undefined => {
+    if (!hasActiveWeighting || !effectiveWeightingAxes) return undefined;
+    return computeCalibrationPointWeights(fitPairs, effectiveWeightingAxes);
   };
 
   interface LmFitOptions {
@@ -3718,8 +3806,7 @@ export function buildCalInfoFromWdfScansAndLines(
     params = runLmFit(params, pairs, [0, 1], 50).params;
 
     // Step 3: Offset + Included angle + Focal length & Focal correction
-    const step3Weights =
-      weighting === 'weighted' ? computeBalancedFitWeights(pairs, params) : undefined;
+    const step3Weights = computeBalancedFitWeights(pairs);
     params = runLmFit(params, pairs, [0, 1, 2, 3], 60, { weights: step3Weights }).params;
 
     // Now that linear optical geometry has converged (~0.5 cm^-1), re-match and remove false peak pairs
@@ -3732,24 +3819,21 @@ export function buildCalInfoFromWdfScansAndLines(
     );
     // Polish Step 3 on cleaned inliers so Step 4 lens polynomial starts from a clean baseline
     if (pairs.length >= 12) {
-      const step3CleanWeights =
-        weighting === 'weighted' ? computeBalancedFitWeights(pairs, params) : undefined;
+      const step3CleanWeights = computeBalancedFitWeights(pairs);
       params = runLmFit(params, pairs, [0, 1, 2, 3], 40, { weights: step3CleanWeights }).params;
     }
   }
 
   if (pairs.length >= 14) {
     // Step 4: 0th–5th order lens correction
-    const step4Weights =
-      weighting === 'weighted' ? computeBalancedFitWeights(pairs, params) : undefined;
+    const step4Weights = computeBalancedFitWeights(pairs);
     params = runLmFit(params, pairs, [4, 5, 6, 7, 8, 9], 65, {
       weights: step4Weights,
       softPriors: gaugeSoftPriors,
     }).params;
 
     // Step 5: High-precision zero offset
-    const step5Weights =
-      weighting === 'weighted' ? computeBalancedFitWeights(pairs, params) : undefined;
+    const step5Weights = computeBalancedFitWeights(pairs);
     params = runLmFit(params, pairs, [0], 45, {
       weights: step5Weights,
       fdOverride: { 0: 1e-8 },
@@ -3761,8 +3845,7 @@ export function buildCalInfoFromWdfScansAndLines(
     pairs = matchWithFallback(params, finalTolPx, 1.0, 3.0, Math.max(14, pairs.length * 0.75));
 
     // Step 6: All 10 terms simultaneously
-    const step6Weights =
-      weighting === 'weighted' ? computeBalancedFitWeights(pairs, params) : undefined;
+    const step6Weights = computeBalancedFitWeights(pairs);
     params = runLmFit(params, pairs, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9], 90, {
       weights: step6Weights,
       softPriors: gaugeSoftPriors,
@@ -3780,8 +3863,7 @@ export function buildCalInfoFromWdfScansAndLines(
       );
       if (syncedPairs.length >= 14) {
         pairs = syncedPairs;
-        const syncWeights =
-          weighting === 'weighted' ? computeBalancedFitWeights(pairs, params) : undefined;
+        const syncWeights = computeBalancedFitWeights(pairs);
         params = runLmFit(params, pairs, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9], 40, {
           weights: syncWeights,
           softPriors: gaugeSoftPriors,
@@ -3796,8 +3878,7 @@ export function buildCalInfoFromWdfScansAndLines(
   let sse = 0;
   let weightedSse = 0;
   let weightedSum = 0;
-  const weightForFinal =
-    weighting === 'weighted' ? computeBalancedFitWeights(pairs, params) : null;
+  const weightForFinal = computeBalancedFitWeights(pairs) ?? null;
 
   const errorRows: GratingCalErrorRow[] = pairs
     .map((r, idx) => {
@@ -3843,6 +3924,16 @@ export function buildCalInfoFromWdfScansAndLines(
     isManualOverride: hasManualPeakMatch,
   };
 
+  const weightedSourceDetail = !effectiveWeightingAxes
+    ? 'Unweighted cm⁻¹ least-squares (Scans + .lns)'
+    : effectiveWeightingAxes.weightX && effectiveWeightingAxes.weightY
+      ? 'Weighted fit (Y + X): equal peak count (Y) & equal spectral-range line density (X)'
+      : effectiveWeightingAxes.weightY
+        ? 'Weighted fit (Y): equal peak count (1 / N_band per peak)'
+        : effectiveWeightingAxes.weightX
+          ? 'Weighted fit (X): equal spectral-range line density (1 / X_density)'
+          : 'Weighted fit (no axes ticked — uniform weights)';
+
   return {
     fileName: builtFileName,
     method: weighting === 'weighted' ? 'scansWeighted' : 'scansAndLines',
@@ -3860,11 +3951,9 @@ export function buildCalInfoFromWdfScansAndLines(
       lensCorrection: [params[4], params[5], params[6], params[7], params[8], params[9]],
       rmsDeviation,
       weightedRmsDeviation,
+      weightingAxes: effectiveWeightingAxes,
       equalBandRmsDeviation,
-      sourceDetail:
-        weighting === 'weighted'
-          ? 'Band-count & dispersion weighted (1 / [N_band · (cm⁻¹/px)²])'
-          : 'Unweighted cm⁻¹ least-squares (Scans + .lns)',
+      sourceDetail: weightedSourceDetail,
       errorRows,
       uniqueSteps,
       inferredCentrePixel: centrePixel,
@@ -3881,7 +3970,7 @@ export function buildCalInfoFromWdfScansAndLines(
  * - `mode: 'auto'` (default): Uses embedded WDF `WARA`+`XCAL` for exact WiRE parity when present
  *   and consistent with any loaded `.lns` file; otherwise solves directly from raw scans + `.lns`.
  * - `mode: 'scans'`: Always detects peaks across raw scans in the WDF and fits against `.lns` (unweighted).
- * - `mode: 'scansWeighted'`: Same as `'scans'`, but weighted by `1 / [bandCount * (cm^-1/px)^2]`.
+ * - `mode: 'scansWeighted'`: Same as `'scans'`, weighted by Y (peak count) and/or X (spectral-range line density).
  * - `mode: 'embedded'`: Only extracts embedded `WARA`+`XCAL` blocks.
  */
 export function buildCalInfoFromWdf(
@@ -3890,6 +3979,7 @@ export function buildCalInfoFromWdf(
     wdfFileName: string;
     linesFile?: CalibrationLinesFile | null;
     mode?: 'auto' | 'embedded' | 'scans' | 'scansWeighted';
+    weightingAxes?: CalibrationWeightingAxes;
     instrumentSerial?: string | null;
     cameraSerial?: string | null;
   },
@@ -3902,6 +3992,7 @@ export function buildCalInfoFromWdf(
     return buildCalInfoFromWdfScansAndLines(wdf, linesFile, {
       ...options,
       weighting: mode === 'scansWeighted' ? 'weighted' : 'unweighted',
+      weightingAxes: options.weightingAxes,
     });
   }
 
@@ -4902,6 +4993,342 @@ export function evaluateCalInfoWithOverrides(
     isModified: true,
   };
 }
+
+export interface RefitWithoutOutliersOptions {
+  /** 'weighted' balances by Y (peak count) and/or X (spectral-range line density); 'unweighted' minimizes cm^-1 RMS directly. */
+  weighting?: 'unweighted' | 'weighted';
+  /** Independent X and Y weighting toggles when `weighting === 'weighted'`. */
+  weightingAxes?: CalibrationWeightingAxes;
+}
+
+export interface RefitWithoutOutliersResult {
+  calInfo: GratingCalInfo;
+  includedCount: number;
+  excludedCount: number;
+  baseRmsDeviation: number | null;
+  rmsDeviation: number | null;
+  weightedRmsDeviation: number | null;
+  equalBandRmsDeviation: number | null;
+}
+
+/**
+ * Recalculate all 10 grating optical calibration parameters (Zero Offset, Included Angle,
+ * Focal Length, Focal Correction, and 0th–5th order Lens Correction) using Renishaw WiRE's
+ * 6-step Levenberg-Marquardt optimization on ONLY the non-excluded calibration error rows.
+ *
+ * Preserves the exact row ordering and `(lineCm1, pixel, step)` coordinates of `calInfo.errorRows`
+ * so excluded outlier point keys remain stable for inspection, restoration, or further exclusion,
+ * while updating every row's residual (`errorCm1`) and computing RMS strictly over included rows.
+ */
+export function refitGratingCalInfoWithoutOutliers(
+  calInfo: GratingCalInfo,
+  excludedIndices: ReadonlySet<number>,
+  options?: RefitWithoutOutliersOptions,
+): RefitWithoutOutliersResult {
+  const totalRows = calInfo.errorRows.length;
+  const includedRows: GratingCalErrorRow[] = [];
+  for (let i = 0; i < totalRows; i++) {
+    if (!excludedIndices.has(i)) {
+      includedRows.push(calInfo.errorRows[i]);
+    }
+  }
+  const includedCount = includedRows.length;
+  const excludedCount = totalRows - includedCount;
+
+  if (includedCount < 10) {
+    throw new Error(
+      `At least 10 non-excluded points are required to recalculate calibration parameters (${includedCount} remaining).`,
+    );
+  }
+
+  const weighting: 'unweighted' | 'weighted' =
+    options?.weighting ??
+    (calInfo.weightingAxes != null || calInfo.weightedRmsDeviation != null
+      ? 'weighted'
+      : 'unweighted');
+  const effectiveWeightingAxes: CalibrationWeightingAxes | null =
+    weighting === 'weighted'
+      ? {
+          weightX:
+            options?.weightingAxes?.weightX ??
+            calInfo.weightingAxes?.weightX ??
+            DEFAULT_CALIBRATION_WEIGHTING_AXES.weightX,
+          weightY:
+            options?.weightingAxes?.weightY ??
+            calInfo.weightingAxes?.weightY ??
+            DEFAULT_CALIBRATION_WEIGHTING_AXES.weightY,
+        }
+      : null;
+  const hasActiveWeighting = Boolean(
+    effectiveWeightingAxes && (effectiveWeightingAxes.weightX || effectiveWeightingAxes.weightY),
+  );
+
+  const baseRmsDeviation =
+    calInfo.rmsDeviation ??
+    (totalRows > 0
+      ? Math.sqrt(
+          calInfo.errorRows.reduce((acc, r) => acc + r.errorCm1 * r.errorCm1, 0) / totalRows,
+        )
+      : null);
+
+  const makeModel = (p: number[]): GratingCalInfo => ({
+    ...calInfo,
+    zeroOffsetDeg: p[0],
+    includedAngleDeg: p[1],
+    focalLengthMm: p[2],
+    focalLengthCorrection: p[3],
+    lensCorrection: [p[4], p[5], p[6], p[7], p[8], p[9]],
+  });
+
+  const fdSteps = [1e-6, 1e-4, 1e-3, 1e-8, 1e-4, 1e-6, 1e-9, 1e-11, 1e-14, 1e-17];
+
+  const computeBalancedWeights = (
+    fitRows: readonly GratingCalErrorRow[],
+  ): number[] | undefined => {
+    if (!hasActiveWeighting || !effectiveWeightingAxes) return undefined;
+    return computeCalibrationPointWeights(fitRows, effectiveWeightingAxes);
+  };
+
+  const runLmStage = (
+    startParams: number[],
+    activeIndices: number[],
+    maxIterations: number,
+    stageOpts?: {
+      weights?: number[];
+      fdOverride?: Record<number, number>;
+      softPriors?: Record<number, { target: number; weight: number }>;
+      relTol?: number;
+    },
+  ): number[] => {
+    let p = [...startParams];
+    const m = activeIndices.length;
+    const weights = stageOpts?.weights;
+    const fdOverride = stageOpts?.fdOverride;
+    const softPriors = stageOpts?.softPriors;
+    const relTol = stageOpts?.relTol ?? 1e-12;
+    let lambda = 1e-3;
+
+    const evalObj = (cand: number[]): { obj: number; sse: number } => {
+      const mod = makeModel(cand);
+      let sse = 0;
+      for (let i = 0; i < includedRows.length; i++) {
+        const r = includedRows[i];
+        const err = computeAbsWavenumberAtPixel(r.pixel, r.step, mod) - r.lineCm1;
+        if (!Number.isFinite(err)) return { obj: Infinity, sse: Infinity };
+        const w = weights ? weights[i] : 1;
+        sse += w * err * err;
+      }
+      let obj = sse;
+      if (softPriors) {
+        for (const key of Object.keys(softPriors)) {
+          const idx = Number(key);
+          const pr = softPriors[idx];
+          const diff = cand[idx] - pr.target;
+          obj += pr.weight * diff * diff;
+        }
+      }
+      return { obj, sse };
+    };
+
+    let current = evalObj(p);
+    for (let iter = 0; iter < maxIterations; iter++) {
+      const JTJ = Array.from({ length: m }, () => new Array<number>(m).fill(0));
+      const JTr = new Array<number>(m).fill(0);
+      const baseMod = makeModel(p);
+
+      for (let i = 0; i < includedRows.length; i++) {
+        const r = includedRows[i];
+        const f0 = computeAbsWavenumberAtPixel(r.pixel, r.step, baseMod) - r.lineCm1;
+        if (!Number.isFinite(f0)) continue;
+        const w = weights ? weights[i] : 1;
+        const J = new Array<number>(m).fill(0);
+        for (let a = 0; a < m; a++) {
+          const idx = activeIndices[a];
+          const h = fdOverride?.[idx] ?? fdSteps[idx];
+          const pPlus = [...p];
+          pPlus[idx] += h;
+          const pMinus = [...p];
+          pMinus[idx] -= h;
+          const fPlus = computeAbsWavenumberAtPixel(r.pixel, r.step, makeModel(pPlus)) - r.lineCm1;
+          const fMinus = computeAbsWavenumberAtPixel(r.pixel, r.step, makeModel(pMinus)) - r.lineCm1;
+          J[a] = Number.isFinite(fPlus) && Number.isFinite(fMinus) ? (fPlus - fMinus) / (2 * h) : 0;
+        }
+        for (let a = 0; a < m; a++) {
+          JTr[a] += w * J[a] * f0;
+          for (let b = a; b < m; b++) {
+            JTJ[a][b] += w * J[a] * J[b];
+          }
+        }
+      }
+
+      if (softPriors) {
+        for (let a = 0; a < m; a++) {
+          const pr = softPriors[activeIndices[a]];
+          if (pr) {
+            JTJ[a][a] += pr.weight;
+            JTr[a] += pr.weight * (p[activeIndices[a]] - pr.target);
+          }
+        }
+      }
+
+      const colScale = new Array<number>(m).fill(1);
+      for (let a = 0; a < m; a++) {
+        for (let b = 0; b < a; b++) JTJ[a][b] = JTJ[b][a];
+        colScale[a] = Math.sqrt(Math.max(JTJ[a][a], 1e-30));
+      }
+
+      const normA = Array.from({ length: m }, (_, a) =>
+        Array.from({ length: m }, (_, b) => {
+          const val = JTJ[a][b] / (colScale[a] * colScale[b]);
+          return a === b ? val + lambda : val;
+        }),
+      );
+      const normB = JTr.map((v, a) => -v / colScale[a]);
+
+      const normDelta = solveLinearSystem(normA, normB);
+      if (!normDelta) {
+        lambda *= 10;
+        continue;
+      }
+
+      const nextP = [...p];
+      for (let a = 0; a < m; a++) {
+        nextP[activeIndices[a]] += normDelta[a] / colScale[a];
+      }
+      if (
+        nextP[2] < 40 ||
+        nextP[2] > 1000 ||
+        nextP[1] < 2 ||
+        nextP[1] > 80 ||
+        Math.abs(nextP[0]) > 15
+      ) {
+        lambda *= 10;
+        continue;
+      }
+
+      const next = evalObj(nextP);
+      if (next.obj < current.obj) {
+        const relImprove = (current.obj - next.obj) / Math.max(current.obj, 1e-18);
+        p = nextP;
+        current = next;
+        lambda = Math.max(1e-12, lambda * 0.3);
+        if (relImprove < relTol) break;
+      } else {
+        lambda *= 10;
+        if (lambda > 1e12) break;
+      }
+    }
+    return p;
+  };
+
+  // Gauge-fixing soft priors prevent collinear drift along (F <-> c1) and (zeroOffset <-> c0)
+  const gaugeSoftPriors: Record<number, { target: number; weight: number }> = {
+    4: { target: 0, weight: 1e-2 },
+    5: { target: 1, weight: 50 },
+  };
+
+  let params = [
+    calInfo.zeroOffsetDeg,
+    calInfo.includedAngleDeg,
+    calInfo.focalLengthMm,
+    calInfo.focalLengthCorrection,
+    calInfo.lensCorrection[0],
+    calInfo.lensCorrection[1],
+    calInfo.lensCorrection[2],
+    calInfo.lensCorrection[3],
+    calInfo.lensCorrection[4],
+    calInfo.lensCorrection[5],
+  ];
+
+  const fitWeights = computeBalancedWeights(includedRows);
+
+  // WiRE 6-step staged optimization strictly over includedRows
+  params = runLmStage(params, [0], 40, { weights: fitWeights });
+  params = runLmStage(params, [0, 1], 45, { weights: fitWeights });
+  params = runLmStage(params, [0, 1, 2, 3], 55, { weights: fitWeights });
+  params = runLmStage(params, [4, 5, 6, 7, 8, 9], 60, {
+    weights: fitWeights,
+    softPriors: gaugeSoftPriors,
+  });
+  params = runLmStage(params, [0], 45, {
+    weights: fitWeights,
+    fdOverride: { 0: 1e-8 },
+    relTol: 1e-14,
+  });
+
+  const finalWeights = fitWeights;
+  params = runLmStage(params, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9], 85, {
+    weights: finalWeights,
+    softPriors: gaugeSoftPriors,
+    relTol: 1e-13,
+  });
+
+  const refitModel = makeModel(params);
+
+  let includedSse = 0;
+  let weightedSse = 0;
+  let weightedSum = 0;
+  let includedCursor = 0;
+  const updatedIncludedRows: GratingCalErrorRow[] = [];
+
+  const updatedAllRows: GratingCalErrorRow[] = calInfo.errorRows.map((row, index) => {
+    const pred = computeAbsWavenumberAtPixel(row.pixel, row.step, refitModel);
+    const err = Number.isFinite(pred) ? pred - row.lineCm1 : row.errorCm1;
+    const roundedErr = Math.round(err * 10000) / 10000;
+    const nextRow: GratingCalErrorRow = {
+      lineCm1: row.lineCm1,
+      pixel: row.pixel,
+      step: row.step,
+      errorCm1: roundedErr,
+    };
+    if (!excludedIndices.has(index)) {
+      includedSse += err * err;
+      if (finalWeights) {
+        const w = finalWeights[includedCursor] ?? 1;
+        weightedSse += w * err * err;
+        weightedSum += w;
+      }
+      includedCursor += 1;
+      updatedIncludedRows.push(nextRow);
+    }
+    return nextRow;
+  });
+
+  const rmsDeviation = Math.sqrt(includedSse / Math.max(1, includedCount));
+  const weightedRmsDeviation =
+    finalWeights && weightedSum > 0 ? Math.sqrt(weightedSse / weightedSum) : null;
+  const equalBandRmsDeviation = computeEqualBandRms(updatedIncludedRows);
+
+  const methodTag =
+    effectiveWeightingAxes && hasActiveWeighting
+      ? `Weighted (${formatCalibrationWeightingAxesLabel(effectiveWeightingAxes)}) 6-step fit`
+      : '6-step fit';
+  const sourceDetail =
+    excludedCount > 0
+      ? `Recalculated without ${excludedCount} excluded ${excludedCount === 1 ? 'point' : 'points'} (${methodTag})`
+      : `Recalculated (${methodTag})`;
+
+  const refittedCalInfo: GratingCalInfo = {
+    ...refitModel,
+    rmsDeviation,
+    weightedRmsDeviation,
+    weightingAxes: effectiveWeightingAxes,
+    equalBandRmsDeviation,
+    sourceDetail,
+    errorRows: updatedAllRows,
+  };
+
+  return {
+    calInfo: refittedCalInfo,
+    includedCount,
+    excludedCount,
+    baseRmsDeviation,
+    rmsDeviation,
+    weightedRmsDeviation,
+    equalBandRmsDeviation,
+  };
+}
+
 
 
 

@@ -160,6 +160,68 @@ export function computeDragOverlayRect(
   return { mode: 'none', x: s.x, y: s.y, width: 0, height: 0 };
 }
 
+export interface OutlierBoxRect {
+  active: boolean;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/**
+ * Compute an exact 2D marquee rectangle clamped to the plot box for drag-selecting
+ * a group of scatter plot points in Remove Outliers mode.
+ */
+export function computeOutlierBoxRect(
+  startSvg: SvgPoint,
+  currSvg: SvgPoint,
+  box: PlotBox,
+  minDragPx = 6,
+): OutlierBoxRect {
+  const s = clampToPlotBox(startSvg, box);
+  const c = clampToPlotBox(currSvg, box);
+  const dx = Math.abs(c.x - s.x);
+  const dy = Math.abs(c.y - s.y);
+  const active = Math.max(dx, dy) >= minDragPx;
+  return {
+    active,
+    x: Math.min(s.x, c.x),
+    y: Math.min(s.y, c.y),
+    width: dx,
+    height: dy,
+  };
+}
+
+/**
+ * Return the keys of all points whose SVG coordinates fall inside the given marquee rectangle.
+ */
+export function selectPointKeysInBox<T extends { key: string; sx: number; sy: number }>(
+  points: readonly T[],
+  rect: OutlierBoxRect,
+  hitPadPx = 3,
+): string[] {
+  if (!rect.active) return [];
+  const xMin = rect.x - hitPadPx;
+  const xMax = rect.x + rect.width + hitPadPx;
+  const yMin = rect.y - hitPadPx;
+  const yMax = rect.y + rect.height + hitPadPx;
+  const matched: string[] = [];
+  for (let i = 0; i < points.length; i++) {
+    const pt = points[i];
+    if (
+      Number.isFinite(pt.sx) &&
+      Number.isFinite(pt.sy) &&
+      pt.sx >= xMin &&
+      pt.sx <= xMax &&
+      pt.sy >= yMin &&
+      pt.sy <= yMax
+    ) {
+      matched.push(pt.key);
+    }
+  }
+  return matched;
+}
+
 /**
  * Deterministic key for identifying an individual calibration error point across renders
  * even when live parameter tuning recalculates `errorCm1` in place.

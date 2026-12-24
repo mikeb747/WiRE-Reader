@@ -12,6 +12,7 @@ import {
   matchScanPeaksToLinesAffine,
   computeAbsWavenumberAtPixel,
   computeCalInfoErrorScatterStats,
+  computeCalibrationPointWeights,
   computePerBandCalibrationSummary,
   convertPixelsWithGratingCal,
   decodeCalInfoTextBytes,
@@ -20,6 +21,7 @@ import {
   evaluateCalInfoWithOverrides,
   findSpectrumIndexForMotorStep,
   formatCalibrationParamDecimal,
+  formatCalibrationWeightingAxesLabel,
   formatGratingCalInfoText,
   getSpectrum,
   hasCalibrationLinesSignature,
@@ -35,6 +37,7 @@ import {
   parseGratingCalInfo,
   parseWdf,
   projectCalibrationLinesForDisplay,
+  refitGratingCalInfoWithoutOutliers,
   resolveCalibrationLaserWavenumber,
   resolveSpectrumGratingPosition,
   selectLatestCalibrationRegistry,
@@ -1359,4 +1362,174 @@ test('18-decimal calibration parameters format, export, round-trip, and evaluate
   assert.equal(tuned.isModified, true);
   assert.equal(tuned.calInfo.lensCorrection[5], -0.0000000000000075);
 });
+
+test('refitGratingCalInfoWithoutOutliers recalculates all 10 optical parameters without excluded outliers and lowers RMS', () => {
+  const refCal = parseGratingCalInfo(
+    fs.readFileSync(CAL_INFO_WIRE_REF_PATH, 'utf8'),
+    'Calibration Info.txt',
+  );
+
+  // Exclude the 25 highest-|error| points as outliers
+  const ranked = refCal.errorRows
+    .map((row, index) => ({ index, absErr: Math.abs(row.errorCm1) }))
+    .sort((a, b) => b.absErr - a.absErr);
+  const excludedIndices = new Set(ranked.slice(0, 25).map((r) => r.index));
+
+  const res = refitGratingCalInfoWithoutOutliers(refCal, excludedIndices);
+  assert.equal(res.excludedCount, 25);
+  assert.equal(res.includedCount, refCal.errorRows.length - 25);
+  assert.equal(res.calInfo.errorRows.length, refCal.errorRows.length);
+
+  // Refitted RMS on included points must be meaningfully tighter than base RMS
+  assert.ok(
+    res.rmsDeviation !== null &&
+      res.baseRmsDeviation !== null &&
+      res.rmsDeviation < res.baseRmsDeviation - 0.005,
+    `Expected refitted RMS (${res.rmsDeviation}) < base RMS (${res.baseRmsDeviation}) - 0.005`,
+  );
+
+  // Parameters actually updated from the refit and remain physically realistic
+  assert.notEqual(res.calInfo.zeroOffsetDeg, refCal.zeroOffsetDeg);
+  assert.notEqual(res.calInfo.includedAngleDeg, refCal.includedAngleDeg);
+  assert.ok(Math.abs(res.calInfo.focalLengthMm - refCal.focalLengthMm) < 5);
+
+  // Row coordinates remain identical so excluded point keys stay stable
+  for (let i = 0; i < refCal.errorRows.length; i++) {
+    assert.equal(res.calInfo.errorRows[i].lineCm1, refCal.errorRows[i].lineCm1);
+    assert.equal(res.calInfo.errorRows[i].pixel, refCal.errorRows[i].pixel);
+    assert.equal(res.calInfo.errorRows[i].step, refCal.errorRows[i].step);
+  }
+
+  // Guard when too few points remain
+  const tooManyExcluded = new Set(
+    refCal.errorRows.slice(0, refCal.errorRows.length - 5).map((_, idx) => idx),
+  );
+  assert.throws(
+    () => refitGratingCalInfoWithoutOutliers(refCal, tooManyExcluded),
+    /At least 10 non-excluded points/,
+  );
+});
+
+test('computeCalibrationPointWeights balances Y (peak count), X (spectral-range density), or both', () => {
+  // Synthetic dataset:
+  // - Dense low-wavenumber cluster: 11000, 11040, 11080, 11120, 11160 (5 lines in 160 cm^-1)
+  //   with band 11000 detected 20 times and the others detected 4 times each
+  // - Sparse high-wavenumber end: 15000 detected 4 times
+  const rows: Array<{ lineCm1: number }> = [];
+  for (let i = 0; i < 20; i++) rows.push({ lineCm1: 11000 });
+  for (const wn of [11040, 11080, 11120, 11160, 15000]) {
+    for (let i = 0; i < 4; i++) rows.push({ lineCm1: wn });
+  }
+
+  // 1. Neither axis -> uniform weights of 1.0
+  const none = computeCalibrationPointWeights(rows, { weightX: false, weightY: false });
+  assert.ok(none.every((w) => w === 1));
+
+  // 2. Y only -> total weight per band is equalized regardless of detection count (20 vs 4)
+  const yOnly = computeCalibrationPointWeights(rows, { weightX: false, weightY: true });
+  const meanY = yOnly.reduce((a, b) => a + b, 0) / yOnly.length;
+  assert.ok(Math.abs(meanY - 1) < 1e-9);
+  const sumBand11000 = yOnly.slice(0, 20).reduce((a, b) => a + b, 0);
+  const sumBand15000 = yOnly.slice(rows.length - 4).reduce((a, b) => a + b, 0);
+  assert.ok(
+    Math.abs(sumBand11000 - sumBand15000) < 1e-9,
+    `Expected equal total Y-weight for 20-count band (${sumBand11000}) and 4-count band (${sumBand15000})`,
+  );
+
+  // 3. X only -> sparse high-end line receives higher per-point weight than dense low-end cluster
+  const xOnly = computeCalibrationPointWeights(rows, { weightX: true, weightY: false });
+  const meanX = xOnly.reduce((a, b) => a + b, 0) / xOnly.length;
+  assert.ok(Math.abs(meanX - 1) < 1e-9);
+  const densePointW = xOnly[20]; // 11040 (4 counts, dense cluster)
+  const sparsePointW = xOnly[rows.length - 1]; // 15000 (4 counts, sparse end)
+  assert.ok(
+    sparsePointW > densePointW * 2,
+    `Expected sparse-end weight (${sparsePointW}) > 2x dense-cluster weight (${densePointW})`,
+  );
+
+  // 4. Both X + Y -> combines band-count balancing AND X-density balancing
+  const both = computeCalibrationPointWeights(rows, { weightX: true, weightY: true });
+  const meanBoth = both.reduce((a, b) => a + b, 0) / both.length;
+  assert.ok(Math.abs(meanBoth - 1) < 1e-9);
+  const sum11000Both = both.slice(0, 20).reduce((a, b) => a + b, 0);
+  const sum11040Both = both.slice(20, 24).reduce((a, b) => a + b, 0);
+  const sum15000Both = both.slice(rows.length - 4).reduce((a, b) => a + b, 0);
+  // Within the same dense cluster, 20-count band and 4-count band have near-identical total weight
+  assert.ok(Math.abs(sum11000Both - sum11040Both) / sum11040Both < 0.05);
+  // Sparse end has significantly higher total band weight than any single band in the dense cluster
+  assert.ok(sum15000Both > sum11040Both * 2);
+
+  // Label formatting helper
+  assert.equal(formatCalibrationWeightingAxesLabel({ weightX: true, weightY: true }), 'X + Y');
+  assert.equal(formatCalibrationWeightingAxesLabel({ weightX: false, weightY: true }), 'Y');
+  assert.equal(formatCalibrationWeightingAxesLabel({ weightX: true, weightY: false }), 'X');
+  assert.equal(formatCalibrationWeightingAxesLabel({ weightX: false, weightY: false }), 'None');
+});
+
+test('Weighted calibration model supports Y-only, X-only, and X+Y modes independently on real 660nm calibration data', () => {
+  const lns660 = parseCalibrationLines(fs.readFileSync(LNS_660_PATH, 'utf8'), 'Virsa_660_1500.lns');
+  const wdf660Buf = fs.readFileSync(GRATING_CAL_660_WDF_PATH);
+  const wdf660 = parseWdf(
+    wdf660Buf.buffer.slice(wdf660Buf.byteOffset, wdf660Buf.byteOffset + wdf660Buf.byteLength),
+  );
+
+  const fitY = buildCalInfoFromWdfScansAndLines(wdf660, lns660, {
+    wdfFileName: '660nm_1500_GratingCalData.wdf',
+    weighting: 'weighted',
+    weightingAxes: { weightX: false, weightY: true },
+  });
+  const fitX = buildCalInfoFromWdfScansAndLines(wdf660, lns660, {
+    wdfFileName: '660nm_1500_GratingCalData.wdf',
+    weighting: 'weighted',
+    weightingAxes: { weightX: true, weightY: false },
+  });
+  const fitXY = buildCalInfoFromWdfScansAndLines(wdf660, lns660, {
+    wdfFileName: '660nm_1500_GratingCalData.wdf',
+    weighting: 'weighted',
+    weightingAxes: { weightX: true, weightY: true },
+  });
+
+  for (const [label, res] of [
+    ['Y-only', fitY],
+    ['X-only', fitX],
+    ['X+Y', fitXY],
+  ] as const) {
+    assert.equal(res.method, 'scansWeighted');
+    assert.ok(
+      res.calInfo.rmsDeviation !== null && res.calInfo.rmsDeviation < 0.25,
+      `Expected ${label} RMS < 0.25 cm^-1, got ${res.calInfo.rmsDeviation}`,
+    );
+    assert.ok(
+      res.calInfo.weightedRmsDeviation !== null &&
+        res.calInfo.weightedRmsDeviation !== undefined &&
+        res.calInfo.weightedRmsDeviation < 0.25,
+      `Expected ${label} weighted RMS < 0.25 cm^-1, got ${res.calInfo.weightedRmsDeviation}`,
+    );
+  }
+
+  assert.deepEqual(fitY.calInfo.weightingAxes, { weightX: false, weightY: true });
+  assert.deepEqual(fitX.calInfo.weightingAxes, { weightX: true, weightY: false });
+  assert.deepEqual(fitXY.calInfo.weightingAxes, { weightX: true, weightY: true });
+  assert.match(fitY.calInfo.sourceDetail ?? '', /Weighted fit \(Y\)/);
+  assert.match(fitX.calInfo.sourceDetail ?? '', /Weighted fit \(X\)/);
+  assert.match(fitXY.calInfo.sourceDetail ?? '', /Weighted fit \(Y \+ X\)/);
+
+  // X-only, Y-only, and X+Y should yield distinct fitted optical parameters
+  const diffXYvsY =
+    Math.abs(fitXY.calInfo.focalLengthMm - fitY.calInfo.focalLengthMm) +
+    Math.abs(fitXY.calInfo.includedAngleDeg - fitY.calInfo.includedAngleDeg) +
+    Math.abs(fitXY.calInfo.zeroOffsetDeg - fitY.calInfo.zeroOffsetDeg);
+  const diffXYvsX =
+    Math.abs(fitXY.calInfo.focalLengthMm - fitX.calInfo.focalLengthMm) +
+    Math.abs(fitXY.calInfo.includedAngleDeg - fitX.calInfo.includedAngleDeg) +
+    Math.abs(fitXY.calInfo.zeroOffsetDeg - fitX.calInfo.zeroOffsetDeg);
+  assert.ok(diffXYvsY > 1e-6, `Expected X+Y to differ from Y-only, diff=${diffXYvsY}`);
+  assert.ok(diffXYvsX > 1e-6, `Expected X+Y to differ from X-only, diff=${diffXYvsX}`);
+
+  // Outlier refit preserves the active weightingAxes
+  const refitXOnly = refitGratingCalInfoWithoutOutliers(fitX.calInfo, new Set([0, 1, 2]));
+  assert.deepEqual(refitXOnly.calInfo.weightingAxes, { weightX: true, weightY: false });
+  assert.match(refitXOnly.calInfo.sourceDetail ?? '', /Weighted \(X\)/);
+});
+
 
