@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertCircle, FolderOpen, Loader2, Upload, X } from 'lucide-react';
 import { BlockMapView } from './components/BlockMapView';
+import { CalLinesEditorView } from './components/CalLinesEditorView';
 import { GenericFileView } from './components/GenericFileView';
 import { ImageView } from './components/ImageView';
 import { InstrumentView } from './components/InstrumentView';
@@ -29,16 +30,16 @@ import {
   buildLoadedTextFile,
   buildLoadedUnparsedFile,
   decodeGenericTextBytes,
-  extractHttpUrls,
   isViewableTextFileName,
-  normalizeTextLines,
 } from './lib/genericFiles';
-import { detectSupportedImage, parseImageHeader } from './lib/imageFiles';
+import { detectSupportedImage, getImageTypeFromFileName, parseImageHeader } from './lib/imageFiles';
 import { findMostRecentRrgIds, parseRrgBackupMeta } from './lib/registryBackup';
 import {
   buildCalInfoFromWdf,
   decodeCalInfoTextBytes,
+  filterActiveCalibrationLines,
   formatGratingCalInfoText,
+  getCalibrationLineKey,
   hasCalibrationLinesSignature,
   hasGratingCalInfoSignature,
   isCalibrationLinesText,
@@ -306,6 +307,11 @@ export default function App() {
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [isLoadingSamples, setIsLoadingSamples] = useState(!IS_PWA_BUILD);
+  const [defaultSystemProgress, setDefaultSystemProgress] = useState<{
+    completed: number;
+    total: number;
+    phase: 'downloading' | 'parsing';
+  } | null>(null);
   const [ingestionProgress, setIngestionProgress] = useState<IngestionProgress | null>(null);
   const [isDraggingFile, setIsDraggingFile] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -313,6 +319,7 @@ export default function App() {
   const calInfoFileInputRef = useRef<HTMLInputElement | null>(null);
   const calLinesFileInputRef = useRef<HTMLInputElement | null>(null);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
+  const defaultSystemAbortRef = useRef<AbortController | null>(null);
   const nextColorIndexRef = useRef<number>(0);
   const autoBuildAttemptedKeysRef = useRef<Set<string>>(new Set());
   const dismissedBuiltWdfIdsRef = useRef<Set<string>>(new Set());
@@ -334,6 +341,13 @@ export default function App() {
     return color;
   }, []);
 
+  const handleSkipDefaultSystem = useCallback(() => {
+    defaultSystemAbortRef.current?.abort();
+    defaultSystemAbortRef.current = null;
+    setDefaultSystemProgress(null);
+    setIsLoadingSamples(false);
+  }, []);
+
   // Load default System/ folder only in AI Studio mode (excluded in GitHub PWA builds)
   useEffect(() => {
     if (IS_PWA_BUILD || DEFAULT_SYSTEM_FILES.length === 0) {
@@ -342,6 +356,43 @@ export default function App() {
     }
 
     let cancelled = false;
+    const masterAbort = new AbortController();
+    defaultSystemAbortRef.current = masterAbort;
+
+    const fetchBytesWithTimeout = async (
+      url: string,
+      fileName: string,
+      timeoutMs = 12000,
+    ): Promise<Uint8Array | null> => {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (cancelled || masterAbort.signal.aborted) return null;
+        const reqAbort = new AbortController();
+        const onMasterAbort = () => reqAbort.abort();
+        masterAbort.signal.addEventListener('abort', onMasterAbort, { once: true });
+        const timer = window.setTimeout(() => reqAbort.abort(), timeoutMs);
+        try {
+          const res = await fetch(url, { signal: reqAbort.signal });
+          if (!res.ok) return null;
+          const contentType = (res.headers.get('content-type') ?? '').toLowerCase();
+          if (contentType.includes('text/html') && !/\.html?$/i.test(fileName)) {
+            return null;
+          }
+          const buf = await res.arrayBuffer();
+          return new Uint8Array(buf);
+        } catch (err) {
+          if (cancelled || masterAbort.signal.aborted) return null;
+          if (attempt === 1) {
+            console.error(`Failed to fetch default system file ${fileName}:`, err);
+            return null;
+          }
+        } finally {
+          window.clearTimeout(timer);
+          masterAbort.signal.removeEventListener('abort', onMasterAbort);
+        }
+      }
+      return null;
+    };
+
     async function loadDefaultSystem() {
       const loadedSamples: LoadedSample[] = [];
       const loadedRegs: LoadedRegistryFile[] = [];
@@ -350,235 +401,293 @@ export default function App() {
       const loadedImages: LoadedImageFile[] = [];
       const loadedGenericFiles: LoadedGenericFile[] = [];
       const createdUrls: string[] = [];
-      const utf8Decoder = new TextDecoder('utf-8');
 
-      const shouldFetchOnStartup = (fileName: string): boolean =>
-        /\.(wdf|reg|rrg|lns|bmp|jpe?g|png)$/i.test(fileName) || isViewableTextFileName(fileName);
+      try {
+        const utf8Decoder = new TextDecoder('utf-8');
 
-      // Fetch parseable & text files in parallel batches; unparsed binaries (e.g. .xlsm)
-      // are listed immediately without downloading megabytes at startup.
-      const fetchedBytes: Array<Uint8Array | null> = new Array(DEFAULT_SYSTEM_FILES.length).fill(null);
-      const fetchIndices: number[] = [];
-      for (let i = 0; i < DEFAULT_SYSTEM_FILES.length; i++) {
-        if (shouldFetchOnStartup(DEFAULT_SYSTEM_FILES[i].fileName)) {
-          fetchIndices.push(i);
-        }
-      }
+        // Images are registered directly via entry.url and loaded lazily when viewed;
+        // unparsed binaries (e.g. .xlsm) are listed without downloading at startup.
+        const shouldFetchOnStartup = (fileName: string): boolean =>
+          /\.(wdf|reg|rrg|lns)$/i.test(fileName) || isViewableTextFileName(fileName);
 
-      const CONCURRENCY = 6;
-      let cursor = 0;
-
-      async function worker() {
-        while (!cancelled) {
-          const listPos = cursor;
-          cursor += 1;
-          if (listPos >= fetchIndices.length) break;
-          const idx = fetchIndices[listPos];
-          const entry = DEFAULT_SYSTEM_FILES[idx];
-          try {
-            const res = await fetch(entry.url);
-            if (!res.ok) continue;
-            const buf = await res.arrayBuffer();
-            fetchedBytes[idx] = new Uint8Array(buf);
-          } catch (err) {
-            console.error(`Failed to fetch default system file ${entry.relativePath}:`, err);
+        const fetchedBytes: Array<Uint8Array | null> = new Array(DEFAULT_SYSTEM_FILES.length).fill(null);
+        const fetchIndices: number[] = [];
+        for (let i = 0; i < DEFAULT_SYSTEM_FILES.length; i++) {
+          if (shouldFetchOnStartup(DEFAULT_SYSTEM_FILES[i].fileName)) {
+            fetchIndices.push(i);
           }
         }
-      }
 
-      await Promise.all(
-        Array.from({ length: Math.min(CONCURRENCY, fetchIndices.length) }, () => worker()),
-      );
-      if (cancelled) return;
+        if (!cancelled) {
+          setDefaultSystemProgress({
+            completed: 0,
+            total: fetchIndices.length,
+            phase: 'downloading',
+          });
+        }
 
-      for (let i = 0; i < DEFAULT_SYSTEM_FILES.length; i++) {
-        const entry = DEFAULT_SYSTEM_FILES[i];
-        const bytes = fetchedBytes[i];
+        const CONCURRENCY = 6;
+        let cursor = 0;
+        let completedFetches = 0;
 
-        if (!bytes) {
-          if (!shouldFetchOnStartup(entry.fileName)) {
-            loadedGenericFiles.push(
-              buildLoadedUnparsedFile({
-                id: `sys-other-${i}`,
+        async function worker() {
+          while (!cancelled && !masterAbort.signal.aborted) {
+            const listPos = cursor;
+            cursor += 1;
+            if (listPos >= fetchIndices.length) break;
+            const idx = fetchIndices[listPos];
+            const entry = DEFAULT_SYSTEM_FILES[idx];
+            const data = await fetchBytesWithTimeout(entry.url, entry.fileName);
+            fetchedBytes[idx] = data;
+            completedFetches += 1;
+            if (!cancelled && !masterAbort.signal.aborted) {
+              setDefaultSystemProgress({
+                completed: completedFetches,
+                total: fetchIndices.length,
+                phase: 'downloading',
+              });
+            }
+          }
+        }
+
+        await Promise.all(
+          Array.from({ length: Math.min(CONCURRENCY, fetchIndices.length) }, () => worker()),
+        );
+        if (cancelled || masterAbort.signal.aborted) return;
+
+        setDefaultSystemProgress({
+          completed: 0,
+          total: DEFAULT_SYSTEM_FILES.length,
+          phase: 'parsing',
+        });
+
+        let lastYieldAt = performance.now();
+
+        for (let i = 0; i < DEFAULT_SYSTEM_FILES.length; i++) {
+          if (cancelled || masterAbort.signal.aborted) break;
+          const entry = DEFAULT_SYSTEM_FILES[i];
+          const bytes = fetchedBytes[i];
+
+          if (!bytes) {
+            const lazyImageType = getImageTypeFromFileName(entry.fileName);
+            if (lazyImageType) {
+              loadedImages.push({
+                id: `sys-img-${i}`,
                 fileName: entry.fileName,
                 folderName: entry.folderName || null,
                 sourceLabel: entry.relativePath,
+                format: lazyImageType.format,
+                mimeType: lazyImageType.mimeType,
                 byteLength: entry.byteLength,
-                downloadUrl: entry.url,
-              }),
-            );
+                width: null,
+                height: null,
+                bitDepth: null,
+                objectUrl: entry.url,
+              });
+            } else if (!shouldFetchOnStartup(entry.fileName)) {
+              loadedGenericFiles.push(
+                buildLoadedUnparsedFile({
+                  id: `sys-other-${i}`,
+                  fileName: entry.fileName,
+                  folderName: entry.folderName || null,
+                  sourceLabel: entry.relativePath,
+                  byteLength: entry.byteLength,
+                  downloadUrl: entry.url,
+                }),
+              );
+            }
+            continue;
           }
-          continue;
-        }
 
-        try {
-          const isWdf = hasWdf1Magic(bytes);
-          const isReg = !isWdf && (isRegistryFileName(entry.fileName) || hasRegistryHeaderSignature(bytes));
-          let isCalInfo = !isWdf && !isReg && hasGratingCalInfoSignature(bytes, entry.fileName);
-          if (!isWdf && !isReg && !isCalInfo && /\.txt$/i.test(entry.fileName)) {
-            const previewText = decodeCalInfoTextBytes(
-              bytes.subarray(0, Math.min(bytes.byteLength, 4096)),
-            );
-            isCalInfo = isGratingCalInfoText(previewText, entry.fileName);
-          }
-          let isCalLines = !isWdf && !isReg && !isCalInfo && hasCalibrationLinesSignature(bytes, entry.fileName);
-          if (!isWdf && !isReg && !isCalInfo && !isCalLines && /\.(lns|txt)$/i.test(entry.fileName)) {
-            isCalLines = isCalibrationLinesText(utf8Decoder.decode(bytes), entry.fileName);
-          }
-          const imageInfo =
-            !isWdf && !isReg && !isCalInfo && !isCalLines
-              ? parseImageHeader(bytes, entry.fileName)
-              : null;
+          try {
+            const isWdf = hasWdf1Magic(bytes);
+            const isReg = !isWdf && (isRegistryFileName(entry.fileName) || hasRegistryHeaderSignature(bytes));
+            let isCalInfo = !isWdf && !isReg && hasGratingCalInfoSignature(bytes, entry.fileName);
+            if (!isWdf && !isReg && !isCalInfo && /\.txt$/i.test(entry.fileName)) {
+              const previewText = decodeCalInfoTextBytes(
+                bytes.subarray(0, Math.min(bytes.byteLength, 4096)),
+              );
+              isCalInfo = isGratingCalInfoText(previewText, entry.fileName);
+            }
+            let isCalLines = !isWdf && !isReg && !isCalInfo && hasCalibrationLinesSignature(bytes, entry.fileName);
+            if (!isWdf && !isReg && !isCalInfo && !isCalLines && /\.(lns|txt)$/i.test(entry.fileName)) {
+              isCalLines = isCalibrationLinesText(utf8Decoder.decode(bytes), entry.fileName);
+            }
+            const imageInfo =
+              !isWdf && !isReg && !isCalInfo && !isCalLines
+                ? parseImageHeader(bytes, entry.fileName)
+                : null;
 
-          if (isWdf) {
-            const wdf = parseWdf(bytes);
-            loadedSamples.push({
-              id: `sys-wdf-${i}`,
-              fileName: entry.fileName,
-              folderName: entry.folderName || null,
-              sourceLabel: entry.relativePath,
-              bytes,
-              wdf,
-              visible: false,
-              color: TRACE_COLOR_PALETTE[loadedSamples.length % TRACE_COLOR_PALETTE.length],
-            });
-          } else if (isReg) {
-            const { parsed, summary } = parseRegistryBytes(bytes, entry.fileName);
-            const rrgMeta = parseRrgBackupMeta(entry.fileName);
-            const demoLastModified = rrgMeta
-              ? new Date(
-                  Number(rrgMeta.dateFormatted.slice(0, 4)),
-                  Number(rrgMeta.dateFormatted.slice(5, 7)) - 1,
-                  Number(rrgMeta.dateFormatted.slice(8, 10)),
-                ).getTime()
-              : entry.lastModified;
-            loadedRegs.push({
-              id: `sys-reg-${i}`,
-              fileName: entry.fileName,
-              folderName: entry.folderName || null,
-              sourceLabel: entry.relativePath,
-              bytes,
-              parsed,
-              summary,
-              lastModified: demoLastModified,
-              lastModifiedHasTime: !rrgMeta && Number.isFinite(entry.lastModified) && entry.lastModified > 0,
-            });
-          } else if (isCalInfo) {
-            const calInfo = parseGratingCalInfo(decodeCalInfoTextBytes(bytes), entry.fileName);
-            loadedCalInfos.push({
-              id: `sys-cal-${i}`,
-              fileName: entry.fileName,
-              folderName: entry.folderName || null,
-              sourceLabel: entry.relativePath,
-              calInfo,
-            });
-          } else if (isCalLines) {
-            const rawText = decodeGenericTextBytes(bytes);
-            const linesFile = parseCalibrationLines(rawText, entry.fileName);
-            loadedCalLines.push({
-              id: `sys-lns-${i}`,
-              fileName: entry.fileName,
-              folderName: entry.folderName || null,
-              sourceLabel: entry.relativePath,
-              linesFile,
-              rawText,
-              byteLength: entry.byteLength || bytes.byteLength,
-            });
-          } else if (imageInfo) {
-            const blob = new Blob([bytes.slice()], { type: imageInfo.mimeType });
-            const objectUrl = URL.createObjectURL(blob);
-            createdUrls.push(objectUrl);
-            loadedImages.push({
-              id: `sys-img-${i}`,
-              fileName: entry.fileName,
-              folderName: entry.folderName || null,
-              sourceLabel: entry.relativePath,
-              format: imageInfo.format,
-              mimeType: imageInfo.mimeType,
-              byteLength: bytes.byteLength,
-              width: imageInfo.width,
-              height: imageInfo.height,
-              bitDepth: imageInfo.bitDepth,
-              objectUrl,
-            });
-          } else if (isViewableTextFileName(entry.fileName)) {
-            loadedGenericFiles.push(
-              buildLoadedTextFile({
-                id: `sys-txt-${i}`,
+            if (isWdf) {
+              const wdf = parseWdf(bytes);
+              loadedSamples.push({
+                id: `sys-wdf-${i}`,
                 fileName: entry.fileName,
                 folderName: entry.folderName || null,
                 sourceLabel: entry.relativePath,
                 bytes,
-                totalByteLength: entry.byteLength || bytes.byteLength,
-                downloadUrl: entry.url,
-              }),
-            );
-          } else {
-            loadedGenericFiles.push(
-              buildLoadedUnparsedFile({
-                id: `sys-other-${i}`,
+                wdf,
+                visible: false,
+                color: TRACE_COLOR_PALETTE[loadedSamples.length % TRACE_COLOR_PALETTE.length],
+              });
+            } else if (isReg) {
+              const { parsed, summary } = parseRegistryBytes(bytes, entry.fileName);
+              const rrgMeta = parseRrgBackupMeta(entry.fileName);
+              const demoLastModified = rrgMeta
+                ? new Date(
+                    Number(rrgMeta.dateFormatted.slice(0, 4)),
+                    Number(rrgMeta.dateFormatted.slice(5, 7)) - 1,
+                    Number(rrgMeta.dateFormatted.slice(8, 10)),
+                  ).getTime()
+                : entry.lastModified;
+              loadedRegs.push({
+                id: `sys-reg-${i}`,
                 fileName: entry.fileName,
                 folderName: entry.folderName || null,
                 sourceLabel: entry.relativePath,
+                bytes,
+                parsed,
+                summary,
+                lastModified: demoLastModified,
+                lastModifiedHasTime: !rrgMeta && Number.isFinite(entry.lastModified) && entry.lastModified > 0,
+              });
+            } else if (isCalInfo) {
+              const calInfo = parseGratingCalInfo(decodeCalInfoTextBytes(bytes), entry.fileName);
+              loadedCalInfos.push({
+                id: `sys-cal-${i}`,
+                fileName: entry.fileName,
+                folderName: entry.folderName || null,
+                sourceLabel: entry.relativePath,
+                calInfo,
+              });
+            } else if (isCalLines) {
+              const rawText = decodeGenericTextBytes(bytes);
+              const linesFile = parseCalibrationLines(rawText, entry.fileName);
+              loadedCalLines.push({
+                id: `sys-lns-${i}`,
+                fileName: entry.fileName,
+                folderName: entry.folderName || null,
+                sourceLabel: entry.relativePath,
+                linesFile,
+                rawText,
                 byteLength: entry.byteLength || bytes.byteLength,
-                downloadUrl: entry.url,
-              }),
-            );
+              });
+            } else if (imageInfo) {
+              const blob = new Blob([bytes.slice()], { type: imageInfo.mimeType });
+              const objectUrl = URL.createObjectURL(blob);
+              createdUrls.push(objectUrl);
+              loadedImages.push({
+                id: `sys-img-${i}`,
+                fileName: entry.fileName,
+                folderName: entry.folderName || null,
+                sourceLabel: entry.relativePath,
+                format: imageInfo.format,
+                mimeType: imageInfo.mimeType,
+                byteLength: bytes.byteLength,
+                width: imageInfo.width,
+                height: imageInfo.height,
+                bitDepth: imageInfo.bitDepth,
+                objectUrl,
+              });
+            } else if (isViewableTextFileName(entry.fileName)) {
+              loadedGenericFiles.push(
+                buildLoadedTextFile({
+                  id: `sys-txt-${i}`,
+                  fileName: entry.fileName,
+                  folderName: entry.folderName || null,
+                  sourceLabel: entry.relativePath,
+                  bytes,
+                  totalByteLength: entry.byteLength || bytes.byteLength,
+                  downloadUrl: entry.url,
+                }),
+              );
+            } else {
+              loadedGenericFiles.push(
+                buildLoadedUnparsedFile({
+                  id: `sys-other-${i}`,
+                  fileName: entry.fileName,
+                  folderName: entry.folderName || null,
+                  sourceLabel: entry.relativePath,
+                  byteLength: entry.byteLength || bytes.byteLength,
+                  downloadUrl: entry.url,
+                }),
+              );
+            }
+          } catch (err) {
+            console.error(`Failed to parse default system file ${entry.relativePath}:`, err);
           }
-        } catch (err) {
-          console.error(`Failed to parse default system file ${entry.relativePath}:`, err);
+
+          if (performance.now() - lastYieldAt > 40) {
+            setDefaultSystemProgress({
+              completed: i + 1,
+              total: DEFAULT_SYSTEM_FILES.length,
+              phase: 'parsing',
+            });
+            await new Promise((resolve) => window.setTimeout(resolve, 0));
+            lastYieldAt = performance.now();
+          }
+        }
+
+        if (cancelled || masterAbort.signal.aborted) {
+          for (const url of createdUrls) URL.revokeObjectURL(url);
+          return;
+        }
+
+        for (const url of createdUrls) {
+          activeImageUrlsRef.current.add(url);
+        }
+
+        // Show a clean representative initial spectrum (preferring 520 cm-1 Si scan if available)
+        if (loadedSamples.length > 0) {
+          const preferredIdx = loadedSamples.findIndex((s) => /520\s*cm-1/i.test(s.fileName));
+          const activeIdx = preferredIdx >= 0 ? preferredIdx : 0;
+          loadedSamples[activeIdx] = { ...loadedSamples[activeIdx], visible: true };
+          setSelectedId(loadedSamples[activeIdx].id);
+        }
+
+        if (loadedRegs.length > 0) {
+          const mostRecentMap = findMostRecentRrgIds(loadedRegs);
+          const preferredSysReg =
+            loadedRegs.find((r) => mostRecentMap.get(r.id)?.kind === 'sys') ??
+            loadedRegs.find((r) => /_sys\.(rrg|reg)$/i.test(r.fileName)) ??
+            loadedRegs[0];
+          setSelectedRegistryId(preferredSysReg.id);
+        }
+
+        if (loadedCalInfos.length > 0) {
+          setSelectedCalInfoId(loadedCalInfos[0].id);
+        }
+        if (loadedImages.length > 0) {
+          setSelectedImageId(loadedImages[0].id);
+        }
+        if (loadedGenericFiles.length > 0) {
+          setSelectedGenericFileId(loadedGenericFiles[0].id);
+        }
+
+        nextColorIndexRef.current = loadedSamples.length;
+        setSamples(loadedSamples);
+        setRegistryFiles(loadedRegs);
+        setCalInfoFiles(loadedCalInfos);
+        setCalLinesFiles(loadedCalLines);
+        setImageFiles(loadedImages);
+        setGenericFiles(loadedGenericFiles);
+      } catch (err) {
+        console.error('Unexpected error while loading default Renishaw demo system:', err);
+      } finally {
+        if (defaultSystemAbortRef.current === masterAbort) {
+          defaultSystemAbortRef.current = null;
+        }
+        if (!cancelled) {
+          setDefaultSystemProgress(null);
+          setIsLoadingSamples(false);
         }
       }
-
-      if (cancelled) {
-        for (const url of createdUrls) URL.revokeObjectURL(url);
-        return;
-      }
-
-      for (const url of createdUrls) {
-        activeImageUrlsRef.current.add(url);
-      }
-
-      // Show a clean representative initial spectrum (preferring 520 cm-1 Si scan if available)
-      if (loadedSamples.length > 0) {
-        const preferredIdx = loadedSamples.findIndex((s) => /520\s*cm-1/i.test(s.fileName));
-        const activeIdx = preferredIdx >= 0 ? preferredIdx : 0;
-        loadedSamples[activeIdx] = { ...loadedSamples[activeIdx], visible: true };
-        setSelectedId(loadedSamples[activeIdx].id);
-      }
-
-      if (loadedRegs.length > 0) {
-        const mostRecentMap = findMostRecentRrgIds(loadedRegs);
-        const preferredSysReg =
-          loadedRegs.find((r) => mostRecentMap.get(r.id)?.kind === 'sys') ??
-          loadedRegs.find((r) => /_sys\.(rrg|reg)$/i.test(r.fileName)) ??
-          loadedRegs[0];
-        setSelectedRegistryId(preferredSysReg.id);
-      }
-
-      if (loadedCalInfos.length > 0) {
-        setSelectedCalInfoId(loadedCalInfos[0].id);
-      }
-      if (loadedImages.length > 0) {
-        setSelectedImageId(loadedImages[0].id);
-      }
-      if (loadedGenericFiles.length > 0) {
-        setSelectedGenericFileId(loadedGenericFiles[0].id);
-      }
-
-      nextColorIndexRef.current = loadedSamples.length;
-      setSamples(loadedSamples);
-      setRegistryFiles(loadedRegs);
-      setCalInfoFiles(loadedCalInfos);
-      setCalLinesFiles(loadedCalLines);
-      setImageFiles(loadedImages);
-      setGenericFiles(loadedGenericFiles);
-      setIsLoadingSamples(false);
     }
 
     void loadDefaultSystem();
     return () => {
       cancelled = true;
+      masterAbort.abort();
     };
   }, []);
 
@@ -1076,6 +1185,24 @@ export default function App() {
   const activeGenericFile =
     genericFiles.find((gf) => gf.id === selectedGenericFileId) ?? genericFiles[0] ?? null;
 
+  const effectiveCalLinesFiles = useMemo<LoadedCalibrationLinesFile[]>(
+    () =>
+      calLinesFiles.map((lns) => {
+        const disabledLineKeys = lns.disabledLineKeys ?? [];
+        const totalLineCount = lns.linesFile.lines.length;
+        if (disabledLineKeys.length === 0) {
+          return { ...lns, disabledLineKeys: undefined, totalLineCount };
+        }
+        return {
+          ...lns,
+          linesFile: filterActiveCalibrationLines(lns.linesFile, disabledLineKeys),
+          disabledLineKeys,
+          totalLineCount,
+        };
+      }),
+    [calLinesFiles],
+  );
+
   // Automatically synthesize CalInfo when a GratingCalData WDF is loaded without a matching uploaded CalInfo.txt
   useEffect(() => {
     const uploadedCals = calInfoFiles.filter((c) => !c.isBuilt);
@@ -1156,12 +1283,21 @@ export default function App() {
       if (existingBuilt) continue;
 
       const matchedLnsId =
-        calLinesFiles.length > 0
-          ? matchLinesFileToWdf(sample.wdf, sample.fileName, sample.folderName, null, calLinesFiles)
+        effectiveCalLinesFiles.length > 0
+          ? matchLinesFileToWdf(
+              sample.wdf,
+              sample.fileName,
+              sample.folderName,
+              null,
+              effectiveCalLinesFiles,
+            )
           : null;
-      const matchedLns = calLinesFiles.find((l) => l.id === matchedLnsId) ?? null;
+      const matchedLns = effectiveCalLinesFiles.find((l) => l.id === matchedLnsId) ?? null;
 
-      const attemptKey = `${sample.id}:${matchedLns?.id ?? 'none'}`;
+      const disabledKeyPart = matchedLns?.disabledLineKeys
+        ? matchedLns.disabledLineKeys.slice().sort().join(',')
+        : '';
+      const attemptKey = `${sample.id}:${matchedLns?.id ?? 'none'}:${disabledKeyPart}`;
       if (autoBuildAttemptedKeysRef.current.has(attemptKey)) continue;
       autoBuildAttemptedKeysRef.current.add(attemptKey);
 
@@ -1200,7 +1336,7 @@ export default function App() {
         return [...filtered, ...uniqueNew];
       });
     }
-  }, [samples, calLinesFiles, calInfoFiles, activeRegistryFile]);
+  }, [samples, effectiveCalLinesFiles, calInfoFiles, activeRegistryFile]);
 
   const handleBuildCalInfoForSample = useCallback(
     (
@@ -1211,7 +1347,7 @@ export default function App() {
       const sample = samples.find((s) => s.id === sampleId);
       if (!sample) return null;
       const linesEntry = linesFileId
-        ? calLinesFiles.find((l) => l.id === linesFileId) ?? null
+        ? effectiveCalLinesFiles.find((l) => l.id === linesFileId) ?? null
         : null;
 
       try {
@@ -1266,7 +1402,7 @@ export default function App() {
         return null;
       }
     },
-    [samples, calLinesFiles, activeRegistryFile],
+    [samples, effectiveCalLinesFiles, activeRegistryFile],
   );
 
   const handleDownloadCalInfo = useCallback((calFile: LoadedCalInfoFile) => {
@@ -1342,6 +1478,43 @@ export default function App() {
     setIsFullscreen(false);
     setErrorMessage(null);
   };
+
+  const handleToggleCalLineKey = useCallback((fileId: string, lineKey: string) => {
+    setCalLinesFiles((prev) =>
+      prev.map((lns) => {
+        if (lns.id !== fileId) return lns;
+        const curr = new Set(lns.disabledLineKeys ?? []);
+        if (curr.has(lineKey)) {
+          curr.delete(lineKey);
+        } else {
+          curr.add(lineKey);
+        }
+        const nextDisabled = Array.from(curr);
+        return {
+          ...lns,
+          disabledLineKeys: nextDisabled.length > 0 ? nextDisabled : undefined,
+        };
+      }),
+    );
+  }, []);
+
+  const handleSetAllCalLineKeysDisabled = useCallback((fileId: string, disabled: boolean) => {
+    setCalLinesFiles((prev) =>
+      prev.map((lns) => {
+        if (lns.id !== fileId) return lns;
+        if (!disabled) {
+          return { ...lns, disabledLineKeys: undefined };
+        }
+        const allKeys = Array.from(
+          new Set(lns.linesFile.lines.map((entry) => getCalibrationLineKey(entry.wavenumberCm1))),
+        );
+        return {
+          ...lns,
+          disabledLineKeys: allKeys.length > 0 ? allKeys : undefined,
+        };
+      }),
+    );
+  }, []);
 
   const handleSelectImageFile = (id: string) => {
     setSelectedImageId(id);
@@ -1452,7 +1625,9 @@ export default function App() {
     setImageFiles((prev) => {
       const target = prev.find((img) => img.id === id);
       if (target) {
-        URL.revokeObjectURL(target.objectUrl);
+        if (target.objectUrl.startsWith('blob:')) {
+          URL.revokeObjectURL(target.objectUrl);
+        }
         activeImageUrlsRef.current.delete(target.objectUrl);
       }
       const remaining = prev.filter((img) => img.id !== id);
@@ -1534,7 +1709,9 @@ export default function App() {
     setImageFiles((prev) => {
       const removed = prev.filter((img) => isFolderOrDescendant(img.folderName, folderPath));
       for (const img of removed) {
-        URL.revokeObjectURL(img.objectUrl);
+        if (img.objectUrl.startsWith('blob:')) {
+          URL.revokeObjectURL(img.objectUrl);
+        }
         activeImageUrlsRef.current.delete(img.objectUrl);
       }
       const remaining = prev.filter((img) => !isFolderOrDescendant(img.folderName, folderPath));
@@ -1624,59 +1801,6 @@ export default function App() {
     Boolean(activeGenericFile) &&
     (explorerSelectionKind === 'generic' ||
       (!activeSample && !activeCalInfoFile && !activeImageFile && !activeCalLinesFile));
-
-  const activeCalLinesAsGenericFile: LoadedGenericFile | null = activeCalLinesFile
-    ? (() => {
-        const textContent =
-          activeCalLinesFile.rawText ??
-          activeCalLinesFile.linesFile.lines
-            .map((entry) =>
-              entry.expectedIntensity !== null
-                ? `${entry.wavenumberCm1}\t${entry.expectedIntensity}`
-                : String(entry.wavenumberCm1),
-            )
-            .join('\n');
-        const lines = normalizeTextLines(textContent);
-        return {
-          id: activeCalLinesFile.id,
-          fileName: activeCalLinesFile.fileName,
-          folderName: activeCalLinesFile.folderName,
-          sourceLabel: activeCalLinesFile.sourceLabel,
-          extension: 'LNS',
-          kind: 'text',
-          byteLength:
-            activeCalLinesFile.byteLength ?? new TextEncoder().encode(textContent).byteLength,
-          textContent,
-          lineCount: lines.length,
-          extractedUrls: extractHttpUrls(textContent),
-        };
-      })()
-    : null;
-
-  const calLinesAsGenericFiles: LoadedGenericFile[] = calLinesFiles.map((lns) => {
-    const textContent =
-      lns.rawText ??
-      lns.linesFile.lines
-        .map((entry) =>
-          entry.expectedIntensity !== null
-            ? `${entry.wavenumberCm1}\t${entry.expectedIntensity}`
-            : String(entry.wavenumberCm1),
-        )
-        .join('\n');
-    const lines = normalizeTextLines(textContent);
-    return {
-      id: lns.id,
-      fileName: lns.fileName,
-      folderName: lns.folderName,
-      sourceLabel: lns.sourceLabel,
-      extension: 'LNS',
-      kind: 'text',
-      byteLength: lns.byteLength ?? new TextEncoder().encode(textContent).byteLength,
-      textContent,
-      lineCount: lines.length,
-      extractedUrls: extractHttpUrls(textContent),
-    };
-  });
 
   const showChartFullscreen =
     isFullscreen && effectiveTab === 'spectrum' && (Boolean(activeSample) || showImageMain);
@@ -1908,8 +2032,42 @@ export default function App() {
           }`}
         >
           {isLoadingSamples ? (
-            <div className="p-8 text-sm text-slate-500 font-mono">
-              Loading default Renishaw demo system…
+            <div className="p-8 max-w-md space-y-3">
+              <div className="flex items-center gap-2 text-sm text-slate-700 font-medium">
+                <Loader2 className="w-4 h-4 animate-spin text-blue-600 shrink-0" aria-hidden="true" />
+                <span>
+                  {defaultSystemProgress?.phase === 'parsing'
+                    ? 'Parsing default Renishaw demo system…'
+                    : 'Loading default Renishaw demo system…'}
+                </span>
+              </div>
+              {defaultSystemProgress && defaultSystemProgress.total > 0 && (
+                <div className="space-y-1.5">
+                  <div className="h-1.5 w-full rounded-full bg-slate-200 overflow-hidden">
+                    <div
+                      className="h-full bg-blue-600 transition-all duration-150"
+                      style={{
+                        width: `${Math.min(
+                          100,
+                          Math.round((defaultSystemProgress.completed / defaultSystemProgress.total) * 100),
+                        )}%`,
+                      }}
+                    />
+                  </div>
+                  <div className="text-xs font-mono tabular-nums text-slate-500">
+                    {defaultSystemProgress.completed} / {defaultSystemProgress.total} files
+                  </div>
+                </div>
+              )}
+              <div>
+                <button
+                  type="button"
+                  onClick={handleSkipDefaultSystem}
+                  className="px-3 py-1.5 rounded border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-medium cursor-pointer transition-colors"
+                >
+                  Skip demo files
+                </button>
+              </div>
             </div>
           ) : effectiveTab === 'registry' ? (
             <RegistryView
@@ -1956,12 +2114,14 @@ export default function App() {
                 onToggleFullscreen={() => setIsFullscreen((prev) => !prev)}
               />
             </div>
-          ) : showCalLinesMain && activeCalLinesAsGenericFile ? (
+          ) : showCalLinesMain && activeCalLinesFile ? (
             <div className="flex-1 min-h-0 flex flex-col p-3">
-              <GenericFileView
-                file={activeCalLinesAsGenericFile}
-                allTextFiles={calLinesAsGenericFiles}
+              <CalLinesEditorView
+                file={activeCalLinesFile}
+                allCalLinesFiles={calLinesFiles}
                 onSelectFile={handleSelectCalLinesFile}
+                onToggleLineKey={handleToggleCalLineKey}
+                onSetAllLinesDisabled={handleSetAllCalLineKeysDisabled}
                 onBackToSpectrum={
                   activeSample
                     ? () => {
@@ -1996,7 +2156,7 @@ export default function App() {
               allCalInfoFiles={calInfoFiles}
               registryFiles={registryFiles}
               samples={samples}
-              calLinesFiles={calLinesFiles}
+              calLinesFiles={effectiveCalLinesFiles}
               onDownloadCalInfo={handleDownloadCalInfo}
               onBackToSpectrum={activeSample ? () => setExplorerSelectionKind('wdf') : undefined}
             />
@@ -2044,8 +2204,9 @@ export default function App() {
               onOpenCalInfoClick={() => calInfoFileInputRef.current?.click()}
               onBuildCalInfo={handleBuildCalInfoForSample}
               onDownloadCalInfo={handleDownloadCalInfo}
-              calLinesFiles={calLinesFiles}
+              calLinesFiles={effectiveCalLinesFiles}
               onOpenCalLinesClick={() => calLinesFileInputRef.current?.click()}
+              onSelectCalLinesFile={handleSelectCalLinesFile}
               targetUnit={targetUnit}
               onChangeTargetUnit={setTargetUnit}
               baselineEnabled={baselineEnabled}

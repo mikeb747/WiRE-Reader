@@ -190,7 +190,10 @@ export function StandaloneCalInfoView({
       weighting === 'weighted'
         ? `${weightedAxes.weightY ? 'Y' : ''}${weightedAxes.weightX ? 'X' : ''}` || 'none'
         : 'u';
-    const cacheKey = `${matchedWdfSample.id}:${matchedLinesFile.id}:${weighting}:${axesKey}`;
+    const disabledKeyPart = matchedLinesFile.disabledLineKeys
+      ? matchedLinesFile.disabledLineKeys.slice().sort().join(',')
+      : '';
+    const cacheKey = `${matchedWdfSample.id}:${matchedLinesFile.id}:${weighting}:${axesKey}:${disabledKeyPart}`;
     const cached = scansFitCacheRef.current.get(cacheKey);
     if (cached) return cached;
 

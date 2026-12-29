@@ -117,8 +117,37 @@ export default defineConfig(() => {
               res.end('Not found');
               return;
             }
+            let stat: fs.Stats;
+            try {
+              stat = fs.statSync(resolved);
+              if (!stat.isFile()) {
+                res.statusCode = 404;
+                res.end('Not found');
+                return;
+              }
+            } catch {
+              res.statusCode = 404;
+              res.end('Not found');
+              return;
+            }
             res.setHeader('Content-Type', getSystemMimeType(resolved));
-            fs.createReadStream(resolved).pipe(res);
+            res.setHeader('Content-Length', String(stat.size));
+            res.setHeader('Cache-Control', 'public, max-age=3600');
+            if (req.method === 'HEAD') {
+              res.end();
+              return;
+            }
+            const stream = fs.createReadStream(resolved);
+            stream.on('error', () => {
+              if (!res.headersSent) {
+                res.statusCode = 500;
+              }
+              res.end();
+            });
+            res.on('close', () => {
+              stream.destroy();
+            });
+            stream.pipe(res);
           });
         },
         closeBundle(error?: Error) {
@@ -175,12 +204,9 @@ export default defineConfig(() => {
           ],
         },
         workbox: {
-          globPatterns: isPwaProdBuild
-            ? ['**/*.{js,css,html,ico,png,svg,woff,woff2}']
-            : ['**/*.{js,css,html,ico,png,svg,woff,woff2,txt,wdf}'],
-          globIgnores: isPwaProdBuild
-            ? ['**/assets/aistudio/**', '**/__aistudio_system__/**']
-            : ['**/__aistudio_system__/**'],
+          globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
+          globIgnores: ['**/assets/aistudio/**', '**/__aistudio_system__/**'],
+          navigateFallbackDenylist: [/^\/__aistudio_system__\//],
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
           runtimeCaching: [
             {
@@ -214,8 +240,7 @@ export default defineConfig(() => {
           ],
         },
         devOptions: {
-          enabled: true,
-          type: 'module',
+          enabled: false,
         },
       }),
       // Strip bundled AI Studio demo files from dist/ during production GitHub PWA builds

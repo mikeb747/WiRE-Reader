@@ -1330,9 +1330,46 @@ export interface ProjectedCalibrationLine {
 }
 
 /**
+ * Return a stable lookup key for a calibration line entry based on its wavenumber (cm^-1).
+ */
+export function getCalibrationLineKey(wavenumberCm1: number): string {
+  return wavenumberCm1.toFixed(6);
+}
+
+/**
+ * Return a copy of `linesFile` with any disabled line keys excluded and min/max recomputed.
+ */
+export function filterActiveCalibrationLines(
+  linesFile: CalibrationLinesFile,
+  disabledKeys?: ReadonlySet<string> | readonly string[] | null,
+): CalibrationLinesFile {
+  if (!disabledKeys) return linesFile;
+  const disabledSet = disabledKeys instanceof Set ? disabledKeys : new Set(disabledKeys);
+  if (disabledSet.size === 0) return linesFile;
+
+  const activeLines = linesFile.lines.filter(
+    (entry) => !disabledSet.has(getCalibrationLineKey(entry.wavenumberCm1)),
+  );
+  if (activeLines.length === 0) {
+    return {
+      ...linesFile,
+      lines: [],
+      minWavenumberCm1: 0,
+      maxWavenumberCm1: 0,
+    };
+  }
+  return {
+    ...linesFile,
+    lines: activeLines,
+    minWavenumberCm1: activeLines[0].wavenumberCm1,
+    maxWavenumberCm1: activeLines[activeLines.length - 1].wavenumberCm1,
+  };
+}
+
+/**
  * Parse a single non-comment `.lns` line: `<absWavenumberCm1> [<expectedIntensity>]`.
  */
-function parseLnsRow(trimmed: string): CalibrationLineEntry | null {
+export function parseLnsRow(trimmed: string): CalibrationLineEntry | null {
   const parts = trimmed.split(/[\t,\s]+/).filter(Boolean);
   if (parts.length < 1 || parts.length > 2) return null;
   const wn = Number(parts[0]);
@@ -3333,6 +3370,9 @@ export function buildCalInfoFromWdfScansAndLines(
     peakMatch?: PeakLineMatchOptions;
   },
 ): BuiltGratingCalInfoResult {
+  if (linesFile.lines.length === 0) {
+    throw new Error('No enabled calibration lines remain in the selected .lns file.');
+  }
   if (!wdf.xAxis || wdf.xAxis.values.length < 16) {
     throw new Error('WDF file does not contain a valid CCD pixel X-axis for grating calibration.');
   }

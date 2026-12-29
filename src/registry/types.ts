@@ -445,6 +445,10 @@ export interface LaserCalibrationRecord {
   readonly diverted: boolean | null;
   /** Mapped grating key from `VirsaHelper_LaserGratingMapping` or `areakeys` (e.g. `"grating0"`). */
   readonly mappedGratingKey: string | null;
+  /** Resolved grating display name from `Grating Collection` (e.g. `"1500 l/mm (vis)"`). */
+  readonly mappedGratingName: string | null;
+  /** Where the laser-to-grating mapping originated (`VirsaHelper_LaserGratingMapping` or calibration track). */
+  readonly mappedGratingSource: 'laserGratingMapping' | 'calibrationTrack' | null;
   /** Associated Static Dynamic Offset from matching grating calibration block, if found. */
   readonly staticDynamicOffset: number | null;
   /** Raw string for Static Dynamic Offset. */

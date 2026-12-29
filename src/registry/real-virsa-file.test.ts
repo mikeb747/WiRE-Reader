@@ -35,10 +35,16 @@ test('parses and analyses the real attached UTF-16LE Virsa registry file (AJ4F17
   assert.equal(summary.lasers[0].wavenumber, 12742.7);
   assert.equal(summary.lasers[0].maxPower, 90);
   assert.equal(summary.lasers[0].staticDynamicOffset, 0);
+  assert.equal(summary.lasers[0].mappedGratingKey, 'grating0');
+  assert.equal(summary.lasers[0].mappedGratingName, '1500 l/mm (vis)');
+  assert.equal(summary.lasers[0].mappedGratingSource, 'laserGratingMapping');
 
   assert.equal(summary.lasers[1].laserName, '785 P1 HiSens');
   assert.equal(summary.lasers[1].wavenumber, 12742.7);
   assert.equal(summary.lasers[1].maxPower, 90);
+  assert.equal(summary.lasers[1].mappedGratingKey, 'grating0');
+  assert.equal(summary.lasers[1].mappedGratingName, '1500 l/mm (vis)');
+  assert.equal(summary.lasers[1].mappedGratingSource, 'laserGratingMapping');
 
   assert.equal(summary.gratings.length, 1);
   assert.equal(summary.gratings[0].gratingName, '1500 l/mm (vis)');
@@ -105,6 +111,8 @@ test('parses and analyses the real attached inVia file (ANJ351)', () => {
   assert.equal(inviaSummary.lasers[0].wavelengthNm, '514');
   assert.equal(inviaSummary.lasers[0].wavenumber, 19437.45);
   assert.equal(inviaSummary.lasers[0].mappedGratingKey, 'grating0');
+  assert.equal(inviaSummary.lasers[0].mappedGratingName, '1800 l/mm (vis)');
+  assert.equal(inviaSummary.lasers[0].mappedGratingSource, 'calibrationTrack');
   assert.equal(inviaSummary.lasers[0].staticDynamicOffset, -4.2);
 
   assert.equal(inviaSummary.gratings.length, 1);
@@ -167,4 +175,50 @@ test('parses and analyses the fresh first-install inVia file (F8UE48)', () => {
   assert.equal(freshSummary.detectors[0].displayName, 'Renishaw Centrus AM1J73');
   assert.equal(freshSummary.motors.length, 21);
 });
+
+test('resolves multi-grating Virsa Laser Grating Mapping keys to display names', () => {
+  const multiGratingVirsa = `Windows Registry Editor Version 5.00
+
+[HKEY_LOCAL_MACHINE\\SOFTWARE\\Renishaw\\WiRE2\\Systems\\System0\\GeneralProperties\\Instrument type]
+"__type__"=dword:00000016
+"__value__"=dword:00000002
+
+[HKEY_LOCAL_MACHINE\\SOFTWARE\\Renishaw\\WiRE2\\Systems\\System0\\Laser Collection\\laser0\\LaserName]
+"__type__"=dword:00000005
+"__value__"="532 C-P1-HiRes"
+
+[HKEY_LOCAL_MACHINE\\SOFTWARE\\Renishaw\\WiRE2\\Systems\\System0\\Laser Collection\\laser1\\LaserName]
+"__type__"=dword:00000005
+"__value__"="785 P2-HiRes"
+
+[HKEY_LOCAL_MACHINE\\SOFTWARE\\Renishaw\\WiRE2\\Systems\\System0\\Grating Collection\\grating0\\Grating Name]
+"__type__"=dword:00000005
+"__value__"="1500 l/mm (vis)"
+
+[HKEY_LOCAL_MACHINE\\SOFTWARE\\Renishaw\\WiRE2\\Systems\\System0\\Grating Collection\\grating1\\Grating Name]
+"__type__"=dword:00000005
+"__value__"="1800 l/mm (vis)"
+
+[HKEY_LOCAL_MACHINE\\SOFTWARE\\Renishaw\\WiRE2\\Systems\\System0\\VirsaHelper\\VirsaHelper_LaserGratingMapping\\laser0]
+"__type__"=dword:00000005
+"__value__"="grating1"
+
+[HKEY_LOCAL_MACHINE\\SOFTWARE\\Renishaw\\WiRE2\\Systems\\System0\\VirsaHelper\\VirsaHelper_LaserGratingMapping\\laser1]
+"__type__"=dword:00000005
+"__value__"="grating0"
+`;
+
+  const doc = parseRegistry(multiGratingVirsa, { sourceName: 'C3EX03_20260128_sys.rrg' });
+  const summary = summarizeRegistry(doc);
+
+  assert.equal(summary.lasers.length, 2);
+  assert.equal(summary.lasers[0].mappedGratingKey, 'grating1');
+  assert.equal(summary.lasers[0].mappedGratingName, '1800 l/mm (vis)');
+  assert.equal(summary.lasers[0].mappedGratingSource, 'laserGratingMapping');
+
+  assert.equal(summary.lasers[1].mappedGratingKey, 'grating0');
+  assert.equal(summary.lasers[1].mappedGratingName, '1500 l/mm (vis)');
+  assert.equal(summary.lasers[1].mappedGratingSource, 'laserGratingMapping');
+});
+
 

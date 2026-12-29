@@ -11,6 +11,22 @@ let swRegistered = false;
 export function ensureServiceWorkerRegistered() {
   if (swRegistered || typeof window === 'undefined') return;
   swRegistered = true;
+  if (import.meta.env.DEV) {
+    // Clean up any stale dev service worker from earlier sessions that can stall Vite dev requests
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker
+        .getRegistrations()
+        .then((regs) => {
+          for (const reg of regs) {
+            void reg.unregister();
+          }
+        })
+        .catch(() => {
+          // Ignore in restricted iframe contexts
+        });
+    }
+    return;
+  }
   try {
     registerSW({ immediate: true });
   } catch {

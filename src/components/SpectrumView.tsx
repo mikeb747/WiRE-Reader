@@ -138,6 +138,7 @@ interface SpectrumViewProps {
   onDownloadCalInfo?: (calFile: LoadedCalInfoFile) => void;
   calLinesFiles?: LoadedCalibrationLinesFile[];
   onOpenCalLinesClick?: () => void;
+  onSelectCalLinesFile?: (id: string) => void;
   targetUnit: SpectralTargetUnit;
   onChangeTargetUnit: (unit: SpectralTargetUnit) => void;
   baselineEnabled: boolean;
@@ -706,6 +707,7 @@ export function SpectrumView({
   onDownloadCalInfo,
   calLinesFiles = [],
   onOpenCalLinesClick,
+  onSelectCalLinesFile,
   targetUnit,
   onChangeTargetUnit,
   baselineEnabled,
@@ -1112,7 +1114,10 @@ export function SpectrumView({
       weighting === 'weighted'
         ? `${activeWeightedAxes.weightY ? 'Y' : ''}${activeWeightedAxes.weightX ? 'X' : ''}` || 'none'
         : 'u';
-    const cacheKey = `${activeSampleId}:${activeCalLinesFile.id}:${weighting}:${axesKeyPart}:${peakMatchKeyPart}`;
+    const disabledKeyPart = activeCalLinesFile.disabledLineKeys
+      ? activeCalLinesFile.disabledLineKeys.slice().sort().join(',')
+      : '';
+    const cacheKey = `${activeSampleId}:${activeCalLinesFile.id}:${weighting}:${axesKeyPart}:${peakMatchKeyPart}:${disabledKeyPart}`;
     const cached = scansFitCacheRef.current.get(cacheKey);
     if (cached) return cached;
 
@@ -1195,6 +1200,7 @@ export function SpectrumView({
   // Compute Search Range, Offset, and Scale Factor used to match .lns lines to peaks in the calibration WDF
   const activePeakLineMatch = useMemo<PeakLineMatchSummary | null>(() => {
     if (isMultiOverlay || !isActivePixelAxis || !activeCalLinesFile) return null;
+    if (activeCalLinesFile.linesFile.lines.length === 0) return null;
     if (
       (effectiveCalParamSource === 'scansUnweighted' || effectiveCalParamSource === 'scansWeighted') &&
       activeScansFitResult.file?.calInfo.peakLineMatch
@@ -1829,7 +1835,15 @@ export function SpectrumView({
     isAutoOffsetActive ? (traceYOffsets.get(traceId) ?? 0) : 0;
 
   const projectedCalLines = useMemo<ProjectedCalibrationLine[]>(() => {
-    if (isMultiOverlay || !isActivePixelAxis || !showCalLines || !activeCalLinesFile) return [];
+    if (
+      isMultiOverlay ||
+      !isActivePixelAxis ||
+      !showCalLines ||
+      !activeCalLinesFile ||
+      activeCalLinesFile.linesFile.lines.length === 0
+    ) {
+      return [];
+    }
     const gratingCal =
       canConvertPixelAxis && activeCalInfoFile && activeGratingPosition?.motorStep !== null
         ? {
@@ -3537,11 +3551,21 @@ export function SpectrumView({
                           projectedCalLines.length > 0 ? 'text-slate-700 font-medium' : 'text-slate-600'
                         }`}
                       >
-                        {showCalLines
-                          ? `${projectedCalLines.length} / ${activeCalLinesFile.linesFile.lines.length} in scan`
-                          : `${activeCalLinesFile.linesFile.lines.length} lines (hidden)`}{' '}
-                        · {activeCalLinesFile.linesFile.minWavenumberCm1.toFixed(0)}–
-                        {activeCalLinesFile.linesFile.maxWavenumberCm1.toFixed(0)} cm⁻¹
+                        {activeCalLinesFile.linesFile.lines.length === 0
+                          ? `No active lines${
+                              (activeCalLinesFile.disabledLineKeys?.length ?? 0) > 0
+                                ? ` · ${activeCalLinesFile.disabledLineKeys!.length} disabled`
+                                : ''
+                            }`
+                          : `${
+                              showCalLines
+                                ? `${projectedCalLines.length} / ${activeCalLinesFile.linesFile.lines.length} in scan`
+                                : `${activeCalLinesFile.linesFile.lines.length} lines (hidden)`
+                            } · ${activeCalLinesFile.linesFile.minWavenumberCm1.toFixed(0)}–${activeCalLinesFile.linesFile.maxWavenumberCm1.toFixed(0)} cm⁻¹${
+                              (activeCalLinesFile.disabledLineKeys?.length ?? 0) > 0
+                                ? ` · ${activeCalLinesFile.disabledLineKeys!.length} disabled`
+                                : ''
+                            }`}
                       </span>
 
                       {showCalLines && calLineDetectionSummary.tracked && (
@@ -3569,17 +3593,30 @@ export function SpectrumView({
                   )}
                 </div>
 
-                {onOpenCalLinesClick && (
-                  <button
-                    type="button"
-                    data-testid="load-lns-btn"
-                    onClick={onOpenCalLinesClick}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-emerald-300 bg-white hover:bg-emerald-50 text-emerald-900 text-[11px] font-medium cursor-pointer whitespace-nowrap transition-colors shrink-0"
-                  >
-                    <Upload className="w-3 h-3 text-emerald-700" aria-hidden="true" />
-                    <span>Load .lns</span>
-                  </button>
-                )}
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {onSelectCalLinesFile && (
+                    <button
+                      type="button"
+                      data-testid="edit-lns-lines-btn"
+                      onClick={() => onSelectCalLinesFile(activeCalLinesFile.id)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-[11px] font-medium cursor-pointer whitespace-nowrap transition-colors"
+                      title="Open .lns file to enable or disable individual calibration lines"
+                    >
+                      <span>Edit Lines</span>
+                    </button>
+                  )}
+                  {onOpenCalLinesClick && (
+                    <button
+                      type="button"
+                      data-testid="load-lns-btn"
+                      onClick={onOpenCalLinesClick}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-emerald-300 bg-white hover:bg-emerald-50 text-emerald-900 text-[11px] font-medium cursor-pointer whitespace-nowrap transition-colors"
+                    >
+                      <Upload className="w-3 h-3 text-emerald-700" aria-hidden="true" />
+                      <span>Load .lns</span>
+                    </button>
+                  )}
+                </div>
               </div>
             )}
 

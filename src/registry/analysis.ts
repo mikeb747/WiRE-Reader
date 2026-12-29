@@ -579,7 +579,24 @@ export function extractLasers(
     const laserType = getWireNumber(doc, `${lPath}\\Type`);
     const diverted = getWireBoolean(doc, `${lPath}\\Diverted`);
 
-    let mappedGratingKey = getWireString(doc, `${mappingBase}\\${laserKey}`);
+    const rawMappedGrating = getWireString(doc, `${mappingBase}\\${laserKey}`)?.trim() || null;
+    let mappedGratingKey: string | null = rawMappedGrating;
+    let mappedGratingName: string | null = null;
+    let mappedGratingSource: 'laserGratingMapping' | 'calibrationTrack' | null = null;
+
+    if (rawMappedGrating) {
+      mappedGratingSource = 'laserGratingMapping';
+      const byKey = gratings.find((g) => g.key.toLowerCase() === rawMappedGrating.toLowerCase());
+      const byName = byKey
+        ? byKey
+        : gratings.find(
+            (g) => g.gratingName && g.gratingName.trim().toLowerCase() === rawMappedGrating.toLowerCase(),
+          );
+      if (byName) {
+        mappedGratingKey = byName.key;
+        mappedGratingName = byName.gratingName?.trim() || null;
+      }
+    }
 
     // Fallback for inVia and other WiRE systems without VirsaHelper:
     // infer mapped grating from Grating Collection calibration Area Key Laser Name
@@ -589,6 +606,8 @@ export function extractLasers(
       );
       if (matchedGrating) {
         mappedGratingKey = matchedGrating.key;
+        mappedGratingName = matchedGrating.gratingName?.trim() || null;
+        mappedGratingSource = 'calibrationTrack';
       }
     }
 
@@ -644,6 +663,8 @@ export function extractLasers(
       laserType,
       diverted,
       mappedGratingKey,
+      mappedGratingName,
+      mappedGratingSource,
       staticDynamicOffset: sdoValue,
       rawStaticDynamicOffset: rawSdo,
       staticDynamicOffsetSourcePath: sdoSourcePath,

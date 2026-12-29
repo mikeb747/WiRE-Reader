@@ -936,8 +936,36 @@ export function RegistryView({
                               <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-700 whitespace-nowrap">
                                 {laser.ndPercent !== null ? `${laser.ndPercent}%` : '—'}
                               </td>
-                              <td className="py-2 px-3 font-mono text-slate-700 whitespace-nowrap">
-                                {laser.mappedGratingKey ?? '—'}
+                              <td
+                                className="py-2 px-3 whitespace-nowrap"
+                                title={
+                                  laser.mappedGratingKey
+                                    ? laser.mappedGratingSource === 'laserGratingMapping'
+                                      ? `VirsaHelper_LaserGratingMapping\\${laser.key} → ${laser.mappedGratingKey}${laser.mappedGratingName ? ` (${laser.mappedGratingName})` : ''}`
+                                      : laser.mappedGratingSource === 'calibrationTrack'
+                                        ? `Inferred from calibration track → ${laser.mappedGratingKey}${laser.mappedGratingName ? ` (${laser.mappedGratingName})` : ''}`
+                                        : laser.mappedGratingKey
+                                    : undefined
+                                }
+                              >
+                                {laser.mappedGratingName ? (
+                                  <div className="flex items-center gap-1.5">
+                                    <span className="font-medium text-slate-900">
+                                      {laser.mappedGratingName}
+                                    </span>
+                                    {laser.mappedGratingKey && (
+                                      <span className="font-mono text-[10px] text-slate-500">
+                                        {laser.mappedGratingKey}
+                                      </span>
+                                    )}
+                                  </div>
+                                ) : laser.mappedGratingKey ? (
+                                  <span className="font-mono text-slate-700">
+                                    {laser.mappedGratingKey}
+                                  </span>
+                                ) : (
+                                  <span className="text-slate-400">—</span>
+                                )}
                               </td>
                               <td className="py-2 px-3.5 text-right font-mono tabular-nums text-slate-700 whitespace-nowrap">
                                 {laser.staticDynamicOffset !== null
@@ -984,6 +1012,7 @@ export function RegistryView({
                             <th className="py-2 px-3.5 font-medium">Key</th>
                             <th className="py-2 px-3 font-medium">Grating Name</th>
                             <th className="py-2 px-3 font-medium">Motor Key</th>
+                            <th className="py-2 px-3 font-medium">Mapped Lasers</th>
                             <th className="py-2 px-3 font-medium text-right">Step Size</th>
                             <th className="py-2 px-3.5 font-medium text-right">Calibration Tracks</th>
                           </tr>
@@ -997,6 +1026,9 @@ export function RegistryView({
                             const factoryDefaultCount = g.calibrations.filter(
                               (c) => c.calibrationStatus === 2,
                             ).length;
+                            const mappedLasers = lasers.filter(
+                              (l) => l.mappedGratingKey?.toLowerCase() === g.key.toLowerCase(),
+                            );
 
                             return (
                               <tr key={g.key} className="hover:bg-slate-50">
@@ -1008,6 +1040,23 @@ export function RegistryView({
                                 </td>
                                 <td className="py-2 px-3 font-mono text-slate-700 whitespace-nowrap">
                                   {g.motorKeyName ?? '—'}
+                                </td>
+                                <td className="py-2 px-3 text-slate-700">
+                                  {mappedLasers.length === 0 ? (
+                                    <span className="text-slate-400">—</span>
+                                  ) : (
+                                    <div className="flex flex-wrap gap-1">
+                                      {mappedLasers.map((l) => (
+                                        <span
+                                          key={l.key}
+                                          title={`${l.key}${l.wavelengthNm ? ` (${l.wavelengthNm} nm)` : ''}`}
+                                          className="inline-flex items-center px-1.5 py-0.5 rounded-xs border border-slate-200 bg-slate-50 text-[11px] text-slate-800 whitespace-nowrap"
+                                        >
+                                          {l.laserName || l.key}
+                                        </span>
+                                      ))}
+                                    </div>
+                                  )}
                                 </td>
                                 <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-700 whitespace-nowrap">
                                   {g.stepSize !== null ? g.stepSize.toFixed(2) : '—'}

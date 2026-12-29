@@ -89,6 +89,8 @@ export interface LoadedCalibrationLinesFile {
   linesFile: CalibrationLinesFile;
   rawText?: string;
   byteLength?: number;
+  disabledLineKeys?: string[];
+  totalLineCount?: number;
 }
 
 export type ExplorerSelectionKind = 'wdf' | 'registry' | 'calInfo' | 'calLines' | 'image' | 'generic';
@@ -617,24 +619,36 @@ export function Sidebar({
     : [];
 
   const calLinesSummaryRows: Array<{ label: string; value: string; mono?: boolean }> = activeCalLines
-    ? [
-        { label: 'File', value: activeCalLines.fileName, mono: true },
-        { label: 'Type', value: 'Calibration Lines (.lns)', mono: true },
-        {
-          label: 'Expected Lines',
-          value: `${activeCalLines.linesFile.lines.length.toLocaleString()} peaks`,
-          mono: true,
-        },
-        {
-          label: 'Range',
-          value: `${activeCalLines.linesFile.minWavenumberCm1.toFixed(1)}–${activeCalLines.linesFile.maxWavenumberCm1.toFixed(1)} cm⁻¹`,
-          mono: true,
-        },
-        ...(typeof activeCalLines.byteLength === 'number'
-          ? [{ label: 'File Size', value: formatGenericByteSize(activeCalLines.byteLength), mono: true }]
-          : []),
-        { label: 'Folder', value: activeCalLines.folderName ?? 'Standalone' },
-      ]
+    ? (() => {
+        const total = activeCalLines.totalLineCount ?? activeCalLines.linesFile.lines.length;
+        const disabledCount = activeCalLines.disabledLineKeys?.length ?? 0;
+        const enabled = Math.max(0, total - disabledCount);
+        const rangeLabel =
+          activeCalLines.linesFile.lines.length > 0 && disabledCount < total
+            ? `${activeCalLines.linesFile.minWavenumberCm1.toFixed(1)}–${activeCalLines.linesFile.maxWavenumberCm1.toFixed(1)} cm⁻¹`
+            : 'No active lines';
+        return [
+          { label: 'File', value: activeCalLines.fileName, mono: true },
+          { label: 'Type', value: 'Calibration Lines (.lns)', mono: true },
+          {
+            label: 'Expected Lines',
+            value:
+              disabledCount > 0
+                ? `${enabled.toLocaleString()} / ${total.toLocaleString()} active (${disabledCount} disabled)`
+                : `${total.toLocaleString()} peaks`,
+            mono: true,
+          },
+          {
+            label: 'Range',
+            value: rangeLabel,
+            mono: true,
+          },
+          ...(typeof activeCalLines.byteLength === 'number'
+            ? [{ label: 'File Size', value: formatGenericByteSize(activeCalLines.byteLength), mono: true }]
+            : []),
+          { label: 'Folder', value: activeCalLines.folderName ?? 'Standalone' },
+        ];
+      })()
     : [];
 
   const imageSummaryRows: Array<{ label: string; value: string; mono?: boolean }> = activeImage
@@ -944,7 +958,13 @@ export function Sidebar({
   const renderCalLinesRow = (lns: LoadedCalibrationLinesFile) => {
     const isSelected = activeSelectionKind === 'calLines' && lns.id === selectedCalLinesId;
     const lf = lns.linesFile;
-    const tooltip = `${lns.fileName} · ${lf.lines.length} expected peaks (${lf.minWavenumberCm1.toFixed(1)}–${lf.maxWavenumberCm1.toFixed(1)} cm⁻¹) · Click to view text in main window`;
+    const total = lns.totalLineCount ?? lf.lines.length;
+    const disabledCount = lns.disabledLineKeys?.length ?? 0;
+    const enabled = Math.max(0, total - disabledCount);
+    const tooltip =
+      disabledCount > 0
+        ? `${lns.fileName} · ${enabled}/${total} expected peaks enabled (${disabledCount} disabled) · Click to manage rows`
+        : `${lns.fileName} · ${total} expected peaks (${lf.minWavenumberCm1.toFixed(1)}–${lf.maxWavenumberCm1.toFixed(1)} cm⁻¹) · Click to manage rows`;
 
     return (
       <div
@@ -979,6 +999,14 @@ export function Sidebar({
           </div>
 
           <div className="flex items-center gap-1 shrink-0">
+            {disabledCount > 0 && (
+              <span
+                className="font-mono tabular-nums text-[10px] font-medium px-1 rounded-xs text-amber-800 border border-amber-200 bg-amber-50"
+                title={`${enabled} enabled, ${disabledCount} disabled`}
+              >
+                {enabled}/{total}
+              </span>
+            )}
             <span className="font-mono text-[10px] font-medium border px-1 rounded-xs text-emerald-800 border-emerald-300 bg-white">
               LNS
             </span>

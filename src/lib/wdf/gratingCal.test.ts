@@ -19,10 +19,12 @@ import {
   deriveBuiltCalInfoFileName,
   detectPeaks,
   evaluateCalInfoWithOverrides,
+  filterActiveCalibrationLines,
   findSpectrumIndexForMotorStep,
   formatCalibrationParamDecimal,
   formatCalibrationWeightingAxesLabel,
   formatGratingCalInfoText,
+  getCalibrationLineKey,
   getSpectrum,
   hasCalibrationLinesSignature,
   hasEmbeddedWdfGratingCal,
@@ -1531,5 +1533,64 @@ test('Weighted calibration model supports Y-only, X-only, and X+Y modes independ
   assert.deepEqual(refitXOnly.calInfo.weightingAxes, { weightX: true, weightY: false });
   assert.match(refitXOnly.calInfo.sourceDetail ?? '', /Weighted \(X\)/);
 });
+
+test('filterActiveCalibrationLines disables selected .lns rows and excludes them from GratingCalData fits', () => {
+  const lns660 = parseCalibrationLines(fs.readFileSync(LNS_660_PATH, 'utf8'), 'Virsa_660_1500.lns');
+  const wdf660Buf = fs.readFileSync(GRATING_CAL_660_WDF_PATH);
+  const wdf660 = parseWdf(
+    wdf660Buf.buffer.slice(wdf660Buf.byteOffset, wdf660Buf.byteOffset + wdf660Buf.byteLength),
+  );
+
+  // No disabled keys returns the same object
+  assert.equal(filterActiveCalibrationLines(lns660, []), lns660);
+
+  // Disable first and last lines -> count drops by 2 and min/max update cleanly
+  const firstKey = getCalibrationLineKey(lns660.lines[0].wavenumberCm1);
+  const lastKey = getCalibrationLineKey(lns660.lines[lns660.lines.length - 1].wavenumberCm1);
+  const filtered = filterActiveCalibrationLines(lns660, [firstKey, lastKey]);
+
+  assert.equal(filtered.lines.length, lns660.lines.length - 2);
+  assert.equal(filtered.minWavenumberCm1, lns660.lines[1].wavenumberCm1);
+  assert.equal(filtered.maxWavenumberCm1, lns660.lines[lns660.lines.length - 2].wavenumberCm1);
+
+  const disabledFirstWn = lns660.lines[0].wavenumberCm1;
+  const disabledLastWn = lns660.lines[lns660.lines.length - 1].wavenumberCm1;
+
+  const fullFit = buildCalInfoFromWdfScansAndLines(wdf660, lns660, {
+    wdfFileName: '660nm_1500_GratingCalData.wdf',
+    weighting: 'unweighted',
+  });
+  const filteredFit = buildCalInfoFromWdfScansAndLines(wdf660, filtered, {
+    wdfFileName: '660nm_1500_GratingCalData.wdf',
+    weighting: 'unweighted',
+  });
+
+  assert.ok(filteredFit.calInfo.errorRows.length < fullFit.calInfo.errorRows.length);
+  assert.ok(
+    filteredFit.calInfo.errorRows.every(
+      (r) =>
+        Math.abs(r.lineCm1 - disabledFirstWn) > 1e-4 &&
+        Math.abs(r.lineCm1 - disabledLastWn) > 1e-4,
+    ),
+    'Disabled .lns lines must be excluded from fitted errorRows',
+  );
+
+  // Disabling all lines yields empty linesFile and throws cleanly on fit
+  const allKeys = lns660.lines.map((l) => getCalibrationLineKey(l.wavenumberCm1));
+  const emptyFiltered = filterActiveCalibrationLines(lns660, allKeys);
+  assert.equal(emptyFiltered.lines.length, 0);
+  assert.equal(emptyFiltered.minWavenumberCm1, 0);
+  assert.equal(emptyFiltered.maxWavenumberCm1, 0);
+
+  assert.throws(
+    () =>
+      buildCalInfoFromWdfScansAndLines(wdf660, emptyFiltered, {
+        wdfFileName: '660nm_1500_GratingCalData.wdf',
+        weighting: 'unweighted',
+      }),
+    /No enabled calibration lines remain/i,
+  );
+});
+
 
 
