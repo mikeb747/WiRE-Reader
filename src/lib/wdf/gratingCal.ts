@@ -5034,11 +5034,20 @@ export function evaluateCalInfoWithOverrides(
   };
 }
 
+export type CalibrationFitObjective = 'rms' | 'equal-band' | 'balanced';
+
 export interface RefitWithoutOutliersOptions {
   /** 'weighted' balances by Y (peak count) and/or X (spectral-range line density); 'unweighted' minimizes cm^-1 RMS directly. */
   weighting?: 'unweighted' | 'weighted';
   /** Independent X and Y weighting toggles when `weighting === 'weighted'`. */
   weightingAxes?: CalibrationWeightingAxes;
+  /**
+   * Optimization objective for the standard 10-parameter WiRE model:
+   * - 'rms': standard least squares (minimizes overall RMS cm^-1, matching WiRE)
+   * - 'equal-band': Y-balanced (1 / N_band) weighting (minimizes Equal-Band RMS across unique lines)
+   * - 'balanced': X+Y balanced weighting (pulls sparse range ends & worst band means closest to 0)
+   */
+  objective?: CalibrationFitObjective;
 }
 
 export interface RefitWithoutOutliersResult {
@@ -5049,6 +5058,51 @@ export interface RefitWithoutOutliersResult {
   rmsDeviation: number | null;
   weightedRmsDeviation: number | null;
   equalBandRmsDeviation: number | null;
+  objective: CalibrationFitObjective;
+  meanAbsErrorCm1: number | null;
+  maxAbsErrorCm1: number | null;
+  maxBandMeanErrorCm1: number | null;
+}
+
+export interface ExtendedChromaticFocalSample {
+  wavenumberCm1: number;
+  wavelengthNm: number;
+  focalLengthMm: number;
+  deltaFocalMm: number;
+  deltaFocalPct: number;
+}
+
+export interface ExtendedChromaticModelResult {
+  model: 'cauchy-quadratic';
+  parameterCount: 11;
+  zeroOffsetDeg: number;
+  motorStepSizeStepsPerDeg: number;
+  includedAngleDeg: number;
+  focalLengthMm: number;
+  focalChromaticLinearMm: number;
+  focalChromaticQuadMm: number;
+  referenceWavenumberCm1: number;
+  lensCorrection: [number, number, number, number, number, number];
+  inferredCentrePixel: number;
+  inferredPixelWidthMm: number;
+  errorRows: GratingCalErrorRow[];
+  includedCount: number;
+  excludedCount: number;
+  baselineRmsDeviation: number | null;
+  baselineEqualBandRmsDeviation: number | null;
+  baselineMeanAbsErrorCm1: number | null;
+  baselineMaxAbsErrorCm1: number | null;
+  baselineMaxBandMeanErrorCm1: number | null;
+  rmsDeviation: number;
+  equalBandRmsDeviation: number | null;
+  meanAbsErrorCm1: number;
+  maxAbsErrorCm1: number;
+  maxBandMeanErrorCm1: number;
+  rmsImprovementCm1: number | null;
+  rmsImprovementPct: number | null;
+  focalShiftMinPct: number;
+  focalShiftMaxPct: number;
+  focalShiftSamples: ExtendedChromaticFocalSample[];
 }
 
 /**
@@ -5060,6 +5114,47 @@ export interface RefitWithoutOutliersResult {
  * so excluded outlier point keys remain stable for inspection, restoration, or further exclusion,
  * while updating every row's residual (`errorCm1`) and computing RMS strictly over included rows.
  */
+function computeErrorDistributionStats(rows: readonly GratingCalErrorRow[]): {
+  rms: number | null;
+  equalBandRms: number | null;
+  meanAbs: number | null;
+  maxAbs: number | null;
+  maxBandMean: number | null;
+} {
+  if (rows.length === 0) {
+    return { rms: null, equalBandRms: null, meanAbs: null, maxAbs: null, maxBandMean: null };
+  }
+  let sse = 0;
+  let sumAbs = 0;
+  let maxAbs = 0;
+  const byBand = new Map<string, number[]>();
+  for (let i = 0; i < rows.length; i++) {
+    const e = rows[i].errorCm1;
+    sse += e * e;
+    const ae = Math.abs(e);
+    sumAbs += ae;
+    if (ae > maxAbs) maxAbs = ae;
+    const key = rows[i].lineCm1.toFixed(2);
+    const list = byBand.get(key);
+    if (list) list.push(e);
+    else byBand.set(key, [e]);
+  }
+  let maxBandMean = 0;
+  for (const list of byBand.values()) {
+    let s = 0;
+    for (let i = 0; i < list.length; i++) s += list[i];
+    const m = Math.abs(s / list.length);
+    if (m > maxBandMean) maxBandMean = m;
+  }
+  return {
+    rms: Math.sqrt(sse / rows.length),
+    equalBandRms: computeEqualBandRms([...rows]),
+    meanAbs: sumAbs / rows.length,
+    maxAbs,
+    maxBandMean,
+  };
+}
+
 export function refitGratingCalInfoWithoutOutliers(
   calInfo: GratingCalInfo,
   excludedIndices: ReadonlySet<number>,
@@ -5081,23 +5176,45 @@ export function refitGratingCalInfoWithoutOutliers(
     );
   }
 
+  const objective: CalibrationFitObjective =
+    options?.objective ??
+    (options?.weighting === 'weighted'
+      ? options?.weightingAxes?.weightX === false && options?.weightingAxes?.weightY !== false
+        ? 'equal-band'
+        : 'balanced'
+      : options?.weighting === 'unweighted'
+        ? 'rms'
+        : calInfo.weightingAxes != null || calInfo.weightedRmsDeviation != null
+          ? calInfo.weightingAxes?.weightX === false && calInfo.weightingAxes?.weightY !== false
+            ? 'equal-band'
+            : 'balanced'
+          : 'rms');
+
   const weighting: 'unweighted' | 'weighted' =
-    options?.weighting ??
-    (calInfo.weightingAxes != null || calInfo.weightedRmsDeviation != null
-      ? 'weighted'
-      : 'unweighted');
+    options?.objective != null
+      ? options.objective === 'balanced' || options.objective === 'equal-band'
+        ? 'weighted'
+        : 'unweighted'
+      : options?.weighting ??
+        (calInfo.weightingAxes != null || calInfo.weightedRmsDeviation != null
+          ? 'weighted'
+          : 'unweighted');
   const effectiveWeightingAxes: CalibrationWeightingAxes | null =
     weighting === 'weighted'
-      ? {
-          weightX:
-            options?.weightingAxes?.weightX ??
-            calInfo.weightingAxes?.weightX ??
-            DEFAULT_CALIBRATION_WEIGHTING_AXES.weightX,
-          weightY:
-            options?.weightingAxes?.weightY ??
-            calInfo.weightingAxes?.weightY ??
-            DEFAULT_CALIBRATION_WEIGHTING_AXES.weightY,
-        }
+      ? options?.objective === 'equal-band'
+        ? { weightX: false, weightY: true }
+        : options?.objective === 'balanced'
+          ? { weightX: true, weightY: true }
+          : {
+              weightX:
+                options?.weightingAxes?.weightX ??
+                calInfo.weightingAxes?.weightX ??
+                DEFAULT_CALIBRATION_WEIGHTING_AXES.weightX,
+              weightY:
+                options?.weightingAxes?.weightY ??
+                calInfo.weightingAxes?.weightY ??
+                DEFAULT_CALIBRATION_WEIGHTING_AXES.weightY,
+            }
       : null;
   const hasActiveWeighting = Boolean(
     effectiveWeightingAxes && (effectiveWeightingAxes.weightX || effectiveWeightingAxes.weightY),
@@ -5337,12 +5454,14 @@ export function refitGratingCalInfoWithoutOutliers(
   const rmsDeviation = Math.sqrt(includedSse / Math.max(1, includedCount));
   const weightedRmsDeviation =
     finalWeights && weightedSum > 0 ? Math.sqrt(weightedSse / weightedSum) : null;
-  const equalBandRmsDeviation = computeEqualBandRms(updatedIncludedRows);
+  const distStats = computeErrorDistributionStats(updatedIncludedRows);
 
   const methodTag =
-    effectiveWeightingAxes && hasActiveWeighting
-      ? `Weighted (${formatCalibrationWeightingAxesLabel(effectiveWeightingAxes)}) 6-step fit`
-      : '6-step fit';
+    objective === 'equal-band'
+      ? 'Equal-Band (Y) 6-step fit'
+      : effectiveWeightingAxes && hasActiveWeighting
+        ? `Weighted (${formatCalibrationWeightingAxesLabel(effectiveWeightingAxes)}) 6-step fit`
+        : '6-step fit';
   const sourceDetail =
     excludedCount > 0
       ? `Recalculated without ${excludedCount} excluded ${excludedCount === 1 ? 'point' : 'points'} (${methodTag})`
@@ -5353,7 +5472,7 @@ export function refitGratingCalInfoWithoutOutliers(
     rmsDeviation,
     weightedRmsDeviation,
     weightingAxes: effectiveWeightingAxes,
-    equalBandRmsDeviation,
+    equalBandRmsDeviation: distStats.equalBandRms,
     sourceDetail,
     errorRows: updatedAllRows,
   };
@@ -5365,7 +5484,396 @@ export function refitGratingCalInfoWithoutOutliers(
     baseRmsDeviation,
     rmsDeviation,
     weightedRmsDeviation,
-    equalBandRmsDeviation,
+    equalBandRmsDeviation: distStats.equalBandRms,
+    objective,
+    meanAbsErrorCm1: distStats.meanAbs,
+    maxAbsErrorCm1: distStats.maxAbs,
+    maxBandMeanErrorCm1: distStats.maxBandMean,
+  };
+}
+
+/**
+ * Forward dispersion equation for the optional 11-parameter Extended Chromatic Model.
+ *
+ * Keeps the exact Renishaw Czerny-Turner grating equation and 5th-order lens polynomial,
+ * replacing the linear motor-step focal-length term `F0 + F1 * step` with a per-pixel
+ * Cauchy refractive-index dispersion curve:
+ *   u       = (nu_px / 10000)^2 - (nu_ref / 10000)^2   // (1 / lambda_um)^2 centered at nu_ref
+ *   F_eff   = F0 + F1 * u + F2 * u^2
+ *
+ * Evaluated with 3 fixed-point iterations (converges to < 1e-10 cm^-1).
+ */
+export function computeExtendedChromaticAbsWavenumberAtPixel(
+  pixel: number,
+  motorStep: number,
+  model: Pick<
+    ExtendedChromaticModelResult,
+    | 'zeroOffsetDeg'
+    | 'motorStepSizeStepsPerDeg'
+    | 'includedAngleDeg'
+    | 'focalLengthMm'
+    | 'focalChromaticLinearMm'
+    | 'focalChromaticQuadMm'
+    | 'referenceWavenumberCm1'
+    | 'lensCorrection'
+    | 'inferredCentrePixel'
+    | 'inferredPixelWidthMm'
+  >,
+  grooveDensity: number,
+  spectralOrder: number,
+): number {
+  const zeroRad = model.zeroOffsetDeg * DEG_TO_RAD;
+  const stepRad = DEG_TO_RAD / model.motorStepSizeStepsPerDeg;
+  const phiRad = model.includedAngleDeg * DEG_TO_RAD;
+  const theta = motorStep * stepRad - zeroRad;
+  const sinIn = Math.sin(theta + phiRad / 2);
+  const gTerm = 10 * grooveDensity * spectralOrder;
+  const dp = pixel - model.inferredCentrePixel;
+  const pCorr = evalLensPoly(dp, model.lensCorrection);
+  const yMm = -model.inferredPixelWidthMm * pCorr;
+  const uRef = Math.pow(model.referenceWavenumberCm1 / 10000, 2);
+
+  // Initial wavenumber estimate at center pixel
+  const sinCenter = 2 * Math.sin(theta) * Math.cos(phiRad / 2);
+  if (!Number.isFinite(sinCenter) || Math.abs(sinCenter) < 1e-12) return NaN;
+  let wn = gTerm / sinCenter;
+
+  for (let it = 0; it < 3; it++) {
+    const u = Math.pow(wn / 10000, 2) - uRef;
+    const fEff =
+      model.focalLengthMm +
+      model.focalChromaticLinearMm * u +
+      model.focalChromaticQuadMm * u * u;
+    if (!Number.isFinite(fEff) || Math.abs(fEff) < 1e-6) return NaN;
+    const beta = Math.atan(yMm / fEff);
+    const sinSum = sinIn + Math.sin(theta - phiRad / 2 + beta);
+    if (!Number.isFinite(sinSum) || Math.abs(sinSum) < 1e-12) return NaN;
+    wn = gTerm / sinSum;
+  }
+  return wn;
+}
+
+/**
+ * Fit the optional 11-parameter Extended Chromatic Model (`F_eff(λ) = F0 + F1/λ² + F2/λ⁴`)
+ * for side-by-side diagnostic comparison against the standard 10-parameter WiRE model.
+ *
+ * Does NOT mutate `calInfo` and is strictly for in-app comparison (standard WiRE exports
+ * remain on the 10-parameter `F0 + F1 * step` model).
+ */
+export function fitExtendedChromaticModel(
+  calInfo: GratingCalInfo,
+  excludedIndices?: ReadonlySet<number>,
+): ExtendedChromaticModelResult | null {
+  const totalRows = calInfo.errorRows.length;
+  const excluded = excludedIndices ?? new Set<number>();
+  const includedRows: GratingCalErrorRow[] = [];
+  for (let i = 0; i < totalRows; i++) {
+    if (!excluded.has(i)) {
+      includedRows.push(calInfo.errorRows[i]);
+    }
+  }
+  const includedCount = includedRows.length;
+  const excludedCount = totalRows - includedCount;
+  if (includedCount < 12) return null;
+
+  const groove = calInfo.grooveDensity;
+  const order = calInfo.spectralOrder;
+  const stepSize = calInfo.motorStepSizeStepsPerDeg;
+  const centre = calInfo.inferredCentrePixel;
+  const pitch = calInfo.inferredPixelWidthMm;
+  const gTerm = 10 * groove * order;
+
+  const minWn = includedRows.reduce((m, r) => Math.min(m, r.lineCm1), Infinity);
+  const maxWn = includedRows.reduce((m, r) => Math.max(m, r.lineCm1), -Infinity);
+  const refWn = includedRows.reduce((s, r) => s + r.lineCm1, 0) / includedCount;
+  const uRef = Math.pow(refWn / 10000, 2);
+  const meanStep = includedRows.reduce((s, r) => s + r.step, 0) / includedCount;
+
+  // Parameter vector in well-conditioned normalized coordinates:
+  // [zeroOffsetDeg, includedAngleDeg, f0Mm, f1MmPerU, f2MmPerU2, c0n, c1n, c2n, c3n, c4n, c5n]
+  // where dp = (pixel - centre)/500 and pCorr = 500 * sum ckn * dp^k
+  const f0Init = Math.max(
+    40,
+    Math.min(1000, calInfo.focalLengthMm + calInfo.focalLengthCorrection * meanStep),
+  );
+  const cInit = calInfo.lensCorrection.map((v, k) => (v * Math.pow(500, k)) / 500);
+  let p = [calInfo.zeroOffsetDeg, calInfo.includedAngleDeg, f0Init, 0, 0, ...cInit];
+
+  const evalNormalized = (cand: number[], pixel: number, step: number): number => {
+    const zeroRad = cand[0] * DEG_TO_RAD;
+    const phiRad = cand[1] * DEG_TO_RAD;
+    const theta = step * (DEG_TO_RAD / stepSize) - zeroRad;
+    const sinIn = Math.sin(theta + phiRad / 2);
+    const sinCenter = 2 * Math.sin(theta) * Math.cos(phiRad / 2);
+    if (!Number.isFinite(sinCenter) || Math.abs(sinCenter) < 1e-12) return NaN;
+
+    const dp = (pixel - centre) / 500;
+    let pc = 0;
+    for (let k = 10; k >= 5; k--) pc = pc * dp + cand[k];
+    const yMm = -pitch * pc * 500;
+
+    let wn = gTerm / sinCenter;
+    for (let it = 0; it < 3; it++) {
+      const u = Math.pow(wn / 10000, 2) - uRef;
+      const fEff = cand[2] + cand[3] * u + cand[4] * u * u;
+      if (!Number.isFinite(fEff) || Math.abs(fEff) < 1e-6) return NaN;
+      const beta = Math.atan(yMm / fEff);
+      const sinSum = sinIn + Math.sin(theta - phiRad / 2 + beta);
+      if (!Number.isFinite(sinSum) || Math.abs(sinSum) < 1e-12) return NaN;
+      wn = gTerm / sinSum;
+    }
+    return wn;
+  };
+
+  // Run a 2-stage normalized LM: first converge the chromatic focal curve + geometry cleanly,
+  // using scale-aware finite-difference steps so zero-initialized F1/F2 never hit cancellation.
+  const extFdSteps = [
+    1e-6, // zeroOffsetDeg
+    1e-4, // includedAngleDeg
+    1e-3, // F0 (mm)
+    1e-4, // F1 (mm / u)
+    1e-4, // F2 (mm / u^2)
+    1e-6, // c0n
+    1e-6, // c1n
+    1e-6, // c2n
+    1e-6, // c3n
+    1e-6, // c4n
+    1e-6, // c5n
+  ];
+
+  // Gentle gauge priors keep c0 near 0 px and c1 near 1 so F0 remains close to physical focal length (~200 mm)
+  // while leaving RMS virtually indistinguishable from the unregularized optimum.
+  const runExtLm = (
+    startP: number[],
+    activeIndices: number[],
+    maxIterations: number,
+    wC0: number,
+    wC1: number,
+  ): number[] => {
+    let curP = [...startP];
+    const ma = activeIndices.length;
+    const evalObj = (cand: number[]): { obj: number; sse: number } => {
+      let sse = 0;
+      for (let i = 0; i < includedRows.length; i++) {
+        const r = includedRows[i];
+        const e = evalNormalized(cand, r.pixel, r.step) - r.lineCm1;
+        if (!Number.isFinite(e)) return { obj: Infinity, sse: Infinity };
+        sse += e * e;
+      }
+      const pen = wC0 * Math.pow(cand[5] * 500, 2) + wC1 * Math.pow(cand[6] - 1, 2);
+      return { obj: sse + pen, sse };
+    };
+
+    let cur = evalObj(curP);
+    let lambda = 1e-3;
+    for (let iter = 0; iter < maxIterations; iter++) {
+      const JTJ = Array.from({ length: ma }, () => new Array<number>(ma).fill(0));
+      const JTr = new Array<number>(ma).fill(0);
+
+      for (let i = 0; i < includedRows.length; i++) {
+        const r = includedRows[i];
+        const f0 = evalNormalized(curP, r.pixel, r.step) - r.lineCm1;
+        if (!Number.isFinite(f0)) continue;
+        const J = new Array<number>(ma);
+        for (let a = 0; a < ma; a++) {
+          const idx = activeIndices[a];
+          const h = Math.max(extFdSteps[idx], Math.abs(curP[idx]) * 1e-6);
+          const pp = [...curP];
+          const pm = [...curP];
+          pp[idx] += h;
+          pm[idx] -= h;
+          const fp = evalNormalized(pp, r.pixel, r.step);
+          const fm = evalNormalized(pm, r.pixel, r.step);
+          J[a] = Number.isFinite(fp) && Number.isFinite(fm) ? (fp - fm) / (2 * h) : 0;
+        }
+        for (let a = 0; a < ma; a++) {
+          JTr[a] += J[a] * f0;
+          for (let b = a; b < ma; b++) JTJ[a][b] += J[a] * J[b];
+        }
+      }
+
+      for (let a = 0; a < ma; a++) {
+        const idx = activeIndices[a];
+        if (idx === 5 && wC0 > 0) {
+          JTJ[a][a] += wC0 * 250000;
+          JTr[a] += wC0 * 250000 * curP[5];
+        } else if (idx === 6 && wC1 > 0) {
+          JTJ[a][a] += wC1;
+          JTr[a] += wC1 * (curP[6] - 1);
+        }
+      }
+
+      const colScale = new Array<number>(ma);
+      for (let a = 0; a < ma; a++) {
+        for (let b = 0; b < a; b++) JTJ[a][b] = JTJ[b][a];
+        colScale[a] = Math.sqrt(Math.max(JTJ[a][a], 1e-30));
+      }
+
+      const normA = Array.from({ length: ma }, (_, a) =>
+        Array.from(
+          { length: ma },
+          (_, b) => JTJ[a][b] / (colScale[a] * colScale[b]) + (a === b ? lambda : 0),
+        ),
+      );
+      const normB = JTr.map((v, a) => -v / colScale[a]);
+      const normDelta = solveLinearSystem(normA, normB);
+      if (!normDelta) {
+        lambda *= 10;
+        continue;
+      }
+
+      const nextP = [...curP];
+      for (let a = 0; a < ma; a++) {
+        nextP[activeIndices[a]] += normDelta[a] / colScale[a];
+      }
+      if (
+        nextP[2] < 40 ||
+        nextP[2] > 1000 ||
+        nextP[1] < 2 ||
+        nextP[1] > 80 ||
+        Math.abs(nextP[0]) > 15
+      ) {
+        lambda *= 10;
+        continue;
+      }
+
+      const next = evalObj(nextP);
+      if (next.obj < cur.obj) {
+        const rel = (cur.obj - next.obj) / Math.max(cur.obj, 1e-18);
+        curP = nextP;
+        cur = next;
+        lambda = Math.max(1e-12, lambda * 0.3);
+        if (rel < 1e-13) break;
+      } else {
+        lambda *= 10;
+        if (lambda > 1e14) break;
+      }
+    }
+    return curP;
+  };
+
+  // Stage 1: Fit chromatic focal length terms F0, F1, F2 (holding lens shape steady)
+  p = runExtLm(p, [0, 1, 2, 3, 4], 45, 0, 0);
+  // Stage 2: Joint 11-parameter fit with very light gauge prior on c0/c1 so F0 stays physical without biasing RMS
+  p = runExtLm(p, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 90, 1e-5, 0.25);
+
+  const lensCorrection: [number, number, number, number, number, number] = [
+    p[5] * 500,
+    p[6],
+    p[7] / 500,
+    p[8] / (500 * 500),
+    p[9] / (500 * 500 * 500),
+    p[10] / (500 * 500 * 500 * 500),
+  ];
+
+  const baseModel: ExtendedChromaticModelResult = {
+    model: 'cauchy-quadratic',
+    parameterCount: 11,
+    zeroOffsetDeg: p[0],
+    motorStepSizeStepsPerDeg: stepSize,
+    includedAngleDeg: p[1],
+    focalLengthMm: p[2],
+    focalChromaticLinearMm: p[3],
+    focalChromaticQuadMm: p[4],
+    referenceWavenumberCm1: refWn,
+    lensCorrection,
+    inferredCentrePixel: centre,
+    inferredPixelWidthMm: pitch,
+    errorRows: [],
+    includedCount,
+    excludedCount,
+    baselineRmsDeviation: null,
+    baselineEqualBandRmsDeviation: null,
+    baselineMeanAbsErrorCm1: null,
+    baselineMaxAbsErrorCm1: null,
+    baselineMaxBandMeanErrorCm1: null,
+    rmsDeviation: 0,
+    equalBandRmsDeviation: null,
+    meanAbsErrorCm1: 0,
+    maxAbsErrorCm1: 0,
+    maxBandMeanErrorCm1: 0,
+    rmsImprovementCm1: null,
+    rmsImprovementPct: null,
+    focalShiftMinPct: 0,
+    focalShiftMaxPct: 0,
+    focalShiftSamples: [],
+  };
+
+  const baselineIncludedRows: GratingCalErrorRow[] = [];
+  const extIncludedRows: GratingCalErrorRow[] = [];
+  const extAllRows: GratingCalErrorRow[] = calInfo.errorRows.map((row, index) => {
+    const pred = computeExtendedChromaticAbsWavenumberAtPixel(
+      row.pixel,
+      row.step,
+      baseModel,
+      groove,
+      order,
+    );
+    const err = Number.isFinite(pred) ? pred - row.lineCm1 : row.errorCm1;
+    const rounded = Math.round(err * 10000) / 10000;
+    const nextRow: GratingCalErrorRow = {
+      lineCm1: row.lineCm1,
+      pixel: row.pixel,
+      step: row.step,
+      errorCm1: rounded,
+    };
+    if (!excluded.has(index)) {
+      baselineIncludedRows.push(row);
+      extIncludedRows.push(nextRow);
+    }
+    return nextRow;
+  });
+
+  const baseStats = computeErrorDistributionStats(baselineIncludedRows);
+  const extStats = computeErrorDistributionStats(extIncludedRows);
+  const extRms = extStats.rms ?? 0;
+  const rmsImprovementCm1 = baseStats.rms !== null ? extRms - baseStats.rms : null;
+  const rmsImprovementPct =
+    baseStats.rms !== null && baseStats.rms > 1e-9
+      ? ((baseStats.rms - extRms) / baseStats.rms) * 100
+      : null;
+
+  // Sample focal length variation across the calibration sweep
+  const sampleCount = 5;
+  const focalShiftSamples: ExtendedChromaticFocalSample[] = [];
+  let focalShiftMinPct = 0;
+  let focalShiftMaxPct = 0;
+  for (let s = 0; s < sampleCount; s++) {
+    const frac = sampleCount > 1 ? s / (sampleCount - 1) : 0.5;
+    const wn = minWn + (maxWn - minWn) * frac;
+    const u = Math.pow(wn / 10000, 2) - uRef;
+    const focalLengthMm = p[2] + p[3] * u + p[4] * u * u;
+    const deltaFocalMm = focalLengthMm - p[2];
+    const deltaFocalPct = p[2] !== 0 ? (deltaFocalMm / p[2]) * 100 : 0;
+    if (s === 0 || deltaFocalPct < focalShiftMinPct) focalShiftMinPct = deltaFocalPct;
+    if (s === 0 || deltaFocalPct > focalShiftMaxPct) focalShiftMaxPct = deltaFocalPct;
+    focalShiftSamples.push({
+      wavenumberCm1: wn,
+      wavelengthNm: wn > 0 ? 1e7 / wn : 0,
+      focalLengthMm,
+      deltaFocalMm,
+      deltaFocalPct,
+    });
+  }
+
+  return {
+    ...baseModel,
+    errorRows: extAllRows,
+    baselineRmsDeviation: baseStats.rms,
+    baselineEqualBandRmsDeviation: baseStats.equalBandRms,
+    baselineMeanAbsErrorCm1: baseStats.meanAbs,
+    baselineMaxAbsErrorCm1: baseStats.maxAbs,
+    baselineMaxBandMeanErrorCm1: baseStats.maxBandMean,
+    rmsDeviation: extRms,
+    equalBandRmsDeviation: extStats.equalBandRms,
+    meanAbsErrorCm1: extStats.meanAbs ?? 0,
+    maxAbsErrorCm1: extStats.maxAbs ?? 0,
+    maxBandMeanErrorCm1: extStats.maxBandMean ?? 0,
+    rmsImprovementCm1,
+    rmsImprovementPct,
+    focalShiftMinPct,
+    focalShiftMaxPct,
+    focalShiftSamples,
   };
 }
 

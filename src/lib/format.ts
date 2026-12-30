@@ -22,6 +22,56 @@ export function isExtendedSteelScan(fileName: string, title?: string | null): bo
   return false;
 }
 
+const FIVE_POS_SCAN_RE = /(?:^|[^0-9])5[\s_]?pos/i;
+
+export const FIVE_POS_PEAK_X_MIN = 515;
+export const FIVE_POS_PEAK_X_MAX = 525;
+
+/**
+ * Returns true if the scan filename contains "5 pos", "5_pos", or "5Pos"
+ * anywhere in the filename (case-insensitive, ignoring trailing `.wdf`).
+ */
+export function isFivePosScan(fileName: string): boolean {
+  if (!fileName) return false;
+  return FIVE_POS_SCAN_RE.test(stripWdfExtension(fileName));
+}
+
+/**
+ * Find the peak index within `[xMin, xMax]` (default 515–525) in a spectrum.
+ * Prefers the highest detected local peak in that window, falling back to the
+ * maximum finite Y sample in `[xMin, xMax]` if no local peak was detected.
+ */
+export function findPeakIndexInRange(
+  xs: ArrayLike<number>,
+  ys: ArrayLike<number>,
+  detectedPeaks: ReadonlyArray<{ index: number; x: number; intensity: number }>,
+  xMin = FIVE_POS_PEAK_X_MIN,
+  xMax = FIVE_POS_PEAK_X_MAX,
+): number {
+  let bestPeakIdx = -1;
+  let bestPeakVal = -Infinity;
+  for (const pk of detectedPeaks) {
+    if (pk.x >= xMin && pk.x <= xMax && pk.intensity > bestPeakVal) {
+      bestPeakVal = pk.intensity;
+      bestPeakIdx = pk.index;
+    }
+  }
+  if (bestPeakIdx >= 0) return bestPeakIdx;
+
+  let bestIdx = -1;
+  let bestVal = -Infinity;
+  const n = Math.min(xs.length, ys.length);
+  for (let i = 0; i < n; i++) {
+    const x = xs[i];
+    const y = ys[i];
+    if (x >= xMin && x <= xMax && Number.isFinite(y) && y > bestVal) {
+      bestVal = y;
+      bestIdx = i;
+    }
+  }
+  return bestIdx;
+}
+
 /**
  * Format exposure time in ms into a compact, readable spectroscopy label
  * (e.g. `10 ms`, `1 s`, `1.5 s`, `30 s`), appending `× N` when accumulations > 1.

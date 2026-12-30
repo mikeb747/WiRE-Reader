@@ -66,8 +66,12 @@ import {
   classifyLightSealScan,
   computeExtendedSteelScaling,
   formatExposureTime,
+  FIVE_POS_PEAK_X_MAX,
+  FIVE_POS_PEAK_X_MIN,
+  findPeakIndexInRange,
   formatPowerSummary,
   isExtendedSteelScan,
+  isFivePosScan,
   stripWdfExtension,
 } from '../lib/format';
 import {
@@ -246,6 +250,7 @@ interface ComputedTrace {
   title: string;
   color: string;
   isCcdFwhmScan: boolean;
+  isFivePosScan: boolean;
   points: Array<{ x: number; y: number; rawY: number; baselineY: number; origIdx: number }>;
   workingY: Float64Array;
   xs: Float64Array;
@@ -536,7 +541,14 @@ function buildTrace(
     rawXs[i] = order[i].x;
   }
 
-  const primaryFitRaw = fitPeakCurve(workingY, rawPeakIdx, curveFitMethod, { xValues: rawXs });
+  const isFivePos = isFivePosScan(fileName);
+  const fivePosRawPeaks = isFivePos ? detectPeaks(rawXs, workingY, 5, 16) : [];
+  const fivePosTargetIdx = isFivePos
+    ? findPeakIndexInRange(rawXs, workingY, fivePosRawPeaks, FIVE_POS_PEAK_X_MIN, FIVE_POS_PEAK_X_MAX)
+    : -1;
+  const fitTargetIdx = fivePosTargetIdx >= 0 ? fivePosTargetIdx : rawPeakIdx;
+
+  const primaryFitRaw = fitPeakCurve(workingY, fitTargetIdx, curveFitMethod, { xValues: rawXs });
 
   // Optional 0-100% normalization: when Curve Fit is ON, normalize both discrete data and fitted curve
   // relative to fitted yPeak so the fitted peak crest equals 100%.
@@ -583,7 +595,7 @@ function buildTrace(
   const peakFit = buildComputedCurveFit(
     workingY,
     xs,
-    rawPeakIdx,
+    fitTargetIdx,
     normalize,
     scaleMin,
     scaleSpan,
@@ -601,6 +613,7 @@ function buildTrace(
     title: cleanTitle,
     color,
     isCcdFwhmScan: classifyCcdFwhmSample({ fileName, wdf, folderName }) !== null,
+    isFivePosScan: isFivePos,
     points,
     workingY,
     xs,
@@ -1655,14 +1668,27 @@ export function SpectrumView({
         map.set(tr.id, tr.peakFit);
         continue;
       }
-      // Fit the highest local maximum within the zoomed window
+      // Fit the target peak within the zoomed window (preferring 515–525 on 5-pos scans when visible)
       let bestIdx = -1;
-      let bestVal = -Infinity;
-      for (let i = 0; i < tr.xs.length; i++) {
-        const x = tr.xs[i];
-        if (x >= zMin! && x <= zMax! && tr.workingY[i] > bestVal) {
-          bestVal = tr.workingY[i];
-          bestIdx = i;
+      if (
+        tr.isFivePosScan &&
+        zMin !== null &&
+        zMax !== null &&
+        zMin <= FIVE_POS_PEAK_X_MAX &&
+        zMax >= FIVE_POS_PEAK_X_MIN
+      ) {
+        const winMin = Math.max(zMin, FIVE_POS_PEAK_X_MIN);
+        const winMax = Math.min(zMax, FIVE_POS_PEAK_X_MAX);
+        bestIdx = findPeakIndexInRange(tr.xs, tr.workingY, tr.peaks, winMin, winMax);
+      }
+      if (bestIdx < 0) {
+        let bestVal = -Infinity;
+        for (let i = 0; i < tr.xs.length; i++) {
+          const x = tr.xs[i];
+          if (x >= zMin! && x <= zMax! && tr.workingY[i] > bestVal) {
+            bestVal = tr.workingY[i];
+            bestIdx = i;
+          }
         }
       }
       if (bestIdx >= 0) {
@@ -2397,6 +2423,148 @@ export function SpectrumView({
     list.sort((a, b) => a.point.x - b.point.x);
     return list;
   }, [pickedPeaks, traces, activeSampleId, spectrumIndex]);
+
+  // Compute side-placed summary cards for 5-pos scans with a curve-fitted peak between 515–525
+  const fivePosCardsLayout = useMemo(() => {
+    if (!curveFitEnabled) return [];
+    const xDecimals = effectiveUnit === 'electronVolt' ? 4 : 2;
+    const fwhmDecimals = effectiveUnit === 'electronVolt' ? 5 : 2;
+    const placedBoxes: Array<{ left: number; right: number; top: number; bottom: number }> = [];
+    const cards: Array<{
+      trace: ComputedTrace;
+      fit: ComputedCurveFit;
+      accentColor: string;
+      anchorX: number;
+      anchorY: number;
+      boxX: number;
+      boxY: number;
+      boxW: number;
+      boxH: number;
+      leaderX: number;
+      leaderY: number;
+      xValue: string;
+      fwhmValue: string;
+      intensityValue: string;
+      tooltip: string;
+    }> = [];
+
+    for (const tp of tracePaths) {
+      const tr = tp.trace;
+      const overlay = tp.fitOverlay;
+      if (!tr.isFivePosScan || !overlay) continue;
+      const fit = overlay.fit;
+      if (
+        fit.xPeakCalibrated < FIVE_POS_PEAK_X_MIN ||
+        fit.xPeakCalibrated > FIVE_POS_PEAK_X_MAX
+      ) {
+        continue;
+      }
+      if (yZoomRange) {
+        const shiftedApexY = fit.yPeakDisplay + tp.yOffset;
+        if (shiftedApexY < viewDomain.yMin || shiftedApexY > viewDomain.yMax) {
+          continue;
+        }
+      }
+
+      const unitSuffix = tr.symbol ? ` ${tr.symbol}` : '';
+      const xValue = `${fit.xPeakCalibrated.toFixed(xDecimals)}${unitSuffix}`;
+      const fwhmValue =
+        fit.fwhmCalibrated !== null
+          ? `${fit.fwhmCalibrated.toFixed(fwhmDecimals)}${unitSuffix}`
+          : fit.fit.fwhm !== null
+            ? `${fit.fit.fwhm.toFixed(2)} px`
+            : '—';
+      const intensityValue = normalizeOverlay
+        ? `${fit.yPeakDisplay.toFixed(1)}%`
+        : fit.yPeakDisplay.toLocaleString(undefined, { maximumFractionDigits: 1 });
+
+      const longestValueLen = Math.max(xValue.length, fwhmValue.length, intensityValue.length);
+      const boxW = Math.max(150, 62 + longestValueLen * 6.5 + 14);
+      const boxH = 58;
+      const gap = 16;
+
+      const anchorX = overlay.markerX;
+      const anchorY = overlay.apexY;
+      const spaceRight = margin.left + plotW - anchorX - 4;
+      const spaceLeft = anchorX - margin.left - 4;
+      const placeRight =
+        spaceRight >= boxW + gap || (spaceRight >= spaceLeft && spaceLeft < boxW + gap);
+
+      const rawBoxX = placeRight ? anchorX + gap : anchorX - gap - boxW;
+      const boxX = Math.max(margin.left + 4, Math.min(margin.left + plotW - boxW - 4, rawBoxX));
+      let boxY = Math.max(
+        margin.top + 6,
+        Math.min(margin.top + plotH - boxH - 6, anchorY - 4),
+      );
+
+      for (let attempt = 0; attempt < 8; attempt++) {
+        const collides = placedBoxes.some(
+          (b) =>
+            !(
+              boxX + boxW + 3 < b.left ||
+              boxX - 3 > b.right ||
+              boxY + boxH + 3 < b.top ||
+              boxY - 3 > b.bottom
+            ),
+        );
+        if (!collides) break;
+        const shiftedDown = boxY + boxH + 6;
+        if (shiftedDown + boxH <= margin.top + plotH - 4) {
+          boxY = shiftedDown;
+        } else {
+          const shiftedUp = boxY - (boxH + 6);
+          if (shiftedUp >= margin.top + 4) {
+            boxY = shiftedUp;
+          } else {
+            break;
+          }
+        }
+      }
+
+      placedBoxes.push({ left: boxX, right: boxX + boxW, top: boxY, bottom: boxY + boxH });
+
+      const leaderX = placeRight ? boxX : boxX + boxW;
+      const leaderY = Math.max(boxY + 10, Math.min(boxY + boxH - 10, anchorY));
+      const accentColor = isMultiOverlay ? tr.color : overlay.color;
+      const tooltip = `${tr.fileName} (${fit.fit.modelLabel}): X = ${xValue}, FWHM = ${fwhmValue}, Peak Intensity = ${intensityValue}${
+        normalizeOverlay ? '' : ` ${wdf.header.spectralUnitsName.toLowerCase()}`
+      }`;
+
+      cards.push({
+        trace: tr,
+        fit,
+        accentColor,
+        anchorX,
+        anchorY,
+        boxX,
+        boxY,
+        boxW,
+        boxH,
+        leaderX,
+        leaderY,
+        xValue,
+        fwhmValue,
+        intensityValue,
+        tooltip,
+      });
+    }
+
+    return cards;
+  }, [
+    curveFitEnabled,
+    effectiveUnit,
+    tracePaths,
+    yZoomRange,
+    viewDomain.yMin,
+    viewDomain.yMax,
+    normalizeOverlay,
+    margin.left,
+    margin.top,
+    plotW,
+    plotH,
+    isMultiOverlay,
+    wdf.header.spectralUnitsName,
+  ]);
 
   // Compute non-overlapping SVG label coordinates for visible picked peak annotations
   const pickedAnnotationsLayout = useMemo(() => {
@@ -4772,11 +4940,18 @@ export function SpectrumView({
                       .map((pk) => {
                         const px = mapX(pk.x);
                         const py = mapY(pk.intensity + getTraceYOffset(tr.id));
-                        // Suppress simple auto-label when user has already placed a detailed annotation on this peak
+                        // Suppress simple auto-label when user has already placed a detailed annotation
+                        // or when a 5-pos curve-fit side card covers this 515–525 peak
                         const coveredByPicked = pickedAnnotationsLayout.some(
                           (ann) => ann.trace.id === tr.id && Math.abs(ann.px - px) < 22,
                         );
-                        if (coveredByPicked) return null;
+                        const coveredByFivePosCard = fivePosCardsLayout.some(
+                          (card) =>
+                            card.trace.id === tr.id &&
+                            ((pk.x >= FIVE_POS_PEAK_X_MIN && pk.x <= FIVE_POS_PEAK_X_MAX) ||
+                              Math.abs(card.anchorX - px) < 18),
+                        );
+                        if (coveredByPicked || coveredByFivePosCard) return null;
                         const labelY = Math.max(margin.top + 14, py - 10);
                         const labelText = pk.x.toFixed(1);
                         const halfLabelPx = Math.max(20, labelText.length * 3.4);
@@ -4814,6 +4989,110 @@ export function SpectrumView({
                         );
                       }),
                   )}
+
+                {/* Side Peak Summary Cards for 5-pos scans (fitted peak in 515–525 X range) */}
+                {fivePosCardsLayout.map((card) => (
+                  <g
+                    key={`five-pos-card-${card.trace.id}`}
+                    data-testid={`five-pos-card-${card.trace.id}`}
+                    data-five-pos-card="true"
+                    pointerEvents="none"
+                  >
+                    <title>{card.tooltip}</title>
+                    <line
+                      x1={card.anchorX}
+                      y1={card.anchorY}
+                      x2={card.leaderX}
+                      y2={card.leaderY}
+                      stroke={card.accentColor}
+                      strokeWidth="1.2"
+                      strokeDasharray="3 2"
+                      strokeOpacity="0.85"
+                    />
+                    <rect
+                      x={card.boxX}
+                      y={card.boxY}
+                      width={card.boxW}
+                      height={card.boxH}
+                      rx="4"
+                      fill="#FFFFFF"
+                      fillOpacity="0.97"
+                      stroke="#CBD5E1"
+                      strokeWidth="1"
+                    />
+                    <rect
+                      x={card.boxX}
+                      y={card.boxY}
+                      width="3.5"
+                      height={card.boxH}
+                      rx="2"
+                      fill={card.accentColor}
+                    />
+                    <text
+                      x={card.boxX + 10}
+                      y={card.boxY + 16}
+                      fontSize="10"
+                      fontFamily="var(--font-sans)"
+                      fontWeight="500"
+                      fill="#64748B"
+                    >
+                      X
+                    </text>
+                    <text
+                      x={card.boxX + card.boxW - 9}
+                      y={card.boxY + 16}
+                      textAnchor="end"
+                      fontSize="10.5"
+                      fontFamily="var(--font-mono)"
+                      fontWeight="600"
+                      fill="#0F172A"
+                    >
+                      {card.xValue}
+                    </text>
+                    <text
+                      x={card.boxX + 10}
+                      y={card.boxY + 33}
+                      fontSize="10"
+                      fontFamily="var(--font-sans)"
+                      fontWeight="500"
+                      fill="#64748B"
+                    >
+                      FWHM
+                    </text>
+                    <text
+                      x={card.boxX + card.boxW - 9}
+                      y={card.boxY + 33}
+                      textAnchor="end"
+                      fontSize="10.5"
+                      fontFamily="var(--font-mono)"
+                      fontWeight="600"
+                      fill="#0F172A"
+                    >
+                      {card.fwhmValue}
+                    </text>
+                    <text
+                      x={card.boxX + 10}
+                      y={card.boxY + 50}
+                      fontSize="10"
+                      fontFamily="var(--font-sans)"
+                      fontWeight="500"
+                      fill="#64748B"
+                    >
+                      Intensity
+                    </text>
+                    <text
+                      x={card.boxX + card.boxW - 9}
+                      y={card.boxY + 50}
+                      textAnchor="end"
+                      fontSize="10.5"
+                      fontFamily="var(--font-mono)"
+                      fontWeight="600"
+                      fill="#0F172A"
+                    >
+                      {card.intensityValue}
+                    </text>
+                  </g>
+                ))}
 
                 {/* User-Picked Peak Annotations */}
                 {pickedAnnotationsLayout.map((ann) => (

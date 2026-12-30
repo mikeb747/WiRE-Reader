@@ -7,6 +7,7 @@ import {
   ChevronRight,
   Download,
   FilterX,
+  GitCompare,
   RefreshCw,
   RotateCcw,
   Ruler,
@@ -20,6 +21,7 @@ import {
   computePerBandCalibrationSummary,
   computeXPositionDensityProfile,
   evaluateCalInfoWithOverrides,
+  fitExtendedChromaticModel,
   formatCalibrationParamDecimal,
   formatCalibrationWeightingAxesLabel,
   lookupXDensityAt,
@@ -27,6 +29,7 @@ import {
   refitGratingCalInfoWithoutOutliers,
   resolveCalibrationLaserWavenumber,
   type BuiltCalInfoMethod,
+  type CalibrationFitObjective,
   type CalibrationLinesFile,
   type CalibrationParameterOverrides,
   type GratingCalErrorRow,
@@ -172,6 +175,17 @@ export function CalInfoScatterPlot({
   const [recalculatedCalInfo, setRecalculatedCalInfo] = useState<GratingCalInfo | null>(null);
   const [recalcDirty, setRecalcDirty] = useState(false);
   const [recalcError, setRecalcError] = useState<string | null>(null);
+  const [fitObjective, setFitObjective] = useState<CalibrationFitObjective>(() =>
+    calInfo.weightingAxes != null || calInfo.weightedRmsDeviation != null
+      ? calInfo.weightingAxes?.weightX === false && calInfo.weightingAxes?.weightY !== false
+        ? 'equal-band'
+        : 'balanced'
+      : 'rms',
+  );
+  const [showChromaticCompare, setShowChromaticCompare] = useState(false);
+  const [chromaticViewMode, setChromaticViewMode] = useState<'standard' | 'overlay' | 'extended'>(
+    'overlay',
+  );
   const [selectedPointKey, setSelectedPointKey] = useState<string | null>(null);
   const [hoveredRow, setHoveredRow] = useState<{ row: GratingCalErrorRow; key: string } | null>(null);
   const [hoveredPlotX, setHoveredPlotX] = useState<number | null>(null);
@@ -271,6 +285,29 @@ export function CalInfoScatterPlot({
   );
   const hasExcludedOutliers = outlierMetrics.excludedCount > 0;
 
+  const excludedIndices = useMemo(() => {
+    const out = new Set<number>();
+    for (const item of indexedErrorRows) {
+      if (excludedPointKeys.has(item.key)) {
+        out.add(item.index);
+      }
+    }
+    return out;
+  }, [indexedErrorRows, excludedPointKeys]);
+
+  // Optional 11-parameter Extended Chromatic Model F(1/λ²) computed lazily only when toggled open
+  const extendedChromatic = useMemo(() => {
+    if (!showChromaticCompare) return null;
+    try {
+      return fitExtendedChromaticModel(activeCalInfo, excludedIndices);
+    } catch {
+      return null;
+    }
+  }, [showChromaticCompare, activeCalInfo, excludedIndices]);
+
+  const effectiveChromaticMode: 'standard' | 'overlay' | 'extended' =
+    showChromaticCompare && extendedChromatic ? chromaticViewMode : 'standard';
+
   const outlierFilteredCalInfo = useMemo<GratingCalInfo>(() => {
     if (!hasExcludedOutliers) return activeCalInfo;
     const filteredRows = indexedErrorRows
@@ -283,6 +320,33 @@ export function CalInfoScatterPlot({
       equalBandRmsDeviation: outlierMetrics.equalBandRmsCm1,
     };
   }, [activeCalInfo, hasExcludedOutliers, indexedErrorRows, excludedPointKeys, outlierMetrics]);
+
+  // Summary error distribution metrics for the active standard 10-param WiRE model
+  const activeSpreadStats = useMemo(() => {
+    const rows = outlierFilteredCalInfo.errorRows;
+    if (rows.length === 0) return { meanAbs: null, maxAbs: null, maxBandMean: null };
+    let sumAbs = 0;
+    let maxAbs = 0;
+    const byBand = new Map<string, number[]>();
+    for (let i = 0; i < rows.length; i++) {
+      const e = rows[i].errorCm1;
+      const ae = Math.abs(e);
+      sumAbs += ae;
+      if (ae > maxAbs) maxAbs = ae;
+      const k = rows[i].lineCm1.toFixed(2);
+      const list = byBand.get(k);
+      if (list) list.push(e);
+      else byBand.set(k, [e]);
+    }
+    let maxBandMean = 0;
+    for (const list of byBand.values()) {
+      let s = 0;
+      for (let i = 0; i < list.length; i++) s += list[i];
+      const m = Math.abs(s / list.length);
+      if (m > maxBandMean) maxBandMean = m;
+    }
+    return { meanAbs: sumAbs / rows.length, maxAbs, maxBandMean };
+  }, [outlierFilteredCalInfo.errorRows]);
 
   const originalStats = useMemo(() => computeCalInfoErrorScatterStats(calInfo), [calInfo]);
   const stats = useMemo(() => computeCalInfoErrorScatterStats(activeCalInfo), [activeCalInfo]);
@@ -380,8 +444,18 @@ export function CalInfoScatterPlot({
     }
     const xSpan = Math.max(10, maxX - minX);
     const xPad = xSpan * 0.04;
-    const rawYMin = Math.min(0, stats.minErrorCm1);
-    const rawYMax = Math.max(0, stats.maxErrorCm1);
+    let rawYMin = Math.min(0, stats.minErrorCm1);
+    let rawYMax = Math.max(0, stats.maxErrorCm1);
+    if (effectiveChromaticMode === 'extended' && extendedChromatic) {
+      rawYMin = 0;
+      rawYMax = 0;
+      for (let i = 0; i < extendedChromatic.errorRows.length; i++) {
+        if (excludedIndices.has(i)) continue;
+        const e = extendedChromatic.errorRows[i].errorCm1;
+        if (e < rawYMin) rawYMin = e;
+        if (e > rawYMax) rawYMax = e;
+      }
+    }
     const ySpan = Math.max(0.05, rawYMax - rawYMin);
     const yPad = ySpan * 0.14;
     return {
@@ -390,7 +464,7 @@ export function CalInfoScatterPlot({
       yMin: rawYMin - yPad,
       yMax: rawYMax + yPad,
     };
-  }, [stats, effectiveXAxisUnit, resolvedLaser]);
+  }, [stats, effectiveXAxisUnit, resolvedLaser, effectiveChromaticMode, extendedChromatic, excludedIndices]);
 
   // Rolling 10%-window unique-X density profile computed strictly over the full calibration X-axis range
   // (independent of Y values, point multiplicity, zoom window, and mouse movement)
@@ -499,13 +573,14 @@ export function CalInfoScatterPlot({
 
   // Batch red 'x' cross markers into a single SVG path for instant rendering at any point count,
   // while separating active-step markers (blue) and excluded outlier markers (muted dashed).
-  const { baseCrossPath, activeStepPoints, excludedPoints } = useMemo(() => {
+  const { baseCrossPath, extendedCrossPath, activeStepPoints, excludedPoints } = useMemo(() => {
     const parts: string[] = [];
+    const extParts: string[] = [];
     const activePts: Array<{ row: GratingCalErrorRow; key: string; sx: number; sy: number }> = [];
     const exclPts: Array<{ row: GratingCalErrorRow; key: string; sx: number; sy: number }> = [];
     const arm = 3.2;
 
-    for (const { row, key } of visibleIndexedRows) {
+    for (const { row, index, key } of visibleIndexedRows) {
       const sx = mapX(getRowX(row));
       const sy = mapY(row.errorCm1);
       if (!Number.isFinite(sx) || !Number.isFinite(sy)) continue;
@@ -513,6 +588,18 @@ export function CalInfoScatterPlot({
       if (excludedPointKeys.has(key)) {
         exclPts.push({ row, key, sx, sy });
         continue;
+      }
+
+      if (effectiveChromaticMode !== 'standard' && extendedChromatic) {
+        const extRow = extendedChromatic.errorRows[index];
+        if (extRow) {
+          const esy = mapY(extRow.errorCm1);
+          if (Number.isFinite(esy)) {
+            extParts.push(
+              `M${(sx - arm).toFixed(1)} ${(esy - arm).toFixed(1)}L${(sx + arm).toFixed(1)} ${(esy + arm).toFixed(1)}M${(sx - arm).toFixed(1)} ${(esy + arm).toFixed(1)}L${(sx + arm).toFixed(1)} ${(esy - arm).toFixed(1)}`,
+            );
+          }
+        }
       }
 
       const isActiveStep =
@@ -533,6 +620,7 @@ export function CalInfoScatterPlot({
 
     return {
       baseCrossPath: parts.join(''),
+      extendedCrossPath: extParts.join(''),
       activeStepPoints: activePts,
       excludedPoints: exclPts,
     };
@@ -546,6 +634,8 @@ export function CalInfoScatterPlot({
     marginLeft,
     effectiveXAxisUnit,
     resolvedLaser,
+    effectiveChromaticMode,
+    extendedChromatic,
   ]);
 
   const selectedPoint = useMemo(() => {
@@ -576,23 +666,26 @@ export function CalInfoScatterPlot({
     }
   };
 
-  const handleRecalculateWithoutOutliers = () => {
-    const excludedIndices = new Set<number>();
-    for (const item of indexedErrorRows) {
-      if (excludedPointKeys.has(item.key)) {
-        excludedIndices.add(item.index);
-      }
+  const handleRecalculateWithoutOutliers = (objectiveOverride?: CalibrationFitObjective) => {
+    const nextObjective = objectiveOverride ?? fitObjective;
+    if (objectiveOverride) {
+      setFitObjective(objectiveOverride);
     }
     try {
       const weighting =
-        buildMethod === 'scansWeighted' ||
-        calInfo.weightingAxes != null ||
-        calInfo.weightedRmsDeviation != null
+        nextObjective === 'balanced' || nextObjective === 'equal-band'
           ? 'weighted'
           : 'unweighted';
+      const weightingAxes =
+        nextObjective === 'equal-band'
+          ? { weightX: false, weightY: true }
+          : nextObjective === 'balanced'
+            ? { weightX: true, weightY: true }
+            : undefined;
       const result = refitGratingCalInfoWithoutOutliers(calInfo, excludedIndices, {
+        objective: nextObjective,
         weighting,
-        weightingAxes: calInfo.weightingAxes ?? undefined,
+        weightingAxes,
       });
       setRecalculatedCalInfo(result.calInfo);
       setParamOverrides({});
@@ -854,6 +947,14 @@ export function CalInfoScatterPlot({
   const showZeroLine = zeroY >= MARGIN_TOP && zeroY <= MARGIN_TOP + plotH;
   const plusRmsY = rmsValue !== null ? mapY(rmsValue) : null;
   const minusRmsY = rmsValue !== null ? mapY(-rmsValue) : null;
+  const extPlusRmsY =
+    effectiveChromaticMode !== 'standard' && extendedChromatic
+      ? mapY(extendedChromatic.rmsDeviation)
+      : null;
+  const extMinusRmsY =
+    effectiveChromaticMode !== 'standard' && extendedChromatic
+      ? mapY(-extendedChromatic.rmsDeviation)
+      : null;
 
   const hoveredSvg = hoveredRow
     ? { x: mapX(getRowX(hoveredRow.row)), y: mapY(hoveredRow.row.errorCm1) }
@@ -1063,6 +1164,23 @@ export function CalInfoScatterPlot({
               <span>
                 Remove Outliers{hasExcludedOutliers ? ` (${outlierMetrics.excludedCount})` : ''}
               </span>
+            </button>
+
+            <button
+              type="button"
+              data-testid="toggle-chromatic-compare"
+              onClick={() => setShowChromaticCompare((prev) => !prev)}
+              aria-pressed={showChromaticCompare}
+              disabled={activeCalInfo.errorRows.length < 12}
+              title="Compare the standard 10-parameter WiRE F(step) model against the optional 11-parameter Extended Chromatic F(1/λ²) model"
+              className={`inline-flex items-center gap-1 px-2 py-1 rounded border text-[11px] font-medium cursor-pointer whitespace-nowrap transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
+                showChromaticCompare
+                  ? 'bg-emerald-50 border-emerald-400 text-emerald-900'
+                  : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              <GitCompare className="w-3 h-3" aria-hidden="true" />
+              <span>Chromatic Model</span>
             </button>
 
             <button
@@ -1536,7 +1654,61 @@ export function CalInfoScatterPlot({
                           </dd>
                         </div>
                       )}
+                      {activeSpreadStats.maxBandMean !== null && (
+                        <div className="flex justify-between gap-2">
+                          <dt className="text-slate-500 font-sans">Max Band Mean</dt>
+                          <dd className="text-slate-800">
+                            {activeSpreadStats.maxBandMean.toFixed(4)} cm⁻¹
+                          </dd>
+                        </div>
+                      )}
+                      {activeSpreadStats.maxAbs !== null && (
+                        <div className="flex justify-between gap-2">
+                          <dt className="text-slate-500 font-sans">Max |Error|</dt>
+                          <dd className="text-slate-800">
+                            {activeSpreadStats.maxAbs.toFixed(4)} cm⁻¹
+                          </dd>
+                        </div>
+                      )}
                     </dl>
+
+                    {activeCalInfo.errorRows.length >= 10 && (
+                      <div className="mt-2 pt-2 border-t border-slate-200/80">
+                        <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-500 mb-1">
+                          10-Param Fit Goal
+                        </div>
+                        <div
+                          role="group"
+                          aria-label="Standard 10-parameter fit objective"
+                          data-testid="fit-objective-group"
+                          className="inline-flex rounded border border-slate-200 bg-white p-0.5"
+                        >
+                          {(
+                            [
+                              ['rms', 'Min RMS', 'Classic unweighted least squares (matches WiRE)'],
+                              ['equal-band', 'Equal Band', 'Y-weighted (1/N_band) to minimize Equal-Band RMS'],
+                              ['balanced', 'Balanced', 'X+Y weighted to pull sparse range ends & worst band means closest to 0'],
+                            ] as const
+                          ).map(([key, label, tip]) => (
+                            <button
+                              key={key}
+                              type="button"
+                              data-testid={`fit-objective-${key}`}
+                              onClick={() => handleRecalculateWithoutOutliers(key)}
+                              aria-pressed={fitObjective === key}
+                              title={tip}
+                              className={`px-2 py-0.5 text-[10.5px] font-medium rounded-xs whitespace-nowrap transition-colors cursor-pointer ${
+                                fitObjective === key
+                                  ? 'bg-indigo-600 text-white'
+                                  : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50'
+                              }`}
+                            >
+                              {label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
                   </div>
 
                   {/* Column 2: Lens Correction Polynomial (up to 18 decimal places) */}
@@ -1931,11 +2103,11 @@ export function CalInfoScatterPlot({
 
                     <div className="flex flex-wrap items-center gap-2">
                       {hasExcludedOutliers && (!recalculatedCalInfo || recalcDirty) && (
-                        <button
+                          <button
                           type="button"
                           data-testid="recalculate-without-outliers-btn"
                           disabled={outlierMetrics.includedCount < 10}
-                          onClick={handleRecalculateWithoutOutliers}
+                          onClick={() => handleRecalculateWithoutOutliers()}
                           title={
                             outlierMetrics.includedCount < 10
                               ? 'At least 10 non-excluded points are required to recalculate parameters'
@@ -1985,6 +2157,100 @@ export function CalInfoScatterPlot({
                   </div>
                 )}
 
+                {/* Optional Extended Chromatic Model F(1/λ²) Comparison Strip */}
+                {showChromaticCompare && extendedChromatic && (
+                  <div
+                    data-testid="chromatic-compare-bar"
+                    className="px-3 py-2 bg-emerald-50/75 border-b border-emerald-200/80 flex flex-wrap items-center justify-between gap-2 text-xs"
+                  >
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                      <span className="inline-flex items-center gap-1 font-semibold text-emerald-950">
+                        <GitCompare className="w-3.5 h-3.5 text-emerald-700" aria-hidden="true" />
+                        <span>Extended Chromatic Model (11p · F(1/λ²))</span>
+                      </span>
+
+                      <div
+                        role="group"
+                        aria-label="Chromatic comparison view mode"
+                        className="inline-flex rounded border border-emerald-300/80 bg-white p-0.5"
+                      >
+                        {(
+                          [
+                            ['standard', 'Standard (10p)'],
+                            ['overlay', 'Overlay'],
+                            ['extended', 'Extended (11p)'],
+                          ] as const
+                        ).map(([mode, label]) => (
+                          <button
+                            key={mode}
+                            type="button"
+                            data-testid={`chromatic-mode-${mode}`}
+                            onClick={() => setChromaticViewMode(mode)}
+                            aria-pressed={chromaticViewMode === mode}
+                            className={`px-2 py-0.5 text-[10.5px] font-medium rounded-xs whitespace-nowrap transition-colors cursor-pointer ${
+                              chromaticViewMode === mode
+                                ? 'bg-emerald-600 text-white'
+                                : 'text-slate-600 hover:text-slate-900'
+                            }`}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+
+                      <span className="font-mono tabular-nums text-[11px] text-slate-700 flex flex-wrap items-center gap-1.5">
+                        <span>
+                          Standard:{' '}
+                          <strong className="font-semibold text-slate-800">
+                            {extendedChromatic.baselineRmsDeviation !== null
+                              ? `${extendedChromatic.baselineRmsDeviation.toFixed(4)} cm⁻¹`
+                              : '—'}
+                          </strong>
+                          {extendedChromatic.baselineMaxBandMeanErrorCm1 !== null && (
+                            <span className="text-slate-500">
+                              {' '}
+                              (max band {extendedChromatic.baselineMaxBandMeanErrorCm1.toFixed(3)})
+                            </span>
+                          )}
+                        </span>
+                        <span className="text-slate-400">→</span>
+                        <span>
+                          Extended:{' '}
+                          <strong
+                            data-testid="chromatic-extended-rms"
+                            className="font-semibold text-emerald-800"
+                          >
+                            {extendedChromatic.rmsDeviation.toFixed(4)} cm⁻¹
+                          </strong>
+                          <span className="text-slate-500">
+                            {' '}
+                            (max band {extendedChromatic.maxBandMeanErrorCm1.toFixed(3)})
+                          </span>
+                        </span>
+                        {extendedChromatic.rmsImprovementPct !== null && (
+                          <span className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-900 font-semibold text-[10px]">
+                            {extendedChromatic.rmsImprovementPct >= 0 ? '−' : '+'}
+                            {Math.abs(extendedChromatic.rmsImprovementPct).toFixed(1)}% RMS
+                          </span>
+                        )}
+                      </span>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[10.5px] font-mono tabular-nums text-emerald-900/90">
+                      <span>
+                        F₀={extendedChromatic.focalLengthMm.toFixed(2)} mm · ΔF/F{' '}
+                        {extendedChromatic.focalShiftMinPct >= 0 ? '+' : ''}
+                        {extendedChromatic.focalShiftMinPct.toFixed(2)}% to{' '}
+                        {extendedChromatic.focalShiftMaxPct >= 0 ? '+' : ''}
+                        {extendedChromatic.focalShiftMaxPct.toFixed(2)}%
+                      </span>
+                      <span className="font-sans text-emerald-800/80">
+                        Comparison only — Download .txt uses standard 10 WiRE params
+                      </span>
+                    </div>
+                  </div>
+                )}
+
                 {/* Live Hover Readout & Legend Strip */}
                 <div className="px-3 py-1.5 bg-slate-50/80 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
                   <div className="font-mono tabular-nums text-slate-700 flex flex-wrap items-center gap-x-4 gap-y-1">
@@ -2009,7 +2275,9 @@ export function CalInfoScatterPlot({
                           </span>
                         )}
                         <span>
-                          <span className="text-slate-500 mr-1">Error:</span>
+                          <span className="text-slate-500 mr-1">
+                            {effectiveChromaticMode === 'standard' ? 'Error:' : 'Std:'}
+                          </span>
                           <strong
                             className={`font-semibold ${
                               Math.abs(hoveredRow.row.errorCm1) <= (rmsValue ?? 0.25)
@@ -2020,6 +2288,22 @@ export function CalInfoScatterPlot({
                             {formatSignedError(hoveredRow.row.errorCm1)} cm⁻¹
                           </strong>
                         </span>
+                        {effectiveChromaticMode !== 'standard' &&
+                          extendedChromatic && (() => {
+                            const matchItem = indexedErrorRows.find((it) => it.key === hoveredRow.key);
+                            const extRow = matchItem
+                              ? extendedChromatic.errorRows[matchItem.index]
+                              : null;
+                            if (!extRow) return null;
+                            return (
+                              <span>
+                                <span className="text-emerald-700 mr-1">Ext:</span>
+                                <strong className="font-semibold text-emerald-800">
+                                  {formatSignedError(extRow.errorCm1)} cm⁻¹
+                                </strong>
+                              </span>
+                            );
+                          })()}
                         <span>
                           <span className="text-slate-500 mr-1">Pixel:</span>
                           <span className="text-slate-800">{hoveredRow.row.pixel.toFixed(2)}</span>
@@ -2482,6 +2766,36 @@ export function CalInfoScatterPlot({
                             </g>
                           )}
 
+                        {/* Extended Chromatic Model ±RMS guide lines */}
+                        {extPlusRmsY !== null &&
+                          extPlusRmsY >= MARGIN_TOP + 6 &&
+                          extPlusRmsY <= MARGIN_TOP + plotH - 6 && (
+                            <line
+                              x1={marginLeft}
+                              y1={extPlusRmsY}
+                              x2={marginLeft + plotW}
+                              y2={extPlusRmsY}
+                              stroke="#059669"
+                              strokeWidth="1"
+                              strokeDasharray="3 3"
+                              opacity="0.7"
+                            />
+                          )}
+                        {extMinusRmsY !== null &&
+                          extMinusRmsY >= MARGIN_TOP + 6 &&
+                          extMinusRmsY <= MARGIN_TOP + plotH - 6 && (
+                            <line
+                              x1={marginLeft}
+                              y1={extMinusRmsY}
+                              x2={marginLeft + plotW}
+                              y2={extMinusRmsY}
+                              stroke="#059669"
+                              strokeWidth="1"
+                              strokeDasharray="3 3"
+                              opacity="0.7"
+                            />
+                          )}
+
                         {/* Zero-error solid horizontal reference line (matching WiRE X Calibration) */}
                         {showZeroLine && (
                           <line
@@ -2494,14 +2808,27 @@ export function CalInfoScatterPlot({
                           />
                         )}
 
-                        {/* All calibration error points rendered as crisp red × crosses */}
-                        {baseCrossPath && (
+                        {/* All calibration error points rendered as crisp red × crosses (muted slate behind overlay) */}
+                        {baseCrossPath && effectiveChromaticMode !== 'extended' && (
                           <path
                             data-testid="calinfo-scatter-points"
                             d={baseCrossPath}
                             fill="none"
-                            stroke="#DC2626"
-                            strokeWidth="1.25"
+                            stroke={effectiveChromaticMode === 'overlay' ? '#64748B' : '#DC2626'}
+                            strokeOpacity={effectiveChromaticMode === 'overlay' ? 0.36 : 1}
+                            strokeWidth={effectiveChromaticMode === 'overlay' ? '1.1' : '1.25'}
+                            strokeLinecap="round"
+                          />
+                        )}
+
+                        {/* Optional Extended Chromatic Model F(1/λ²) residuals rendered in crisp emerald × crosses */}
+                        {extendedCrossPath && effectiveChromaticMode !== 'standard' && (
+                          <path
+                            data-testid="calinfo-scatter-extended-points"
+                            d={extendedCrossPath}
+                            fill="none"
+                            stroke="#059669"
+                            strokeWidth="1.35"
                             strokeLinecap="round"
                           />
                         )}

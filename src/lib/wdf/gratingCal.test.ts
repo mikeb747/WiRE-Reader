@@ -20,10 +20,12 @@ import {
   detectPeaks,
   evaluateCalInfoWithOverrides,
   filterActiveCalibrationLines,
+  fitExtendedChromaticModel,
   findSpectrumIndexForMotorStep,
   formatCalibrationParamDecimal,
   formatCalibrationWeightingAxesLabel,
   formatGratingCalInfoText,
+  computeExtendedChromaticAbsWavenumberAtPixel,
   getCalibrationLineKey,
   getSpectrum,
   hasCalibrationLinesSignature,
@@ -1591,6 +1593,87 @@ test('filterActiveCalibrationLines disables selected .lns rows and excludes them
     /No enabled calibration lines remain/i,
   );
 });
+
+test('refitGratingCalInfoWithoutOutliers supports rms, equal-band, and balanced 10-parameter objectives on 532nm 1500', () => {
+  const cal532Path = path.resolve(
+    'public/assets/aistudio/532nm_1500_removed_outliers_8bedcaa0.txt',
+  );
+  const cal532 = parseGratingCalInfo(fs.readFileSync(cal532Path, 'utf8'), '532nm_1500.txt');
+
+  const rmsFit = refitGratingCalInfoWithoutOutliers(cal532, new Set(), { objective: 'rms' });
+  const eqBandFit = refitGratingCalInfoWithoutOutliers(cal532, new Set(), {
+    objective: 'equal-band',
+  });
+  const balancedFit = refitGratingCalInfoWithoutOutliers(cal532, new Set(), {
+    objective: 'balanced',
+  });
+
+  // Min RMS matches WiRE (~0.469 cm^-1)
+  assert.ok(rmsFit.rmsDeviation! < 0.471, `Expected rms < 0.471, got ${rmsFit.rmsDeviation}`);
+  assert.ok(rmsFit.rmsDeviation! <= eqBandFit.rmsDeviation!);
+  assert.ok(rmsFit.rmsDeviation! <= balancedFit.rmsDeviation!);
+
+  // Equal-Band minimizes equal-weight-per-line RMS
+  assert.ok(
+    eqBandFit.equalBandRmsDeviation! < rmsFit.equalBandRmsDeviation!,
+    `Expected equal-band EqBand RMS (${eqBandFit.equalBandRmsDeviation}) < rms EqBand RMS (${rmsFit.equalBandRmsDeviation})`,
+  );
+
+  // Balanced (X+Y) slashes worst band mean & max |error| substantially across the full sweep
+  assert.ok(
+    balancedFit.maxBandMeanErrorCm1! < rmsFit.maxBandMeanErrorCm1! * 0.7,
+    `Expected balanced maxBandMean (${balancedFit.maxBandMeanErrorCm1}) << rms maxBandMean (${rmsFit.maxBandMeanErrorCm1})`,
+  );
+  assert.ok(
+    balancedFit.maxAbsErrorCm1! < rmsFit.maxAbsErrorCm1! * 0.85,
+    `Expected balanced maxAbs (${balancedFit.maxAbsErrorCm1}) < rms maxAbs (${rmsFit.maxAbsErrorCm1})`,
+  );
+});
+
+test('fitExtendedChromaticModel slashes residual RMS on wide-range 532nm 1500 without mutating standard CalInfo', () => {
+  const cal532Path = path.resolve(
+    'public/assets/aistudio/532nm_1500_removed_outliers_8bedcaa0.txt',
+  );
+  const cal532 = parseGratingCalInfo(fs.readFileSync(cal532Path, 'utf8'), '532nm_1500.txt');
+  const origFocal = cal532.focalLengthMm;
+  const origFirstErr = cal532.errorRows[0].errorCm1;
+
+  const ext = fitExtendedChromaticModel(cal532);
+  assert.ok(ext !== null);
+  assert.equal(ext.parameterCount, 11);
+  assert.equal(ext.model, 'cauchy-quadratic');
+  assert.ok(ext.rmsDeviation < 0.21, `Expected all-point extended RMS < 0.21, got ${ext.rmsDeviation}`);
+  assert.ok(ext.rmsImprovementPct! > 55, `Expected >55% RMS reduction, got ${ext.rmsImprovementPct}`);
+
+  // Forward helper agrees with stored residual rows
+  const row0 = cal532.errorRows[0];
+  const pred0 =
+    computeExtendedChromaticAbsWavenumberAtPixel(
+      row0.pixel,
+      row0.step,
+      ext,
+      cal532.grooveDensity,
+      cal532.spectralOrder,
+    ) - row0.lineCm1;
+  assert.ok(Math.abs(pred0 - ext.errorRows[0].errorCm1) < 1e-3);
+
+  // Removing the 6 glaring mis-picks (|err| >= 0.8 cm^-1) drops RMS below 0.10 cm^-1
+  const outlierIdx = new Set<number>();
+  ext.errorRows.forEach((r, i) => {
+    if (Math.abs(r.errorCm1) >= 0.8) outlierIdx.add(i);
+  });
+  const extClean = fitExtendedChromaticModel(cal532, outlierIdx);
+  assert.ok(extClean !== null);
+  assert.ok(
+    extClean.rmsDeviation < 0.10,
+    `Expected clean extended RMS < 0.10, got ${extClean.rmsDeviation}`,
+  );
+
+  // Original standard CalInfo must remain completely untouched
+  assert.equal(cal532.focalLengthMm, origFocal);
+  assert.equal(cal532.errorRows[0].errorCm1, origFirstErr);
+});
+
 
 
 

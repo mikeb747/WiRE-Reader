@@ -4,9 +4,11 @@ import {
   classifyLightSealScan,
   computeExtendedSteelScaling,
   findLightSealPair,
+  findPeakIndexInRange,
   formatExposureTime,
   formatPowerSummary,
   isExtendedSteelScan,
+  isFivePosScan,
   stripWdfExtension,
 } from './format';
 
@@ -25,6 +27,35 @@ test('isExtendedSteelScan matches extendedsteel, extended steel, extended_steel,
   assert.equal(isExtendedSteelScan('532nm_2400_C_HiSens_extended WL.wdf'), false);
   assert.equal(isExtendedSteelScan('extended steel_extra.wdf'), false);
   assert.equal(isExtendedSteelScan('532nm_2400_C_5 pos of si_520 cm-1.wdf'), false);
+});
+
+test('isFivePosScan matches 5 pos, 5_pos, and 5Pos case-insensitively without matching 15 pos', () => {
+  assert.equal(isFivePosScan('532nm_2400_C_5 pos of si_520 cm-1.wdf'), true);
+  assert.equal(isFivePosScan('785nm_1500_GP_HiRes_5_POS_si.WDF'), true);
+  assert.equal(isFivePosScan('scan_5Pos_520.wdf'), true);
+  assert.equal(isFivePosScan('5pos_silicon.wdf'), true);
+  assert.equal(isFivePosScan('5_pos_test.wdf'), true);
+  assert.equal(isFivePosScan('532nm_2400_C_HiRes_15 pos.wdf'), false);
+  assert.equal(isFivePosScan('532nm_1800_520scan.wdf'), false);
+});
+
+test('findPeakIndexInRange selects highest peak inside 515–525 and falls back to max sample', () => {
+  const xs = [400, 514, 518, 520.2, 523, 526, 600];
+  const ys = [1000, 800, 120, 350, 90, 900, 1200];
+
+  // Prefers detected peak strictly inside [515, 525] even though larger peaks exist outside
+  const peaks = [
+    { index: 0, x: 400, intensity: 1000 },
+    { index: 3, x: 520.2, intensity: 350 },
+    { index: 6, x: 600, intensity: 1200 },
+  ];
+  assert.equal(findPeakIndexInRange(xs, ys, peaks), 3);
+
+  // Falls back to max Y inside [515, 525] when no detected peaks fall in range
+  assert.equal(findPeakIndexInRange(xs, ys, [peaks[0], peaks[2]]), 3);
+
+  // Returns -1 when no X values fall in [515, 525]
+  assert.equal(findPeakIndexInRange([100, 200, 300], [10, 50, 20], []), -1);
 });
 
 test('formatExposureTime formats ms, s, fractional s, and accumulations', () => {
